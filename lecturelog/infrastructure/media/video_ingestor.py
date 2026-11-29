@@ -17,6 +17,10 @@ _MAX_DIAGNOSTIC_LENGTH = 2000
 _URL_RE = re.compile(r"https?://[^\s\"']+", re.IGNORECASE)
 _SECRET_RE = re.compile(r"(?i)(authorization|cookie|set-cookie|bearer)(\s*[:=]\s*|\s+)[^\s,;]+")
 _COOKIE_PATH_RE = re.compile(r"(?i)(--cookies(?:=|\s+))\S+")
+_PROXY_FLAG_RE = re.compile(r"(?i)(--proxy(?:=|\s+))\S+")
+# URL любой схемы с учётными данными: socks5://user:pass@host из stderr yt-dlp
+# общий _URL_RE (только http/https) не ловит.
+_CREDENTIAL_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^\s/@]+@[^\s\"']+")
 
 
 class VideoIngestor(MediaIngestor):
@@ -26,9 +30,12 @@ class VideoIngestor(MediaIngestor):
         self,
         cookie_store: CookieStore | None = None,
         target_resolution: str = "720",
+        youtube_proxy: str | None = None,
     ):
         self._cookie_store = cookie_store
         self._target_resolution = target_resolution
+        # Пустая строка при прямом вызове — тоже «прокси не задан».
+        self._youtube_proxy = (youtube_proxy or "").strip() or None
 
     async def ingest(self, source: MediaSource, output_dir: Path) -> Path:
         """Привести видеоисточник к локальному файлу output_dir/video.*."""
@@ -110,6 +117,8 @@ class VideoIngestor(MediaIngestor):
                 "--remote-components",
                 "ejs:github",
             ]
+            if self._youtube_proxy is not None:
+                args += ["--proxy", self._youtube_proxy]
         return args
 
     def _x_backend_args(self, backend: str) -> list[str]:
@@ -200,7 +209,13 @@ class VideoIngestor(MediaIngestor):
         attempt_dir = Path(tempfile.mkdtemp(prefix=".yt-dlp-", dir=output_dir))
 
         try:
-            if kind is VideoUrlKind.YOUTUBE and self._cookie_store is not None:
+            if (
+                kind is VideoUrlKind.YOUTUBE
+                # С прокси протухшие cookies в БД только мешают: YouTube отвечает
+                # LOGIN_REQUIRED на невалидную сессию, поэтому их не читаем вовсе.
+                and self._youtube_proxy is None
+                and self._cookie_store is not None
+            ):
                 content = await self._cookie_store.get()
                 if content:
                     # Cookies живут вне расшаренного output и доступны только владельцу.
@@ -375,7 +390,9 @@ class VideoIngestor(MediaIngestor):
     @staticmethod
     def _sanitize_diagnostic(text: str, source_url: str) -> str:
         sanitized = text.replace(source_url, "<source-url>")
+        sanitized = _PROXY_FLAG_RE.sub(r"\1<redacted>", sanitized)
         sanitized = _COOKIE_PATH_RE.sub(r"\1<redacted>", sanitized)
+        sanitized = _CREDENTIAL_URL_RE.sub("<url>", sanitized)
         sanitized = _SECRET_RE.sub(r"\1: <redacted>", sanitized)
         sanitized = _URL_RE.sub("<url>", sanitized)
         return " ".join(sanitized.split())[:_MAX_DIAGNOSTIC_LENGTH]

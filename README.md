@@ -129,6 +129,11 @@ Expiration 1 день (временные ZIP от `/result-url`). Префик�
 Качество всех URL-видео задаёт `VIDEO_TARGET_RESOLUTION`: числовое значение является
 ориентационно-независимой мягкой целью, `best` снимает ограничение.
 
+YouTube качается либо через прокси `YOUTUBE_PROXY` (если задан), либо напрямую с
+cookies из `youtube_cookies`. При заданном `YOUTUBE_PROXY` сохранённые cookies не
+используются, поэтому протухшая сессия в БД не ломает загрузку; остальные источники
+(X и прочие URL) скачиваются напрямую, без прокси.
+
 Проверка:
 
 ```bash
@@ -366,6 +371,7 @@ python scripts/submit_task.py --base http://my-host:8000/api/v1 status <task_id>
 | `OPENROUTER_API_KEY`   | Ключ OpenRouter; LLM-вызовы идут через BYOK Google AI Studio. |
 | `OPENROUTER_BASE_URL`  | Base URL OpenRouter (по умолчанию `https://openrouter.ai/api/v1`). |
 | `VIDEO_TARGET_RESOLUTION` | Целевое разрешение URL-видео: `144..4320` либо `best`; по умолчанию `720`. |
+| `YOUTUBE_PROXY`        | Прокси только для YouTube-загрузок (HTTP/HTTPS/SOCKS5, можно с `user:pass@`). Пусто (по умолчанию) — YouTube качается напрямую с cookies из `youtube_cookies`. |
 | `LLM_MODELS_*`         | Приоритетные списки моделей по этапам структуризации (fallback при 429). |
 | `LLM_CONCURRENCY_*`    | Параллельность вызовов LLM по этапам.                     |
 | `LLM_EFFORT_*`         | Reasoning effort по этапам структуризации (по умолчанию `low`). |

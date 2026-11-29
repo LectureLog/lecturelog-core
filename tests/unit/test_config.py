@@ -130,6 +130,26 @@ def test_media_target_resolution_rejects_invalid_value(monkeypatch, raw):
         AppConfig()
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("socks5://user:pass@proxy.example:1080", "socks5://user:pass@proxy.example:1080"),
+        ("  http://proxy.example:3128  ", "http://proxy.example:3128"),
+    ],
+)
+def test_media_youtube_proxy(monkeypatch, raw, expected):
+    for k, v in _env().items():
+        monkeypatch.setenv(k, v)
+    if raw is None:
+        monkeypatch.delenv("YOUTUBE_PROXY", raising=False)
+    else:
+        monkeypatch.setenv("YOUTUBE_PROXY", raw)
+    assert AppConfig().media.youtube_proxy == expected
+
+
 def test_missing_required_key_raises(monkeypatch):
     # Изолируем именно обязательность OPENROUTER_API_KEY: остальное окружение полное.
     for k, v in _env().items():
