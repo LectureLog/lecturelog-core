@@ -81,6 +81,8 @@ async def test_youtube_with_proxy_uses_proxy_and_skips_cookies(calls, tmp_path):
 
     assert len(calls) == 1
     argv = calls[0]
+    assert f"--proxy={PROXY_URL}" in argv
+    assert "--proxy" not in argv
     assert _proxy_values(argv) == [PROXY_URL]
     assert "--cookies" not in argv
     assert cookie_store.reads == 0
@@ -199,3 +201,104 @@ async def test_schemeless_proxy_credentials_are_redacted_from_diagnostic(monkeyp
     assert "eve" not in diagnostic
     assert "topsecret" not in diagnostic
     assert "@proxy.example" not in diagnostic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("broken_proxy", "stderr", "forbidden"),
+    [
+        (
+            "socks5://alice:pa[ss]@proxy.example:1080",
+            b"ERROR: proxy auth failed for alice with pa[ss] at socks5://alice:pa[ss]@proxy.example:1080",
+            ("alice", "pa[ss]"),
+        ),
+        (
+            "http://alice:s3cr3t@[::1",
+            b"ERROR: invalid proxy host http://alice:s3cr3t@[::1 for alice / s3cr3t",
+            ("alice", "s3cr3t"),
+        ),
+        (
+            "http://[::1",
+            b"ERROR: invalid proxy host http://[::1",
+            ("[::1",),
+        ),
+    ],
+)
+async def test_malformed_proxy_url_never_breaks_media_ingest_error(
+    monkeypatch, tmp_path, broken_proxy, stderr, forbidden
+):
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(
+        "lecturelog.infrastructure.media.video_ingestor.asyncio.create_subprocess_exec",
+        _fake_exec_factory(recorded, download_code=1, download_stderr=stderr),
+    )
+    ingestor = VideoIngestor(youtube_proxy=broken_proxy)
+
+    with pytest.raises(MediaIngestError) as caught:
+        await ingestor.ingest(
+            VideoUrlSource(url="https://youtu.be/x"),
+            output_dir=tmp_path / "out",
+        )
+
+    diagnostic = caught.value.diagnostic
+    for secret in forbidden:
+        assert secret not in diagnostic
+
+
+def test_sanitize_diagnostic_handles_special_chars_and_encoded_credentials():
+    proxy_special = "socks5://alice:p#a?s/s@proxy.example:1080"
+    diag_special = VideoIngestor._sanitize_diagnostic(
+        "download: auth failed for user alice password p#a?s/s",
+        "https://youtu.be/x",
+        proxy_special,
+    )
+    assert "alice" not in diag_special
+    assert "p#a?s/s" not in diag_special
+
+    proxy_encoded = "socks5://user%40org:p%23ss%20w0rd@proxy.example:1080"
+    diag_encoded = VideoIngestor._sanitize_diagnostic(
+        "download: raw user%40org p%23ss%20w0rd decoded user@org and p#ss w0rd",
+        "https://youtu.be/x",
+        proxy_encoded,
+    )
+    for secret in ("user%40org", "user@org", "p%23ss%20w0rd", "p#ss w0rd"):
+        assert secret not in diag_encoded
+
+
+def test_sanitize_diagnostic_redacts_dict_headers_and_quoted_flags():
+    stderr = (
+        "download: headers={'Proxy-Authorization': 'Basic dXNlcjpwYXNz', "
+        '"Authorization": "Bearer secret-tok"} '
+        '--proxy "http://bob:hun ter2@other.example:3128" '
+        "--cookies '/tmp/my cookies/cookies.txt'"
+    )
+    diagnostic = VideoIngestor._sanitize_diagnostic(stderr, "https://youtu.be/x", None)
+
+    for secret in ("dXNlcjpwYXNz", "secret-tok", "bob", "hun ter2", "my cookies"):
+        assert secret not in diagnostic
+    assert "Proxy-Authorization: <redacted>" in diagnostic
+    assert "Authorization: <redacted>" in diagnostic
+    assert "--proxy <redacted>" in diagnostic
+    assert "--cookies <redacted>" in diagnostic
+
+
+def test_sanitize_diagnostic_preserves_placeholders_and_ignores_short_fragments():
+    # Пароль и логин пересекаются с текстом маркеров <redacted>/<url>, плюс короткий логин.
+    diag_overlap = VideoIngestor._sanitize_diagnostic(
+        "download: ERROR https://youtu.be/x --proxy socks5://red:url@proxy.example:1080 "
+        "Proxy-Authorization: Basic dXNlcjpwYXNz leaked red and url",
+        "https://youtu.be/x",
+        "socks5://red:url@proxy.example:1080",
+    )
+    assert "<source-url>" in diag_overlap
+    assert "--proxy <redacted>" in diag_overlap
+    assert "Proxy-Authorization: <redacted>" in diag_overlap
+    assert "<<" not in diag_overlap
+    assert "leaked <redacted> and <redacted>" in diag_overlap
+
+    diag_short = VideoIngestor._sanitize_diagnostic(
+        "download: Unable to connect via http://a:ed@proxy.example:8080",
+        "https://youtu.be/x",
+        "http://a:ed@proxy.example:8080",
+    )
+    assert diag_short == "download: Unable to connect via <proxy>"

@@ -9,6 +9,7 @@ from pydantic import Field, SecretStr, computed_field, field_validator, model_va
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _BASE = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+_YOUTUBE_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks4a", "socks5", "socks5h"})
 
 
 def _split_csv(raw: str) -> list[str]:
@@ -220,7 +221,37 @@ class MediaConfig(BaseSettings):
         # иначе в yt-dlp уедет невалидный --proxy.
         if value is None:
             return None
-        return value.strip() or None
+        normalized = value.strip()
+        if not normalized:
+            return None
+        if any(ch.isspace() for ch in normalized):
+            raise ValueError("YOUTUBE_PROXY не должен содержать пробельные символы")
+        if normalized.startswith("-"):
+            raise ValueError("YOUTUBE_PROXY не может начинаться с '-'")
+
+        has_scheme = "://" in normalized
+        candidate = normalized if has_scheme else f"http://{normalized}"
+        try:
+            parsed = urlsplit(candidate)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(
+                "YOUTUBE_PROXY должен быть корректным URL прокси или host:port"
+            ) from exc
+
+        if has_scheme and parsed.scheme.lower() not in _YOUTUBE_PROXY_SCHEMES:
+            raise ValueError(
+                "YOUTUBE_PROXY поддерживает только схемы "
+                "http, https, socks4, socks4a, socks5, socks5h"
+            )
+        hostport = parsed.netloc.rpartition("@")[2]
+        if not parsed.hostname or hostport.endswith(":"):
+            raise ValueError("YOUTUBE_PROXY должен содержать корректный хост и порт")
+        if not has_scheme and port is None:
+            raise ValueError("YOUTUBE_PROXY без схемы должен быть в формате host:port")
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("YOUTUBE_PROXY: порт должен быть в диапазоне 1..65535")
+        return normalized
 
     @field_validator("target_resolution")
     @classmethod

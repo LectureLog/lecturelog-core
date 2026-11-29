@@ -17,14 +17,17 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"}
 _MAX_DIAGNOSTIC_LENGTH = 2000
 _URL_RE = re.compile(r"https?://[^\s\"']+", re.IGNORECASE)
 _SECRET_RE = re.compile(
-    r"(?i)(proxy-authorization|authorization|cookie|set-cookie|bearer)"
-    r"(\s*[:=]\s*|\s+)(?:(?:basic|bearer)\s+)?[^\s,;]+"
+    r"(?i)(['\"]?)(proxy-authorization|authorization|cookie|set-cookie|bearer)\1"
+    r"(\s*[:=]\s*|\s+)"
+    r"(?:(?:basic|bearer)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
 )
-_COOKIE_PATH_RE = re.compile(r"(?i)(--cookies(?:=|\s+))\S+")
-_PROXY_FLAG_RE = re.compile(r"(?i)(--proxy(?:=|\s+))\S+")
+_COOKIE_PATH_RE = re.compile(r"(?i)(--cookies(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|\S+)")
+_PROXY_FLAG_RE = re.compile(r"(?i)(--proxy(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|\S+)")
 # URL любой схемы с учётными данными: socks5://user:pass@host из stderr yt-dlp
 # общий _URL_RE (только http/https) не ловит.
 _CREDENTIAL_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^\s@]+@[^\s\"']+")
+_PLACEHOLDER_RE = re.compile(r"(<(?:source-url|proxy|redacted|url|path)>)")
+_MIN_FALLBACK_CREDENTIAL_LEN = 3
 
 
 class VideoIngestor(MediaIngestor):
@@ -122,7 +125,7 @@ class VideoIngestor(MediaIngestor):
                 "ejs:github",
             ]
             if self._youtube_proxy is not None:
-                args += ["--proxy", self._youtube_proxy]
+                args.append(f"--proxy={self._youtube_proxy}")
         return args
 
     def _x_backend_args(self, backend: str) -> list[str]:
@@ -392,21 +395,72 @@ class VideoIngestor(MediaIngestor):
         return f"Не удалось получить видео из {source}."
 
     @staticmethod
-    def _sanitize_diagnostic(text: str, source_url: str, proxy_url: str | None = None) -> str:
-        sanitized = text.replace(source_url, "<source-url>")
+    def _extract_proxy_credentials(proxy_url: str) -> list[str]:
+        without_scheme = proxy_url.split("://", 1)[1] if "://" in proxy_url else proxy_url
+        try:
+            parsed = urlsplit(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+        except ValueError:
+            parsed = None
+
+        # Если пароль содержал неэкранированные #, ? или /, urlsplit обрезает netloc
+        # до первого такого символа, и '@' уезжает в path/query/fragment. В таком случае
+        # (и при ValueError из urlsplit) берём userinfo до последнего '@' в authority.
+        userinfo = ""
+        if (
+            parsed is not None
+            and "@" in parsed.netloc
+            and "@" not in parsed.path
+            and "@" not in parsed.query
+            and "@" not in parsed.fragment
+        ):
+            userinfo = parsed.netloc.rpartition("@")[0]
+        elif "@" in without_scheme:
+            userinfo = without_scheme.rpartition("@")[0]
+
+        if not userinfo:
+            return []
+
+        raw_user, sep, raw_pass = userinfo.partition(":")
+        raw_tokens = [token for token in (raw_user, raw_pass if sep else "") if token]
+        tokens: list[str] = []
+        seen: set[str] = set()
+        for raw in raw_tokens:
+            if len(raw) >= _MIN_FALLBACK_CREDENTIAL_LEN and raw not in seen:
+                seen.add(raw)
+                tokens.append(raw)
+            decoded = unquote(raw)
+            if (
+                decoded
+                and decoded != raw
+                and len(decoded) >= _MIN_FALLBACK_CREDENTIAL_LEN
+                and decoded not in seen
+            ):
+                seen.add(decoded)
+                tokens.append(decoded)
+        tokens.sort(key=len, reverse=True)
+        return tokens
+
+    @staticmethod
+    def _redact_outside_placeholders(text: str, tokens: list[str]) -> str:
+        if not tokens:
+            return text
+        token_re = re.compile("|".join(re.escape(token) for token in tokens))
+        parts = _PLACEHOLDER_RE.split(text)
+        for index in range(0, len(parts), 2):
+            parts[index] = token_re.sub("<redacted>", parts[index])
+        return "".join(parts)
+
+    @classmethod
+    def _sanitize_diagnostic(cls, text: str, source_url: str, proxy_url: str | None = None) -> str:
+        sanitized = text.replace(source_url, "<source-url>") if source_url else text
         if proxy_url:
             sanitized = sanitized.replace(proxy_url, "<proxy>")
-            # Если в YOUTUBE_PROXY задан URL без схемы (user:pass@host), urlsplit без
-            # префикса схемы не извлечёт password — подставляем фиктивную схему только для разбора.
-            parsed = urlsplit(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
-            if parsed.password:
-                sanitized = sanitized.replace(parsed.password, "<redacted>")
-                decoded = unquote(parsed.password)
-                if decoded:
-                    sanitized = sanitized.replace(decoded, "<redacted>")
         sanitized = _PROXY_FLAG_RE.sub(r"\1<redacted>", sanitized)
         sanitized = _COOKIE_PATH_RE.sub(r"\1<redacted>", sanitized)
         sanitized = _CREDENTIAL_URL_RE.sub("<url>", sanitized)
-        sanitized = _SECRET_RE.sub(r"\1: <redacted>", sanitized)
+        sanitized = _SECRET_RE.sub(r"\2: <redacted>", sanitized)
         sanitized = _URL_RE.sub("<url>", sanitized)
+        if proxy_url:
+            tokens = cls._extract_proxy_credentials(proxy_url)
+            sanitized = cls._redact_outside_placeholders(sanitized, tokens)
         return " ".join(sanitized.split())[:_MAX_DIAGNOSTIC_LENGTH]
