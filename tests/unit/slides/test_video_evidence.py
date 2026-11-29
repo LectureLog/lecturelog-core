@@ -12,16 +12,32 @@ from lecturelog.infrastructure.slides.alignment.video_evidence import (
 
 def test_orb_homography_matches_synthetic_perspective_slide(tmp_path: Path) -> None:
     slide = np.full((480, 640), 255, dtype=np.uint8)
-    for index in range(12):
+    lines = (
+        "Dijkstra Shortest Paths",
+        "Heap Extract-Min O(log V)",
+        "Relax Edge (u,v) w>=0",
+        "Bellman-Ford |V|-1 Passes",
+        "DAG Topological Order",
+        "Johnson Potential h(v)",
+    )
+    for index, text in enumerate(lines):
         cv2.putText(
             slide,
-            f"Graph {index} X{index * 17}",
-            (30, 35 + index * 34),
+            text,
+            (24, 48 + index * 64),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
+            0.75,
             0,
             2,
         )
+    cv2.rectangle(slide, (420, 40), (610, 170), 0, 3)
+    cv2.circle(slide, (520, 270), 65, 0, 3)
+    triangle = np.array([[420, 440], [505, 360], [610, 450]], dtype=np.int32)
+    cv2.polylines(slide, [triangle], True, 0, 3)
+    cv2.line(slide, (420, 40), (610, 170), 0, 2)
+    cv2.line(slide, (460, 220), (585, 315), 0, 2)
+    cv2.circle(slide, (475, 105), 18, 0, -1)
+    cv2.rectangle(slide, (545, 75), (585, 135), 0, -1)
     slide_path = tmp_path / "slide.png"
     cv2.imwrite(str(slide_path), slide)
     source = np.float32([[0, 0], [639, 0], [639, 479], [0, 479]])

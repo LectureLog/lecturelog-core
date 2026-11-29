@@ -146,6 +146,7 @@ async def lifespan(app: FastAPI):
         ingestor=VideoIngestor(
             cookie_store=cookie_store,
             target_resolution=cfg.media.target_resolution,
+            youtube_proxy=cfg.media.youtube_proxy,
         ),
         exporter=ObsidianExporter(),
         progress_plan_factory=ProgressPlan.for_audio,

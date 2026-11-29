@@ -130,6 +130,63 @@ def test_media_target_resolution_rejects_invalid_value(monkeypatch, raw):
         AppConfig()
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("socks5://user:pass@proxy.example:1080", "socks5://user:pass@proxy.example:1080"),
+        ("socks5h://user:pass@proxy.example:1080", "socks5h://user:pass@proxy.example:1080"),
+        ("socks4://proxy.example:1080", "socks4://proxy.example:1080"),
+        ("socks4a://proxy.example:1080", "socks4a://proxy.example:1080"),
+        ("https://proxy.example:8443", "https://proxy.example:8443"),
+        ("  http://proxy.example:3128  ", "http://proxy.example:3128"),
+        ("http://proxy.example", "http://proxy.example"),
+        ("proxy.example:8080", "proxy.example:8080"),
+        ("user:pass@proxy.example:1080", "user:pass@proxy.example:1080"),
+        ("[::1]:1080", "[::1]:1080"),
+        ("http://[::1]:1080", "http://[::1]:1080"),
+    ],
+)
+def test_media_youtube_proxy(monkeypatch, raw, expected):
+    for k, v in _env().items():
+        monkeypatch.setenv(k, v)
+    if raw is None:
+        monkeypatch.delenv("YOUTUBE_PROXY", raising=False)
+    else:
+        monkeypatch.setenv("YOUTUBE_PROXY", raw)
+    assert AppConfig().media.youtube_proxy == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "--exec=id",
+        "-v",
+        "http://proxy.example:8080 --exec id",
+        "http://user:pa ss@proxy.example:8080",
+        "ftp://proxy.example:21",
+        "file:///etc/passwd",
+        "not-a-proxy",
+        "http://",
+        "http://:8080",
+        "http://user:pass@:8080",
+        "http://proxy.example:0",
+        "http://proxy.example:65536",
+        "http://proxy.example:abc",
+        "http://proxy.example:",
+        "http://[::1",
+        "socks5://alice:pa[ss]@proxy.example:1080",
+    ],
+)
+def test_media_youtube_proxy_rejects_invalid_value(monkeypatch, raw):
+    for k, v in _env(YOUTUBE_PROXY=raw).items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(Exception, match="YOUTUBE_PROXY"):  # noqa: B017
+        AppConfig()
+
+
 def test_missing_required_key_raises(monkeypatch):
     # Изолируем именно обязательность OPENROUTER_API_KEY: остальное окружение полное.
     for k, v in _env().items():
