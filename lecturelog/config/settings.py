@@ -213,14 +213,14 @@ class MediaConfig(BaseSettings):
     # поэтому трафик YouTube уводится наружу, а остальные источники качаются напрямую.
     youtube_proxy: str | None = Field(None, alias="YOUTUBE_PROXY")
 
-    @field_validator("youtube_proxy", mode="before")
+    @field_validator("youtube_proxy")
     @classmethod
-    def normalize_youtube_proxy(cls, value: object) -> str | None:
+    def normalize_youtube_proxy(cls, value: str | None) -> str | None:
         # Пустая/пробельная переменная — это «прокси не настроен», а не URL:
         # иначе в yt-dlp уедет невалидный --proxy.
         if value is None:
             return None
-        return str(value).strip() or None
+        return value.strip() or None
 
     @field_validator("target_resolution")
     @classmethod

@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from lecturelog.domain.exceptions import MediaIngestError, MediaIngestReason
 from lecturelog.domain.media_source import MediaSource, VideoFileSource, VideoUrlSource
@@ -15,12 +16,15 @@ from lecturelog.infrastructure.media.url_utils import VideoUrlKind, classify_vid
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"}
 _MAX_DIAGNOSTIC_LENGTH = 2000
 _URL_RE = re.compile(r"https?://[^\s\"']+", re.IGNORECASE)
-_SECRET_RE = re.compile(r"(?i)(authorization|cookie|set-cookie|bearer)(\s*[:=]\s*|\s+)[^\s,;]+")
+_SECRET_RE = re.compile(
+    r"(?i)(proxy-authorization|authorization|cookie|set-cookie|bearer)"
+    r"(\s*[:=]\s*|\s+)(?:(?:basic|bearer)\s+)?[^\s,;]+"
+)
 _COOKIE_PATH_RE = re.compile(r"(?i)(--cookies(?:=|\s+))\S+")
 _PROXY_FLAG_RE = re.compile(r"(?i)(--proxy(?:=|\s+))\S+")
 # URL любой схемы с учётными данными: socks5://user:pass@host из stderr yt-dlp
 # общий _URL_RE (только http/https) не ловит.
-_CREDENTIAL_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^\s/@]+@[^\s\"']+")
+_CREDENTIAL_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^\s@]+@[^\s\"']+")
 
 
 class VideoIngestor(MediaIngestor):
@@ -349,7 +353,7 @@ class VideoIngestor(MediaIngestor):
             reason = MediaIngestReason.LOCAL_IO
         else:
             reason = MediaIngestReason.EXTRACTOR
-        diagnostic = self._sanitize_diagnostic(f"{phase}: {raw}", url)
+        diagnostic = self._sanitize_diagnostic(f"{phase}: {raw}", url, self._youtube_proxy)
         return MediaIngestError(
             source_kind=kind.value,
             reason=reason,
@@ -388,8 +392,18 @@ class VideoIngestor(MediaIngestor):
         return f"Не удалось получить видео из {source}."
 
     @staticmethod
-    def _sanitize_diagnostic(text: str, source_url: str) -> str:
+    def _sanitize_diagnostic(text: str, source_url: str, proxy_url: str | None = None) -> str:
         sanitized = text.replace(source_url, "<source-url>")
+        if proxy_url:
+            sanitized = sanitized.replace(proxy_url, "<proxy>")
+            # Если в YOUTUBE_PROXY задан URL без схемы (user:pass@host), urlsplit без
+            # префикса схемы не извлечёт password — подставляем фиктивную схему только для разбора.
+            parsed = urlsplit(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+            if parsed.password:
+                sanitized = sanitized.replace(parsed.password, "<redacted>")
+                decoded = unquote(parsed.password)
+                if decoded:
+                    sanitized = sanitized.replace(decoded, "<redacted>")
         sanitized = _PROXY_FLAG_RE.sub(r"\1<redacted>", sanitized)
         sanitized = _COOKIE_PATH_RE.sub(r"\1<redacted>", sanitized)
         sanitized = _CREDENTIAL_URL_RE.sub("<url>", sanitized)

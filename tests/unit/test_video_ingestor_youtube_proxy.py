@@ -143,8 +143,10 @@ async def test_proxy_credentials_are_redacted_from_diagnostic(monkeypatch, tmp_p
             download_code=1,
             download_stderr=(
                 b"ERROR: Unable to download webpage: socks5://alice:s3cr3t@proxy.example:1080 "
+                b"socks5://dave:pa/ss@slash.example:1080 "
                 b"(--proxy http://bob:hunter2@other.example:3128) "
-                b"--proxy=http://carol:pa55w0rd@third.example:8080"
+                b"--proxy=http://carol:pa55w0rd@third.example:8080 "
+                b"Proxy-Authorization: Basic dXNlcjpwYXNz"
             ),
         ),
     )
@@ -157,6 +159,43 @@ async def test_proxy_credentials_are_redacted_from_diagnostic(monkeypatch, tmp_p
         )
 
     diagnostic = caught.value.diagnostic
-    for secret in ("s3cr3t", "hunter2", "pa55w0rd", "alice", "bob", "carol"):
+    for secret in (
+        "s3cr3t",
+        "pa/ss",
+        "hunter2",
+        "pa55w0rd",
+        "dXNlcjpwYXNz",
+        "alice",
+        "bob",
+        "carol",
+        "dave",
+    ):
         assert secret not in diagnostic
-    assert "user:pass@" not in diagnostic and "@proxy.example" not in diagnostic
+    assert "@proxy.example" not in diagnostic
+    assert "@slash.example" not in diagnostic
+
+
+@pytest.mark.asyncio
+async def test_schemeless_proxy_credentials_are_redacted_from_diagnostic(monkeypatch, tmp_path):
+    recorded: list[list[str]] = []
+    schemeless_proxy = "eve:topsecret@proxy.example:1080"
+    monkeypatch.setattr(
+        "lecturelog.infrastructure.media.video_ingestor.asyncio.create_subprocess_exec",
+        _fake_exec_factory(
+            recorded,
+            download_code=1,
+            download_stderr=b"ERROR: proxy connect failed for eve:topsecret@proxy.example:1080",
+        ),
+    )
+    ingestor = VideoIngestor(youtube_proxy=schemeless_proxy)
+
+    with pytest.raises(MediaIngestError) as caught:
+        await ingestor.ingest(
+            VideoUrlSource(url="https://youtu.be/x"),
+            output_dir=tmp_path / "out",
+        )
+
+    diagnostic = caught.value.diagnostic
+    assert "eve" not in diagnostic
+    assert "topsecret" not in diagnostic
+    assert "@proxy.example" not in diagnostic
