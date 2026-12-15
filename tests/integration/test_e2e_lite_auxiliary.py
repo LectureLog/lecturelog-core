@@ -214,7 +214,7 @@ def _clear_lite_env(monkeypatch) -> None:
         "LLM_MODELS_SLIDE_CATALOG",
         "LLM_MODELS_SLIDE_VERIFY",
         "LLM_MODELS_VIDEO_SLIDES",
-        "LLM_MODELS_VIDEO_CLASSIFY",
+        "LLM_MODELS_FRAMES_CLASSIFY",
         "LLM_LITE_SUBSPLIT",
         "LLM_LITE_VIDEO_SLIDES",
         "LLM_LITE_SLIDE_MATCH_LEGACY",
@@ -245,6 +245,7 @@ def _build_app_from_config(
     doc_cfg: DocumentSlidesConfig,
     srt_text: str = _TWO_TOPIC_SRT,
     enable_video: bool = False,
+    vlm_batch: int = 4,
     telemetry: RouterTelemetryRegistry | None = None,
 ):
     repo = _InMemoryRepo()
@@ -292,7 +293,7 @@ def _build_app_from_config(
                 effort=frames_cfg.effort,
                 classify_models=frames_cfg.classify_models,
                 classify_effort=frames_cfg.classify_effort,
-                tuning=FramesTuning(vlm_batch=4),
+                tuning=FramesTuning(vlm_batch=vlm_batch),
             )
 
     service = PipelineService(
@@ -657,8 +658,9 @@ async def test_e2e_subsplit_local_defect_repairs_only_affected_topic_and_429_fai
 
 @pytest.mark.asyncio
 async def test_e2e_video_qc_lite_classify_flash_fallback_and_no_slides(tmp_path, monkeypatch):
-    """QC кадров на Lite сохраняет порядок кадров и деградирует при сбое без потери кадров;
-    классификация остаётся на отдельном профиле Flash (high); no_slides=true — 0 VLM-запросов."""
+    """QC кадров на Lite сохраняет порядок кадров при валидном ответе, деградирует при
+    битом JSON и при недоступности LLM (429/503) с сохранением локальных кадров и
+    skipped_operations; классификация остаётся на Flash (high); no_slides=true — 0 VLM."""
     _clear_lite_env(monkeypatch)
     _patch_fast_sleep(monkeypatch)
     monkeypatch.setenv("LLM_LITE_VIDEO_SLIDES", "true")
@@ -675,39 +677,30 @@ async def test_e2e_video_qc_lite_classify_flash_fallback_and_no_slides(tmp_path,
         tmp_path / "lecture.mp4",
         fps=1,
     )
-    wire_ok: list[dict] = []
 
-    def qc_fail_handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        wire_ok.append(body)
-        model = body["model"]
-        content = body["messages"][0]["content"]
-        if isinstance(content, list):
-            # VLM-запрос: classify (Flash + high) vs QC (Lite + medium)
-            effort = (body.get("reasoning") or {}).get("effort")
-            if effort == "high":
-                n_imgs = sum(1 for p in content if p.get("type") == "image_url")
-                return _chat_response(
-                    json.dumps(
+    def _classify_response(content: list[dict], model: str) -> httpx.Response:
+        n_imgs = sum(1 for p in content if p.get("type") == "image_url")
+        return _chat_response(
+            json.dumps(
+                {
+                    "results": [
                         {
-                            "results": [
-                                {
-                                    "index": i + 1,
-                                    "type": "slides" if i > 0 else "speaker",
-                                    "content_bbox": None,
-                                    "board_kind": "none",
-                                }
-                                for i in range(n_imgs)
-                            ]
+                            "index": i + 1,
+                            "type": "slides" if i > 0 else "speaker",
+                            "content_bbox": None,
+                            "board_kind": "none",
                         }
-                    ),
-                    model=model,
-                )
-            # QC на Lite возвращает битый JSON -> деградация с сохранением локальных кадров
-            return _chat_response("{broken qc json", model=model)
-        # Текстовые стадии
+                        for i in range(n_imgs)
+                    ]
+                }
+            ),
+            model=model,
+        )
+
+    def _text_stage_response(body: dict, wire_len: int) -> httpx.Response:
+        model = body["model"]
         prompt = _prompt_text(body)
-        if "Алгоритмы" not in prompt and len(wire_ok) <= 4:
+        if "Алгоритмы" not in prompt and wire_len <= 5:
             return _chat_response(
                 json.dumps(
                     [{"title": "Алгоритмы", "start": "00:00:00,000", "end": "00:02:00,000"}],
@@ -730,6 +723,111 @@ async def test_e2e_video_qc_lite_classify_flash_fallback_and_no_slides(tmp_path,
                 model=model,
             )
         return _chat_response("Конспект видеолекции.", model=model)
+
+    # Подкейс A: валидный ответ Lite на QC (вердикты отданы в обратном порядке idx: 3, 1, 2)
+    # должен сохранить исходный хронологический порядок кадров.
+    wire_valid: list[dict] = []
+
+    def qc_valid_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        wire_valid.append(body)
+        model = body["model"]
+        content = body["messages"][0]["content"]
+        if isinstance(content, list):
+            effort = (body.get("reasoning") or {}).get("effort")
+            if effort == "high":
+                return _classify_response(content, model)
+            n_imgs = sum(1 for p in content if p.get("type") == "image_url")
+            captions = {
+                1: "Кадр 1 — введение в деревья",
+                2: "Кадр 2 — графы и пути",
+                3: "Кадр 3 — итоги лекции",
+            }
+            # Отдаём вердикты в перемешанном порядке, чтобы проверить сохранение порядка кадров
+            order = list(reversed(range(1, n_imgs + 1)))
+            return _chat_response(
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "idx": idx,
+                                "keep": True,
+                                "caption": captions.get(idx, f"Кадр {idx}"),
+                                "dup_group": None,
+                            }
+                            for idx in order
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                model=model,
+            )
+        return _text_stage_response(body, len(wire_valid))
+
+    app_v, worker_v, repo_v, telemetry_v, sdk_v = _build_app_from_config(
+        tmp_path / "video_qc_valid",
+        qc_valid_handler,
+        llm_cfg=llm_cfg,
+        frames_cfg=frames_cfg,
+        doc_cfg=doc_cfg,
+        srt_text=_VIDEO_SRT,
+        enable_video=True,
+    )
+    await worker_v.start()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_v), base_url="http://test"
+        ) as api:
+            r = await api.post(
+                "/api/v1/tasks",
+                files={"video": ("lecture.mp4", video_path.read_bytes(), "video/mp4")},
+            )
+            assert r.status_code == 200
+            tid_v = r.json()["task_id"]
+            st_v = await _wait_terminal(api, tid_v, repo_v)
+            assert st_v["error"] is None
+            res_v = await api.get(f"/api/v1/tasks/{tid_v}/result")
+            assert res_v.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(res_v.content)) as zf:
+                valid_slide_files = sorted(
+                    n for n in zf.namelist() if n.endswith((".jpg", ".jpeg", ".png"))
+                )
+                valid_md = zf.read("output/конспект.md").decode("utf-8")
+                assert len(valid_slide_files) >= 2
+                expected_captions = [
+                    "Кадр 1 — введение в деревья",
+                    "Кадр 2 — графы и пути",
+                    "Кадр 3 — итоги лекции",
+                ][: len(valid_slide_files)]
+                positions = [valid_md.index(cap) for cap in expected_captions]
+                assert positions == sorted(positions)
+    finally:
+        await worker_v.stop()
+        await sdk_v.close()
+
+    _assert_byok_and_no_hydrogen(wire_valid)
+    sum_v = telemetry_v.summary_for(tid_v)
+    assert sum_v.by_stage["frames_classify"].models_and_efforts == (
+        ("google/gemini-3.6-flash", "high"),
+    )
+    assert sum_v.by_stage["frames_qc"].models_and_efforts == ((DEFAULT_LITE_MODEL, "medium"),)
+    assert sum_v.by_stage["frames_qc"].accepted_results >= 1
+    assert sum_v.by_stage["frames_qc"].rejected_results == 0
+
+    # Подкейс B: битый JSON от Lite на QC -> деградация с сохранением локальных кадров
+    wire_ok: list[dict] = []
+
+    def qc_fail_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        wire_ok.append(body)
+        model = body["model"]
+        content = body["messages"][0]["content"]
+        if isinstance(content, list):
+            effort = (body.get("reasoning") or {}).get("effort")
+            if effort == "high":
+                return _classify_response(content, model)
+            return _chat_response("{broken qc json", model=model)
+        return _text_stage_response(body, len(wire_ok))
 
     app, worker, repo, telemetry, sdk = _build_app_from_config(
         tmp_path / "video_qc",
@@ -759,7 +857,7 @@ async def test_e2e_video_qc_lite_classify_flash_fallback_and_no_slides(tmp_path,
                 slide_files = sorted(
                     n for n in zf.namelist() if n.endswith((".jpg", ".jpeg", ".png"))
                 )
-                assert len(slide_files) >= 1
+                assert len(slide_files) == len(valid_slide_files)
     finally:
         await worker.stop()
         await sdk.close()
@@ -772,7 +870,67 @@ async def test_e2e_video_qc_lite_classify_flash_fallback_and_no_slides(tmp_path,
     assert summary.by_stage["frames_qc"].models_and_efforts == ((DEFAULT_LITE_MODEL, "medium"),)
     assert summary.by_stage["frames_qc"].rejected_results >= 1
 
-    # Подкейс B: no_slides=true делает 0 визуальных запросов
+    # Подкейс C: недоступность LLM на QC (HTTP 429 на Lite, HTTP 503 на Flash-резерве) ->
+    # задача завершается DONE, локальные кадры сохраняются, оставшийся батч в skipped_operations.
+    wire_unavail: list[dict] = []
+
+    def qc_unavailable_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        wire_unavail.append(body)
+        model = body["model"]
+        content = body["messages"][0]["content"]
+        if isinstance(content, list):
+            effort = (body.get("reasoning") or {}).get("effort")
+            if effort == "high":
+                return _classify_response(content, model)
+            if model == DEFAULT_LITE_MODEL:
+                return _http_429_response()
+            return httpx.Response(
+                503,
+                json={"error": {"message": "upstream unavailable"}},
+            )
+        return _text_stage_response(body, len(wire_unavail))
+
+    app_u, worker_u, repo_u, telemetry_u, sdk_u = _build_app_from_config(
+        tmp_path / "video_qc_unavail",
+        qc_unavailable_handler,
+        llm_cfg=llm_cfg,
+        frames_cfg=frames_cfg,
+        doc_cfg=doc_cfg,
+        srt_text=_VIDEO_SRT,
+        enable_video=True,
+        vlm_batch=1,
+    )
+    await worker_u.start()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_u), base_url="http://test"
+        ) as api:
+            r = await api.post(
+                "/api/v1/tasks",
+                files={"video": ("lecture.mp4", video_path.read_bytes(), "video/mp4")},
+            )
+            assert r.status_code == 200
+            tid_u = r.json()["task_id"]
+            st_u = await _wait_terminal(api, tid_u, repo_u)
+            assert st_u["error"] is None
+            res_u = await api.get(f"/api/v1/tasks/{tid_u}/result")
+            assert res_u.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(res_u.content)) as zf:
+                unavail_slide_files = sorted(
+                    n for n in zf.namelist() if n.endswith((".jpg", ".jpeg", ".png"))
+                )
+                assert len(unavail_slide_files) == len(valid_slide_files)
+    finally:
+        await worker_u.stop()
+        await sdk_u.close()
+
+    _assert_byok_and_no_hydrogen(wire_unavail)
+    sum_u = telemetry_u.summary_for(tid_u)
+    assert sum_u.by_stage["frames_qc"].skipped_operations >= 1
+    assert sum_u.skipped_operations >= 1
+
+    # Подкейс D: no_slides=true делает 0 визуальных запросов
     wire_no_slides: list[dict] = []
 
     def no_slides_handler(request: httpx.Request) -> httpx.Response:
@@ -950,9 +1108,21 @@ async def test_e2e_document_slides_legacy_shadow_and_v2_with_lite(tmp_path, monk
             tid_leg = r.json()["task_id"]
             st_leg = await _wait_terminal(api, tid_leg, repo_leg)
             assert st_leg["error"] is None
+            res_leg = await api.get(f"/api/v1/tasks/{tid_leg}/result")
+            assert res_leg.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(res_leg.content)) as zf:
+                leg_structure = json.loads(zf.read("output/structure.json").decode("utf-8"))
+                leg_md = zf.read("output/конспект.md").decode("utf-8")
     finally:
         await worker_leg.stop()
         await sdk_leg.close()
+
+    assert leg_structure["sections"][0]["subtopics"][0]["slide_nums"] == [1]
+    assert leg_structure["sections"][1]["subtopics"][0]["slide_nums"] == [2, 3]
+    assert "slides/slide-01" in leg_md
+    assert "slides/slide-02" in leg_md
+    assert "slides/slide-03" in leg_md
+    assert "# Непривязанные слайды" not in leg_md
 
     _assert_byok_and_no_hydrogen(legacy_wire)
     sum_leg = tel_leg.summary_for(tid_leg)
@@ -985,7 +1155,8 @@ async def test_e2e_document_slides_legacy_shadow_and_v2_with_lite(tmp_path, monk
         assert llm_v2.slide_verify_models[0] == DEFAULT_LITE_MODEL
 
         v2_wire: list[dict] = []
-        catalog_attempts = 0
+        batch12_attempts = 0
+        batch3_attempts = 0
         verify_calls: dict[int, int] = {}
 
         def v2_handler(
@@ -993,7 +1164,7 @@ async def test_e2e_document_slides_legacy_shadow_and_v2_with_lite(tmp_path, monk
             _wire: list[dict] = v2_wire,
             _verify_calls: dict[int, int] = verify_calls,
         ) -> httpx.Response:
-            nonlocal catalog_attempts
+            nonlocal batch12_attempts, batch3_attempts
             body = json.loads(request.content.decode("utf-8"))
             _wire.append(body)
             model = body["model"]
@@ -1001,12 +1172,33 @@ async def test_e2e_document_slides_legacy_shadow_and_v2_with_lite(tmp_path, monk
             schema_name = (resp_fmt.get("json_schema") or {}).get("name")
 
             if schema_name == "slide_catalog":
-                catalog_attempts += 1
                 prompt = _prompt_text(body)
-                if catalog_attempts == 1:
-                    # Первый батч каталога: ошибка схемы -> 1 schema repair
-                    return _chat_response("{broken catalog json", model=model)
                 if "[1, 2]" in prompt:
+                    batch12_attempts += 1
+                    if batch12_attempts == 1:
+                        # Дефект полноты каталога: отсутствует слайд 2 -> 1 schema repair
+                        return _chat_response(
+                            json.dumps(
+                                {
+                                    "slides": [
+                                        {
+                                            "slide_num": 1,
+                                            "role": "content",
+                                            "title": "Бинарное дерево поиска",
+                                            "visible_text": (
+                                                "Бинарное дерево поиска и операции вставки"
+                                            ),
+                                            "source_concepts": ["бинарное дерево поиска"],
+                                            "transcript_language_terms": ["бинарное дерево поиска"],
+                                            "visual_summary": "",
+                                            "formulas": [],
+                                        }
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            ),
+                            model=model,
+                        )
                     return _chat_response(
                         json.dumps(
                             {
@@ -1031,6 +1223,29 @@ async def test_e2e_document_slides_legacy_shadow_and_v2_with_lite(tmp_path, monk
                                         "visual_summary": "",
                                         "formulas": [],
                                     },
+                                ]
+                            },
+                            ensure_ascii=False,
+                        ),
+                        model=model,
+                    )
+                batch3_attempts += 1
+                if batch3_attempts == 1:
+                    # Дефект нумерации каталога: неверный slide_num=99 вместо 3 -> 1 schema repair
+                    return _chat_response(
+                        json.dumps(
+                            {
+                                "slides": [
+                                    {
+                                        "slide_num": 99,
+                                        "role": "content",
+                                        "title": "Квантовая криптография",
+                                        "visible_text": "Квантовая криптография и фотоны",
+                                        "source_concepts": ["квантовая криптография"],
+                                        "transcript_language_terms": ["квантовая криптография"],
+                                        "visual_summary": "",
+                                        "formulas": [],
+                                    }
                                 ]
                             },
                             ensure_ascii=False,
@@ -1160,10 +1375,13 @@ async def test_e2e_document_slides_legacy_shadow_and_v2_with_lite(tmp_path, monk
                     model=model,
                 )
             if isinstance(body["messages"][0]["content"], list):
-                # Legacy pass1/pass2 в shadow-режиме
+                # Legacy pass1/pass2 в shadow-режиме: намеренно привязываем слайд 3 к теме 0,
+                # чтобы отличить legacy-размещение в shadow от v2 (где слайд 3 уходит в приложение).
                 prompt = _prompt_text(body)
                 if "Темы лекции" in prompt:
-                    return _chat_response(json.dumps({"0": [1], "1": [2]}), model=model)
+                    return _chat_response(json.dumps({"0": [1, 3], "1": [2]}), model=model)
+                if "Дерево поиска" in prompt:
+                    return _chat_response(json.dumps({"0": [1, 2]}), model=model)
                 return _chat_response(json.dumps({"0": [1]}), model=model)
             return _chat_response("Конспект секции с доказательными слайдами.", model=model)
 
@@ -1193,19 +1411,33 @@ async def test_e2e_document_slides_legacy_shadow_and_v2_with_lite(tmp_path, monk
                 res_m = await api.get(f"/api/v1/tasks/{tid_m}/result")
                 assert res_m.status_code == 200
                 with zipfile.ZipFile(io.BytesIO(res_m.content)) as zf:
-                    names = zf.namelist()
-                    assert any(n.endswith("structure.json") for n in names)
-                    md_files = [n for n in names if n.endswith(".md")]
-                    assert md_files
+                    m_structure = json.loads(zf.read("output/structure.json").decode("utf-8"))
+                    m_md = zf.read("output/конспект.md").decode("utf-8")
         finally:
             await worker_m.stop()
             await sdk_m.close()
 
+        if mode == "v2":
+            assert m_structure["sections"][0]["subtopics"][0]["slide_nums"] == [1]
+            assert m_structure["sections"][1]["subtopics"][0]["slide_nums"] == [2]
+            assert "# Непривязанные слайды" in m_md
+            appendix_md = m_md.split("# Непривязанные слайды", 1)[1]
+            assert "## Слайд 3" in appendix_md
+            assert "slides/slide-03" in appendix_md
+        else:
+            # shadow сохраняет legacy-размещение (слайд 3 в теме 0, без приложения)
+            assert m_structure["sections"][0]["subtopics"][0]["slide_nums"] == [1, 3]
+            assert m_structure["sections"][1]["subtopics"][0]["slide_nums"] == [2]
+            assert "# Непривязанные слайды" not in m_md
+
         _assert_byok_and_no_hydrogen(v2_wire)
         sum_m = tel_m.summary_for(tid_m)
         assert sum_m.by_stage["slide_catalog"].models_and_efforts == ((DEFAULT_LITE_MODEL, "low"),)
-        assert sum_m.by_stage["slide_catalog"].rejected_results == 1
-        assert sum_m.by_stage["slide_catalog"].rejected_reasons == (("slides:1,2", "schema_error"),)
+        assert sum_m.by_stage["slide_catalog"].rejected_results == 2
+        assert sum_m.by_stage["slide_catalog"].rejected_reasons == (
+            ("slides:1,2", "schema_error"),
+            ("slides:3", "schema_error"),
+        )
         assert sum_m.by_stage["slide_semantic_verify"].models_and_efforts == (
             (DEFAULT_LITE_MODEL, "low"),
         )
@@ -1216,5 +1448,203 @@ async def test_e2e_document_slides_legacy_shadow_and_v2_with_lite(tmp_path, monk
             ("google/gemini-3.6-flash", "medium"),
         )
         assert sum_m.by_stage["render"].models_and_efforts == (
+            ("google/gemini-3.6-flash", "medium"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_e2e_lite_slide_catalog_and_verify_toggles_independent(tmp_path, monkeypatch):
+    """Поочерёдное включение LLM_LITE_SLIDE_CATALOG и LLM_LITE_SLIDE_VERIFY через API+HTTP:
+    включение одного переключателя не переводит вторую операцию на Lite."""
+    _clear_lite_env(monkeypatch)
+    _patch_fast_sleep(monkeypatch)
+    monkeypatch.setenv("DOCUMENT_SLIDE_ALIGNMENT_MODE", "v2")
+
+    pdf_path = _make_pdf(
+        tmp_path / "deck.pdf",
+        [
+            "Бинарное дерево поиска и операции вставки",
+            "Алгоритм Дейкстры для кратчайших путей",
+        ],
+    )
+
+    cases = [
+        ("catalog_only", "true", "false", DEFAULT_LITE_MODEL, "google/gemini-3.6-flash"),
+        ("verify_only", "false", "true", "google/gemini-3.6-flash", DEFAULT_LITE_MODEL),
+    ]
+
+    for case_name, catalog_flag, verify_flag, expected_catalog, expected_verify in cases:
+        monkeypatch.setenv("LLM_LITE_SLIDE_CATALOG", catalog_flag)
+        monkeypatch.setenv("LLM_LITE_SLIDE_VERIFY", verify_flag)
+        llm_cfg = LlmConfig()
+        doc_cfg = DocumentSlidesConfig()
+        assert doc_cfg.alignment_mode == "v2"
+
+        wire: list[dict] = []
+
+        def handler(request: httpx.Request, _wire: list[dict] = wire) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            _wire.append(body)
+            model = body["model"]
+            resp_fmt = body.get("response_format") or {}
+            schema_name = (resp_fmt.get("json_schema") or {}).get("name")
+
+            if schema_name == "slide_catalog":
+                return _chat_response(
+                    json.dumps(
+                        {
+                            "slides": [
+                                {
+                                    "slide_num": 1,
+                                    "role": "content",
+                                    "title": "Бинарное дерево поиска",
+                                    "visible_text": "Бинарное дерево поиска и операции вставки",
+                                    "source_concepts": ["бинарное дерево поиска"],
+                                    "transcript_language_terms": ["бинарное дерево поиска"],
+                                    "visual_summary": "",
+                                    "formulas": [],
+                                },
+                                {
+                                    "slide_num": 2,
+                                    "role": "content",
+                                    "title": "Алгоритм Дейкстры",
+                                    "visible_text": "Алгоритм Дейкстры для кратчайших путей",
+                                    "source_concepts": ["алгоритм Дейкстры"],
+                                    "transcript_language_terms": ["алгоритм Дейкстры"],
+                                    "visual_summary": "",
+                                    "formulas": [],
+                                },
+                            ]
+                        },
+                        ensure_ascii=False,
+                    ),
+                    model=model,
+                )
+
+            if schema_name == "slide_semantic_match":
+                json_line = next(
+                    line
+                    for line in reversed(_prompt_text(body).splitlines())
+                    if line.lstrip().startswith("{")
+                )
+                slide_num = json.loads(json_line)["slide"]["slide_num"]
+                if slide_num == 1:
+                    return _chat_response(
+                        json.dumps(
+                            {
+                                "slide_num": 1,
+                                "global_section_id": 0,
+                                "semantic_tier": "explicit",
+                                "evidence_block_ids": [1],
+                                "evidence_quote": "бинарное дерево поиска и операции вставки",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        model=model,
+                    )
+                return _chat_response(
+                    json.dumps(
+                        {
+                            "slide_num": 2,
+                            "global_section_id": 1,
+                            "semantic_tier": "explicit",
+                            "evidence_block_ids": [3],
+                            "evidence_quote": "алгоритм Дейкстры для кратчайших путей",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    model=model,
+                )
+
+            call_no = len(_wire)
+            if call_no == 1:
+                return _chat_response(
+                    json.dumps(
+                        [
+                            {
+                                "title": "Бинарные деревья",
+                                "start": "00:00:00,000",
+                                "end": "00:00:30,000",
+                            },
+                            {
+                                "title": "Алгоритм Дейкстры",
+                                "start": "00:00:30,000",
+                                "end": "00:01:00,000",
+                            },
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    model=model,
+                )
+            if call_no == 2:
+                return _chat_response(
+                    json.dumps(
+                        [
+                            {
+                                "title": "Дерево поиска",
+                                "start": "00:00:00,000",
+                                "end": "00:00:30,000",
+                            }
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    model=model,
+                )
+            if call_no == 3:
+                return _chat_response(
+                    json.dumps(
+                        [
+                            {
+                                "title": "Кратчайшие пути",
+                                "start": "00:00:30,000",
+                                "end": "00:01:00,000",
+                            }
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    model=model,
+                )
+            return _chat_response("Конспект раздела.", model=model)
+
+        app, worker, repo, telemetry, sdk = _build_app_from_config(
+            tmp_path / case_name,
+            handler,
+            llm_cfg=llm_cfg,
+            frames_cfg=FramesConfig(),
+            doc_cfg=doc_cfg,
+        )
+        await worker.start()
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as api:
+                r = await api.post(
+                    "/api/v1/tasks",
+                    files={
+                        "audio": ("lecture.mp3", b"mp3", "audio/mpeg"),
+                        "slides": ("deck.pdf", pdf_path.read_bytes(), "application/pdf"),
+                    },
+                )
+                assert r.status_code == 200
+                tid = r.json()["task_id"]
+                st = await _wait_terminal(api, tid, repo)
+                assert st["error"] is None
+        finally:
+            await worker.stop()
+            await sdk.close()
+
+        _assert_byok_and_no_hydrogen(wire)
+        summary = telemetry.summary_for(tid)
+        assert summary.by_stage["slide_catalog"].models_and_efforts == ((expected_catalog, "low"),)
+        assert summary.by_stage["slide_semantic_verify"].models_and_efforts == (
+            (expected_verify, "low"),
+        )
+        assert summary.by_stage["split_topics"].models_and_efforts == (
+            ("google/gemini-3.6-flash", "medium"),
+        )
+        assert summary.by_stage["subsplit"].models_and_efforts == (
+            ("google/gemini-3.6-flash", "medium"),
+        )
+        assert summary.by_stage["render"].models_and_efforts == (
             ("google/gemini-3.6-flash", "medium"),
         )

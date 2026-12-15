@@ -544,7 +544,10 @@ class GeminiStructurizer(Structurizer):
                 # альтернативной модели (например, Flash-резерв после Lite) делаем один
                 # точечный повтор этой темы в пределах бюджета; ошибки квоты (LlmCallError)
                 # при этом пробрасываются и никогда не принимаются за валидное разбиение.
-                repair_models = [m for m in self._subsplit_models if m != actual_model]
+                excluded_models = {
+                    m for m in (actual_model, op.current_model, op.requested_model) if m
+                }
+                repair_models = [m for m in self._subsplit_models if m not in excluded_models]
                 can_retry_locally = bool(repair_models) and (
                     op.remaining_attempts is None or op.remaining_attempts > 0
                 )
@@ -709,7 +712,6 @@ class GeminiStructurizer(Structurizer):
                 if not isinstance(parsed, dict):
                     op.reject("schema_error")
                     return (topic_index, {}, actual_model, actual_effort, False)
-                op.accept()
 
                 # Преобразуем локальные индексы слайдов в глобальные
                 llm_global: dict[int, list[int]] = {}
@@ -724,8 +726,13 @@ class GeminiStructurizer(Structurizer):
                     llm_global[int(section_key)] = global_slides
 
                 mapping = normalize_slide_mapping(llm_global, section_count, slide_numbers_sorted)
+                op.accept()
                 return (topic_index, mapping, actual_model, actual_effort, True)
             except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
+                reason = (
+                    "invalid_json" if isinstance(error, json.JSONDecodeError) else "schema_error"
+                )
+                op.reject(reason)
                 logger.warning(
                     "slide match темы #%d вернул невалидный ответ (%s), слайды не привязаны",
                     topic_index,

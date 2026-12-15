@@ -28,6 +28,7 @@ from lecturelog.infrastructure.llm.telemetry import (
 )
 from lecturelog.infrastructure.slides.alignment.service import DocumentAlignmentService
 from lecturelog.infrastructure.structurize.gemini_structurizer import (
+    GeminiStructurizer,
     SubsplitDefectError,
     validate_subsplit_sections,
 )
@@ -166,6 +167,8 @@ class TestAuxiliaryTelemetryComparison:
 
         base_summary = registry.summary_for("task-flash")
         cand_summary = registry.summary_for("task-lite")
+        assert base_summary.rejected_reasons == ()
+        assert cand_summary.rejected_reasons == (("topic:0", "non_russian_title"),)
 
         accepted_ev = [
             e for e in registry.events_for("task-flash") if e.event_type == "result_accepted"
@@ -329,4 +332,186 @@ class TestAuxiliaryTelemetryComparison:
         )
         assert summary.by_stage["slide_semantic_recheck"].rejected_reasons == (
             ("slide:1", "invalid_json"),
+        )
+        assert summary.rejected_reasons == (
+            ("slide:1", "ungrounded_evidence"),
+            ("slide:1", "invalid_json"),
+        )
+
+    @pytest.mark.asyncio
+    async def test_subsplit_repair_excludes_config_alias_when_resp_model_differs(self) -> None:
+        registry = RouterTelemetryRegistry()
+        requested_models: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            requested_models.append(body["model"])
+            if len(requested_models) == 1:
+                # OpenRouter возвращает preview-имя, отличное от алиаса в конфиге,
+                # и дефектный нерусский заголовок -> ремонт обязан пойти на Flash.
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "gen-subsplit-1",
+                        "object": "chat.completion",
+                        "created": 1700000000,
+                        "model": "google/gemini-3.5-flash-lite-preview",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": json.dumps(
+                                        [
+                                            {
+                                                "title": "Binary Search Trees",
+                                                "start": "00:00:00,000",
+                                                "end": "00:01:00,000",
+                                            }
+                                        ]
+                                    ),
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 80,
+                            "completion_tokens": 20,
+                            "total_tokens": 100,
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "gen-subsplit-2",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "google/gemini-3.6-flash",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    [
+                                        {
+                                            "title": "Бинарные деревья поиска",
+                                            "start": "00:00:00,000",
+                                            "end": "00:01:00,000",
+                                        }
+                                    ],
+                                    ensure_ascii=False,
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 25, "total_tokens": 115},
+                },
+            )
+
+        http_client = build_openrouter_http_client(
+            transport=httpx.MockTransport(handler),
+            telemetry=registry,
+        )
+        sdk = openai.AsyncOpenAI(
+            api_key="sk-or-test",
+            base_url="https://openrouter.ai/api/v1",
+            http_client=http_client,
+            max_retries=0,
+        )
+        llm = LlmClient(sdk, ModelCooldown(), telemetry=registry)
+        structurizer = GeminiStructurizer(
+            gemini_client=llm,
+            split_models=["google/gemini-3.6-flash"],
+            subsplit_models=["google/gemini-3.5-flash-lite", "google/gemini-3.6-flash"],
+            render_models=["google/gemini-3.6-flash"],
+            concurrency_subsplit=1,
+            concurrency_render=1,
+            prompts_dir=Path("prompts"),
+            effort_split="medium",
+            effort_subsplit="medium",
+            effort_render="medium",
+        )
+        srt = (
+            "1\n00:00:00,000 --> 00:00:30,000\nВведение в бинарные деревья поиска.\n\n"
+            "2\n00:00:30,000 --> 00:01:00,000\nОперации вставки и балансировки.\n"
+        )
+        try:
+            with bind_task_telemetry("task-subsplit-alias", registry):
+                (
+                    _idx,
+                    sections,
+                    model,
+                    _effort,
+                    degraded,
+                ) = await structurizer._split_topic_into_sections_with_meta(
+                    0,
+                    {
+                        "title": "Бинарные деревья",
+                        "start": "00:00:00,000",
+                        "end": "00:01:00,000",
+                    },
+                    srt,
+                    "Разбей на подтемы",
+                    ordered_cues=_sample_cues(),
+                    capture_model_from_usage=True,
+                )
+        finally:
+            await sdk.close()
+
+        assert requested_models == ["google/gemini-3.5-flash-lite", "google/gemini-3.6-flash"]
+        assert degraded is False
+        assert model == "google/gemini-3.6-flash"
+        assert sections[0]["title"] == "Бинарные деревья поиска"
+        summary = registry.summary_for("task-subsplit-alias")
+        assert summary.rejected_reasons == (("topic:0", "non_russian_title"),)
+        assert summary.by_stage["subsplit"].accepted_results == 1
+
+    @pytest.mark.asyncio
+    async def test_match_slides_for_topic_records_reject_on_parse_and_schema_errors(self) -> None:
+        registry = RouterTelemetryRegistry()
+        responses = iter(["{not-valid-json", json.dumps({"not_an_int": [1]})])
+
+        class _StubLlm:
+            async def call(self, **_kwargs) -> str:
+                return next(responses)
+
+        structurizer = GeminiStructurizer(
+            gemini_client=_StubLlm(),  # type: ignore[arg-type]
+            split_models=["google/gemini-3.6-flash"],
+            subsplit_models=["google/gemini-3.6-flash"],
+            render_models=["google/gemini-3.6-flash"],
+            slide_match_legacy_pass2_models=["google/gemini-3.5-flash-lite"],
+            concurrency_subsplit=1,
+            concurrency_render=1,
+            prompts_dir=Path("prompts"),
+            effort_split="medium",
+            effort_subsplit="medium",
+            effort_render="medium",
+        )
+        sections_data = [{"title": "Раздел 1", "start": "00:00:00,000", "end": "00:00:30,000"}]
+        slide_bytes = [b"fake-img"]
+
+        with bind_task_telemetry("task-slide-match-reject", registry):
+            idx0, mapping0 = await structurizer._match_slides_for_topic(
+                0, sections_data, slide_bytes, [1]
+            )
+            idx1, mapping1 = await structurizer._match_slides_for_topic(
+                1, sections_data, slide_bytes, [1]
+            )
+
+        assert (idx0, mapping0) == (0, {})
+        assert (idx1, mapping1) == (1, {})
+        summary = registry.summary_for("task-slide-match-reject")
+        assert summary.by_stage["slide_match_sections"].accepted_results == 0
+        assert summary.by_stage["slide_match_sections"].rejected_results == 2
+        assert summary.by_stage["slide_match_sections"].rejected_reasons == (
+            ("topic:0", "invalid_json"),
+            ("topic:1", "schema_error"),
+        )
+        assert summary.rejected_reasons == (
+            ("topic:0", "invalid_json"),
+            ("topic:1", "schema_error"),
         )

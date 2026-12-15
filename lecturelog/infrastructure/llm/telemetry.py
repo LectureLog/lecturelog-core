@@ -542,6 +542,9 @@ class RouterTelemetryRegistry:
         total_render_sections = sum(s.render_sections_total for s in by_stage.values())
         total_render_lite = sum(s.render_lite_routed for s in by_stage.values())
         total_render_escalations = sum(s.render_quality_escalations for s in by_stage.values())
+        all_rejected_reasons = tuple(
+            reason for s in by_stage.values() for reason in s.rejected_reasons
+        )
         return TaskAttemptSummary(
             task_id=task_id,
             logical_operations=sum(s.logical_operations for s in by_stage.values()),
@@ -549,6 +552,7 @@ class RouterTelemetryRegistry:
             responses_with_usage=sum(s.responses_with_usage for s in by_stage.values()),
             accepted_results=sum(s.accepted_results for s in by_stage.values()),
             rejected_results=sum(s.rejected_results for s in by_stage.values()),
+            rejected_reasons=all_rejected_reasons,
             indeterminate_attempts=sum(s.indeterminate_attempts for s in by_stage.values()),
             skipped_operations=sum(s.skipped_operations for s in by_stage.values()),
             checkpoint_hits=sum(s.checkpoint_hits for s in by_stage.values()),
@@ -828,6 +832,7 @@ class ActiveOperation:
         self.http_attempt: int = 0
         self.attempt_http_sends: int = 0
         self.current_model: str | None = None
+        self.requested_model: str | None = None
         self.next_route_change_reason: str | None = None
         self.transport_recorded_current: bool = False
         self.indeterminate_recorded_current: bool = False
@@ -921,7 +926,9 @@ class ActiveOperation:
 
     def begin_attempt(self, attempt: int, model: str) -> None:
         self.attempt += 1
-        self.current_model = _safe_token(model)
+        token = _safe_token(model)
+        self.current_model = token
+        self.requested_model = token
         self.attempt_http_sends = 0
         self.transport_recorded_current = False
         self.indeterminate_recorded_current = False

@@ -302,7 +302,8 @@ class LlmConfig(BaseSettings):
 
 class FramesConfig(BaseSettings):
     # Стадия извлечения кадров из видео (дизайн 2026-07-05-video-frames-design.md).
-    # Модели VLM — обычный fallback-список через ModelCooldown; flash-lite первым.
+    # Модели VLM — обычный fallback-список через ModelCooldown; QC по умолчанию на Flash,
+    # Lite включается явным переключателем LLM_LITE_VIDEO_SLIDES=true.
     model_config = _BASE
     enabled: bool = Field(True, alias="FRAMES_ENABLED")
     models_raw: str = Field(_DEFAULT_VIDEO_QC_CSV, alias="LLM_MODELS_VIDEO_SLIDES")
