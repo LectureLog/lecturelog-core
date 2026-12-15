@@ -25,6 +25,7 @@ DEFAULT_FLASH_MODELS: tuple[str, ...] = (
     "google/gemini-3.6-flash",
     "google/gemini-3.8-flash",
 )
+DEFAULT_RENDER_LITE_MODELS: tuple[str, ...] = ("google/gemini-3.5-flash-lite",)
 DEFAULT_VIDEO_QC_MODELS: tuple[str, ...] = (
     "google/gemini-3.5-flash-lite",
     "google/gemini-3.6-flash",

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from lecturelog.config.model_policy import DEFAULT_RENDER_LITE_MODELS
 from lecturelog.domain.checkpoints import (
     DEFAULT_QUALITY_POLICY_VERSION,
     canonical_models_set,
@@ -27,6 +28,12 @@ from lecturelog.domain.checkpoints import (
 from lecturelog.domain.exceptions import LlmCallError, LlmOutputError, TaskOwnershipLost
 from lecturelog.domain.models import Section, Topic
 from lecturelog.domain.ports import ProgressCallback, Structurizer, UsageCallback
+from lecturelog.domain.render_routing import (
+    RenderProfile,
+    SectionRenderRoute,
+    evaluate_rendered_section_quality,
+    select_section_render_route,
+)
 from lecturelog.domain.slides import (
     SlideAsset,
     SlideAssignment,
@@ -235,17 +242,31 @@ class GeminiStructurizer(Structurizer):
         document_alignment_tuning: AlignmentTuning = AlignmentTuning(),
         compact_transcript: bool = False,
         quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+        render_profile: RenderProfile = "flash",
+        render_lite_models: list[str] | None = None,
+        effort_render_lite: str | None = None,
     ) -> None:
         self._gemini = gemini_client
         self._split_models = split_models
         self._subsplit_models = subsplit_models
         self._render_models = render_models
+        self._render_profile: RenderProfile = render_profile
+        self._render_lite_models = (
+            list(render_lite_models)
+            if render_lite_models is not None
+            else list(DEFAULT_RENDER_LITE_MODELS)
+        )
         self._concurrency_subsplit = concurrency_subsplit
         self._concurrency_render = concurrency_render
         self._prompts_dir = Path(prompts_dir)
         self._effort_split = effort_split
         self._effort_subsplit = effort_subsplit
         self._effort_render = effort_render
+        self._effort_render_lite = (
+            effort_render_lite.strip()
+            if isinstance(effort_render_lite, str) and effort_render_lite.strip()
+            else effort_render
+        )
         self._effort_slide_match = effort_slide_match
         self._document_alignment_mode = document_alignment_mode
         self._compact_transcript = compact_transcript
@@ -282,7 +303,7 @@ class GeminiStructurizer(Structurizer):
         )
         subsplit_file = self._resolve_prompt_filename("split_v1.md", "split_compact_v1.md")
         render_file = self._resolve_prompt_filename("section_v1.md", "section_compact_v1.md")
-        return {
+        result: dict[str, Any] = {
             "compact_transcript": bool(self._compact_transcript),
             "document_alignment_mode": self._document_alignment_mode,
             "quality_policy_version": self._quality_policy_version,
@@ -298,6 +319,11 @@ class GeminiStructurizer(Structurizer):
                 "render": [render_file, sha256_text(self._read_prompt(render_file))],
             },
         }
+        if self._render_profile != "flash":
+            result["render_profile"] = self._render_profile
+            result["render_lite_models"] = canonical_models_set(self._render_lite_models)
+            result["effort_render_lite"] = self._effort_render_lite.strip().lower()
+        return result
 
     async def _split_topic_into_sections_with_meta(
         self,
@@ -479,6 +505,7 @@ class GeminiStructurizer(Structurizer):
         validate_content: bool = False,
         prior_attempts: int = 0,
         checkpoints: TaskCheckpointSession | None = None,
+        route: SectionRenderRoute | None = None,
     ) -> tuple[int, Section, str | None, str | None]:
         title = str(section_data["title"])
         start = str(section_data["start"])
@@ -494,6 +521,17 @@ class GeminiStructurizer(Structurizer):
                 fragment = extract_srt_cue_range(srt_content, *cue_range)
             else:
                 fragment = extract_srt_fragment(srt_content, start, end)
+        if route is None:
+            route = select_section_render_route(
+                profile=self._render_profile,
+                fragment=fragment,
+                flash_models=self._render_models,
+                lite_models=self._render_lite_models,
+                flash_effort=self._effort_render,
+                lite_effort=self._effort_render_lite,
+                title=title,
+                slide_context=slide_context,
+            )
         prompt = section_prompt_template.format(title=title, start=start, end=end)
         prompt = f"{prompt}\n{fragment}"
         # Справочник идёт после фрагмента речи: шаблон кончается заголовком транскрипта,
@@ -520,6 +558,8 @@ class GeminiStructurizer(Structurizer):
 
         effective_on_usage = _capture_usage if capture_model_from_usage else on_usage
         max_attempts_budget = int(getattr(self._gemini, "_max_attempts_required", 3))
+        primary_models = list(route.models)
+        primary_effort = route.effort
 
         with llm_operation(
             stage="render",
@@ -527,6 +567,13 @@ class GeminiStructurizer(Structurizer):
             transcript_representation=representation.version if representation else None,
             representation_fingerprint=representation.fingerprint if representation else None,
         ) as op:
+            op.record_render_route(
+                route=route.route,
+                model=primary_models[0] if primary_models else None,
+                effort=primary_effort,
+                complexity=route.complexity.complexity,
+                complexity_signals=route.complexity.signals,
+            )
             if prior_attempts > 0:
                 op.attempts_used = prior_attempts
                 if prior_attempts >= max_attempts_budget:
@@ -541,10 +588,10 @@ class GeminiStructurizer(Structurizer):
             try:
                 content = await self._gemini.call(
                     prompt=prompt,
-                    models=self._render_models,
+                    models=primary_models,
                     images=related_images if related_images else None,
                     on_usage=effective_on_usage,
-                    effort=self._effort_render,
+                    effort=primary_effort,
                 )
             except LlmCallError as exc:
                 if exc.indeterminate and checkpoints is not None:
@@ -556,27 +603,133 @@ class GeminiStructurizer(Structurizer):
                             attempts_delta=max(1, exc.attempts_used - prior_attempts),
                             model=captured_model
                             or op.current_model
-                            or (self._render_models[0] if self._render_models else None),
-                            effort=op.effort or self._effort_render,
+                            or (primary_models[0] if primary_models else None),
+                            effort=op.effort or primary_effort,
                         )
                 raise
             actual_model = (
                 captured_model
                 or op.current_model
-                or (self._render_models[0] if self._render_models else None)
+                or (primary_models[0] if primary_models else None)
             )
-            actual_effort = op.effort or self._effort_render
-            if validate_content:
-                try:
-                    cleaned_content = validate_rendered_section_content(content)
-                except ValueError as err:
-                    op.reject("incomplete_section")
+            actual_effort = op.effort or primary_effort
+            quality = evaluate_rendered_section_quality(content, source_fragment=fragment)
+            all_quality_signals = quality.hard_defects + quality.signals
+
+            if route.uses_lite and quality.needs_escalation:
+                remaining_attempts = op.remaining_attempts
+                remaining_s = op.remaining_seconds()
+                can_repair = (
+                    bool(route.repair_models)
+                    and (remaining_attempts is None or remaining_attempts > 0)
+                    and (remaining_s is None or remaining_s > 0)
+                )
+                if not can_repair:
+                    reason = all_quality_signals[0] if all_quality_signals else "quality_defect"
+                    op.record_render_quality_signal(
+                        model=actual_model,
+                        outcome="rejected",
+                        quality_signals=all_quality_signals,
+                    )
+                    op.reject(reason)
                     raise LlmOutputError(
-                        f"Раздел #{global_index} не прошёл проверку полноты: {err}",
-                        reason="incomplete_section",
-                    ) from err
+                        f"Раздел #{global_index} не прошёл проверку качества Lite "
+                        f"({', '.join(all_quality_signals)}), "
+                        "исправление на Flash недоступно в бюджете",
+                        reason=reason,
+                    )
+
+                op.record_render_quality_signal(
+                    model=actual_model,
+                    outcome="escalated_to_flash",
+                    quality_signals=all_quality_signals,
+                )
+                op.set_next_route_change_reason("quality_escalation")
+                captured_model = None
+                repair_models = list(route.repair_models)
+                try:
+                    repaired_content = await self._gemini.call(
+                        prompt=prompt,
+                        models=repair_models,
+                        images=related_images if related_images else None,
+                        on_usage=effective_on_usage,
+                        effort=route.repair_effort,
+                    )
+                except LlmCallError as exc:
+                    if exc.indeterminate and checkpoints is not None:
+                        with contextlib.suppress(Exception):
+                            await checkpoints.record_indeterminate_unit(
+                                stage="render",
+                                work_unit=f"section:{global_index}",
+                                reason=exc.outcome or "llm_indeterminate",
+                                attempts_delta=max(1, exc.attempts_used - prior_attempts),
+                                model=captured_model
+                                or op.current_model
+                                or (repair_models[0] if repair_models else None),
+                                effort=op.effort or route.repair_effort,
+                            )
+                    raise
+                actual_model = (
+                    captured_model
+                    or op.current_model
+                    or (repair_models[0] if repair_models else None)
+                )
+                actual_effort = op.effort or route.repair_effort
+                repaired_quality = evaluate_rendered_section_quality(
+                    repaired_content, source_fragment=fragment
+                )
+                if not repaired_quality.passed:
+                    repaired_signals = repaired_quality.hard_defects + repaired_quality.signals
+                    reason = repaired_quality.hard_defects[0]
+                    op.record_render_quality_signal(
+                        model=actual_model,
+                        outcome="rejected",
+                        quality_signals=repaired_signals,
+                    )
+                    op.reject(reason)
+                    raise LlmOutputError(
+                        f"Раздел #{global_index} не прошёл проверку качества после "
+                        f"исправления на Flash: {', '.join(repaired_quality.hard_defects)}",
+                        reason=reason,
+                    )
+                if repaired_quality.signals:
+                    op.record_render_quality_signal(
+                        model=actual_model,
+                        outcome="warning",
+                        quality_signals=repaired_quality.signals,
+                    )
+                cleaned_content = repaired_quality.cleaned_content
             else:
-                cleaned_content = content.strip()
+                if not quality.passed:
+                    reason = quality.hard_defects[0]
+                    op.record_render_quality_signal(
+                        model=actual_model,
+                        outcome="rejected",
+                        quality_signals=all_quality_signals,
+                    )
+                    op.reject(reason)
+                    raise LlmOutputError(
+                        f"Раздел #{global_index} не прошёл проверку полноты: "
+                        f"{', '.join(quality.hard_defects)}",
+                        reason=reason,
+                    )
+                if validate_content:
+                    try:
+                        cleaned_content = validate_rendered_section_content(content)
+                    except ValueError as err:
+                        op.reject("incomplete_section")
+                        raise LlmOutputError(
+                            f"Раздел #{global_index} не прошёл проверку полноты: {err}",
+                            reason="incomplete_section",
+                        ) from err
+                else:
+                    cleaned_content = quality.cleaned_content
+                if quality.signals:
+                    op.record_render_quality_signal(
+                        model=actual_model,
+                        outcome="warning",
+                        quality_signals=quality.signals,
+                    )
             op.accept()
         return (
             global_index,
@@ -1215,7 +1368,7 @@ class GeminiStructurizer(Structurizer):
         rendered: dict[int, Section] = {}
         effective_slide_bytes = slide_bytes if self._document_alignment_mode != "v2" else []
         pending_render_items: list[
-            tuple[int, dict[str, Any], list[int], str, str, list[bytes], str]
+            tuple[int, dict[str, Any], list[int], str, str, list[bytes], str, SectionRenderRoute]
         ] = []
 
         for gidx, sec_data, sec_slides in render_specs:
@@ -1242,6 +1395,17 @@ class GeminiStructurizer(Structurizer):
                 for idx in sec_slides
                 if 1 <= idx <= len(effective_slide_bytes)
             ]
+            sec_route = select_section_render_route(
+                profile=self._render_profile,
+                fragment=sec_fragment,
+                flash_models=self._render_models,
+                lite_models=self._render_lite_models,
+                flash_effort=self._effort_render,
+                lite_effort=self._effort_render_lite,
+                title=str(sec_data["title"]),
+                slide_context=sec_slide_context,
+            )
+            sec_cp_models = list(dict.fromkeys([*sec_route.models, *sec_route.repair_models]))
             sec_fp = ""
             if checkpoints is not None:
                 sec_fp = compute_rendered_section_fingerprint(
@@ -1262,8 +1426,8 @@ class GeminiStructurizer(Structurizer):
                     images_sha256=[hashlib.sha256(img).hexdigest() for img in sec_related_images],
                     prompt_file=render_prompt_file,
                     prompt_sha256=render_prompt_sha256,
-                    effort=self._effort_render,
-                    models=self._render_models,
+                    effort=sec_route.effort,
+                    models=sec_cp_models,
                     quality_policy_version=self._quality_policy_version,
                 )
                 loaded_sec = await checkpoints.load_rendered_section(
@@ -1271,7 +1435,7 @@ class GeminiStructurizer(Structurizer):
                     section_index=gidx,
                     fingerprint=sec_fp,
                     srt_sha256=srt_sha256,
-                    allowed_models=self._render_models,
+                    allowed_models=sec_cp_models,
                 )
                 if loaded_sec is not None:
                     rendered[gidx] = Section(
@@ -1299,6 +1463,7 @@ class GeminiStructurizer(Structurizer):
                     sec_slide_context,
                     sec_related_images,
                     sec_fp,
+                    sec_route,
                 )
             )
 
@@ -1310,7 +1475,9 @@ class GeminiStructurizer(Structurizer):
             )
 
         async def _render_worker(
-            item: tuple[int, dict[str, Any], list[int], str, str, list[bytes], str],
+            item: tuple[
+                int, dict[str, Any], list[int], str, str, list[bytes], str, SectionRenderRoute
+            ],
         ) -> tuple[int, Section, str | None, str | None]:
             (
                 gidx,
@@ -1320,6 +1487,7 @@ class GeminiStructurizer(Structurizer):
                 sec_slide_context,
                 sec_related_images,
                 _sec_fp,
+                sec_route,
             ) = item
             prior_attempts = (
                 checkpoints.get_indeterminate_attempts(stage="render", work_unit=f"section:{gidx}")
@@ -1344,14 +1512,17 @@ class GeminiStructurizer(Structurizer):
                 validate_content=checkpoints is not None,
                 prior_attempts=prior_attempts,
                 checkpoints=checkpoints,
+                route=sec_route,
             )
 
         async def _on_render_done(
-            item: tuple[int, dict[str, Any], list[int], str, str, list[bytes], str],
+            item: tuple[
+                int, dict[str, Any], list[int], str, str, list[bytes], str, SectionRenderRoute
+            ],
             result: tuple[int, Section, str | None, str | None],
         ) -> None:
             nonlocal render_done
-            gidx, _sec_data, _sec_slides, _frag, _ctx, _imgs, sec_fp = item
+            gidx, _sec_data, _sec_slides, _frag, _ctx, _imgs, sec_fp, _sec_route = item
             idx, section, used_model, used_effort = result
             render_done += 1
             pct = 50 + int((render_done / max(total_renders, 1)) * 50)
@@ -1401,10 +1572,8 @@ class GeminiStructurizer(Structurizer):
 
         if pending_render_items:
             if budget_task_id is not None:
-                await self._reserve_required_budget(
-                    budget_task_id,
-                    [(self._render_models, len(pending_render_items))],
-                )
+                render_demands = [(list(item[7].models), 1) for item in pending_render_items]
+                await self._reserve_required_budget(budget_task_id, render_demands)
             await run_bounded_stage(
                 pending_render_items,
                 _render_worker,

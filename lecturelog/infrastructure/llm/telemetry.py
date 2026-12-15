@@ -44,6 +44,8 @@ EventType = Literal[
     "quota_limit_unconfigured",
     "operation_skipped",
     "checkpoint_hit",
+    "render_route_selected",
+    "render_quality_signal",
     "operation_finished",
 ]
 
@@ -112,6 +114,8 @@ class RouterAttemptEvent:
     daily_requests_used: int | None = None
     daily_requests_limit: int | None = None
     unconfigured_dimensions: tuple[str, ...] = ()
+    complexity_signals: tuple[str, ...] = ()
+    quality_signals: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -153,6 +157,8 @@ class RouterAttemptEvent:
             "daily_requests_used": self.daily_requests_used,
             "daily_requests_limit": self.daily_requests_limit,
             "unconfigured_dimensions": list(self.unconfigured_dimensions),
+            "complexity_signals": list(self.complexity_signals),
+            "quality_signals": list(self.quality_signals),
         }
 
 
@@ -181,6 +187,15 @@ class StageAttemptSummary:
     estimated_input_tokens: int = 0
     provider_quota_events: int = 0
     local_budget_blocks: int = 0
+    total_duration_ms: float = 0.0
+    render_sections_total: int = 0
+    render_lite_routed: int = 0
+    render_complex_routed: int = 0
+    render_quality_escalations: int = 0
+    render_escalation_rate: float = 0.0
+    render_lite_escalation_rate: float = 0.0
+    quality_errors: int = 0
+    overload_errors: int = 0
 
 
 @dataclass(frozen=True)
@@ -208,6 +223,15 @@ class TaskAttemptSummary:
     estimated_input_tokens: int = 0
     provider_quota_events: int = 0
     local_budget_blocks: int = 0
+    total_duration_ms: float = 0.0
+    render_sections_total: int = 0
+    render_lite_routed: int = 0
+    render_complex_routed: int = 0
+    render_quality_escalations: int = 0
+    render_escalation_rate: float = 0.0
+    render_lite_escalation_rate: float = 0.0
+    quality_errors: int = 0
+    overload_errors: int = 0
     by_stage: dict[str, StageAttemptSummary] = field(default_factory=dict)
 
 
@@ -259,6 +283,9 @@ class RouterTelemetryRegistry:
         self._estimated_input_tokens: Counter[tuple[str, str]] = Counter()
         self._provider_quota_signals: Counter[tuple[str, str, str]] = Counter()
         self._local_budget_blocks: Counter[tuple[str, str, str]] = Counter()
+        self._render_routes: Counter[tuple[str, str]] = Counter()
+        self._render_quality_signals: Counter[tuple[str, str, str]] = Counter()
+        self._render_quality_escalations: Counter[tuple[str, str]] = Counter()
 
     def record(self, event: RouterAttemptEvent) -> None:
         bucket = self._events_by_task.get(event.task_id)
@@ -322,6 +349,15 @@ class RouterTelemetryRegistry:
             self._unconfigured_scopes[scope] += 1
         elif event.event_type == "checkpoint_hit":
             self._checkpoint_hits[(event.stage, model)] += 1
+        elif event.event_type == "render_route_selected":
+            complexity = event.route_change_reason or "unknown"
+            self._render_routes[(event.outcome, complexity)] += 1
+        elif event.event_type == "render_quality_signal":
+            for sig in event.quality_signals or ("unspecified",):
+                self._render_quality_signals[(model, sig, event.outcome)] += 1
+            if event.outcome == "escalated_to_flash":
+                primary_sig = event.quality_signals[0] if event.quality_signals else "quality"
+                self._render_quality_escalations[(model, primary_sig)] += 1
 
     def events_for(self, task_id: str) -> tuple[RouterAttemptEvent, ...]:
         return tuple(self._events_by_task.get(task_id, ()))
@@ -360,6 +396,13 @@ class RouterTelemetryRegistry:
                     "estimated_input_tokens": 0,
                     "provider_quota_events": 0,
                     "local_budget_blocks": 0,
+                    "total_duration_ms": 0.0,
+                    "render_sections_total": 0,
+                    "render_lite_routed": 0,
+                    "render_complex_routed": 0,
+                    "render_quality_escalations": 0,
+                    "quality_errors": 0,
+                    "overload_errors": 0,
                 },
             )
 
@@ -377,6 +420,11 @@ class RouterTelemetryRegistry:
                 st["sent_prompt_bytes"] += int(ev.prompt_bytes or 0)
                 if ev.model:
                     st["models_and_efforts"].add((ev.model, ev.effort))
+                if ev.http_status in (429, 503) or ev.outcome in (
+                    "rate_limited",
+                    "upstream_error",
+                ):
+                    st["overload_errors"] += 1
             elif ev.event_type == "response_with_usage":
                 st["responses_with_usage"] += 1
                 st["prompt_tokens"] += int(ev.prompt_tokens or 0)
@@ -413,6 +461,22 @@ class RouterTelemetryRegistry:
                 st["checkpoint_hits"] += 1
                 if ev.model:
                     st["models_and_efforts"].add((ev.model, ev.effort))
+            elif ev.event_type == "render_route_selected":
+                st["render_sections_total"] += 1
+                if ev.outcome in ("lite_standalone", "lite_ordinary"):
+                    st["render_lite_routed"] += 1
+                elif ev.outcome == "flash_complex":
+                    st["render_complex_routed"] += 1
+            elif ev.event_type == "render_quality_signal":
+                if ev.outcome == "escalated_to_flash":
+                    st["render_quality_escalations"] += 1
+                    st["quality_errors"] += 1
+                elif ev.outcome == "rejected":
+                    st["quality_errors"] += 1
+            elif ev.event_type == "operation_finished":
+                st["total_duration_ms"] = round(
+                    st["total_duration_ms"] + float(ev.duration_ms or 0.0), 3
+                )
 
         by_stage = {
             name: StageAttemptSummary(
@@ -441,6 +505,23 @@ class RouterTelemetryRegistry:
                 estimated_input_tokens=vals["estimated_input_tokens"],
                 provider_quota_events=vals["provider_quota_events"],
                 local_budget_blocks=vals["local_budget_blocks"],
+                total_duration_ms=vals["total_duration_ms"],
+                render_sections_total=vals["render_sections_total"],
+                render_lite_routed=vals["render_lite_routed"],
+                render_complex_routed=vals["render_complex_routed"],
+                render_quality_escalations=vals["render_quality_escalations"],
+                render_escalation_rate=(
+                    round(vals["render_quality_escalations"] / vals["render_sections_total"], 4)
+                    if vals["render_sections_total"] > 0
+                    else 0.0
+                ),
+                render_lite_escalation_rate=(
+                    round(vals["render_quality_escalations"] / vals["render_lite_routed"], 4)
+                    if vals["render_lite_routed"] > 0
+                    else 0.0
+                ),
+                quality_errors=vals["quality_errors"],
+                overload_errors=vals["overload_errors"],
             )
             for name, vals in stage_acc.items()
         }
@@ -451,6 +532,9 @@ class RouterTelemetryRegistry:
             key=lambda item: (item[0], item[1] or ""),
         )
         all_unconf = sorted({sc for s in by_stage.values() for sc in s.unconfigured_quota_scopes})
+        total_render_sections = sum(s.render_sections_total for s in by_stage.values())
+        total_render_lite = sum(s.render_lite_routed for s in by_stage.values())
+        total_render_escalations = sum(s.render_quality_escalations for s in by_stage.values())
         return TaskAttemptSummary(
             task_id=task_id,
             logical_operations=sum(s.logical_operations for s in by_stage.values()),
@@ -475,6 +559,23 @@ class RouterTelemetryRegistry:
             estimated_input_tokens=sum(s.estimated_input_tokens for s in by_stage.values()),
             provider_quota_events=sum(s.provider_quota_events for s in by_stage.values()),
             local_budget_blocks=sum(s.local_budget_blocks for s in by_stage.values()),
+            total_duration_ms=round(sum(s.total_duration_ms for s in by_stage.values()), 3),
+            render_sections_total=total_render_sections,
+            render_lite_routed=total_render_lite,
+            render_complex_routed=sum(s.render_complex_routed for s in by_stage.values()),
+            render_quality_escalations=total_render_escalations,
+            render_escalation_rate=(
+                round(total_render_escalations / total_render_sections, 4)
+                if total_render_sections > 0
+                else 0.0
+            ),
+            render_lite_escalation_rate=(
+                round(total_render_escalations / total_render_lite, 4)
+                if total_render_lite > 0
+                else 0.0
+            ),
+            quality_errors=sum(s.quality_errors for s in by_stage.values()),
+            overload_errors=sum(s.overload_errors for s in by_stage.values()),
             by_stage=by_stage,
         )
 
@@ -626,6 +727,30 @@ class RouterTelemetryRegistry:
                 {
                     "metric": "quota_local_budget_blocks_total",
                     "labels": {"stage": stage, "scope": scope, "reason": reason},
+                    "value": value,
+                }
+            )
+        for (route, complexity), value in sorted(self._render_routes.items()):
+            series.append(
+                {
+                    "metric": "render_route_selected_total",
+                    "labels": {"route": route, "complexity": complexity},
+                    "value": value,
+                }
+            )
+        for (model, signal, outcome), value in sorted(self._render_quality_signals.items()):
+            series.append(
+                {
+                    "metric": "render_quality_signals_total",
+                    "labels": {"model": model, "signal": signal, "outcome": outcome},
+                    "value": value,
+                }
+            )
+        for (from_model, reason), value in sorted(self._render_quality_escalations.items()):
+            series.append(
+                {
+                    "metric": "render_quality_escalations_total",
+                    "labels": {"from_model": from_model, "reason": reason},
                     "value": value,
                 }
             )
@@ -1081,6 +1206,58 @@ class ActiveOperation:
                 quota_scope=_safe_token(quota_scope),
                 quota_source="local_forecast",
                 unconfigured_dimensions=tuple(_safe_token(d) for d in unconfigured_dimensions),
+            ),
+            fallback_sink=fallback_sink,
+        )
+
+    def record_render_route(
+        self,
+        *,
+        route: str,
+        model: str | None,
+        effort: str | None,
+        complexity: str,
+        complexity_signals: tuple[str, ...] = (),
+        fallback_sink: RouterTelemetrySink | None = None,
+    ) -> None:
+        self.emit(
+            RouterAttemptEvent(
+                event_type="render_route_selected",
+                operation_id=self.operation_id,
+                task_id=self.task_id,
+                stage=self.stage,
+                work_unit=self.work_unit,
+                timestamp=self._wall_clock(),
+                model=_safe_token(model) if model else None,
+                effort=_safe_token(effort) if effort else None,
+                outcome=_safe_token(route),
+                route_change_reason=_safe_token(complexity),
+                complexity_signals=tuple(_safe_token(s) for s in complexity_signals),
+            ),
+            fallback_sink=fallback_sink,
+        )
+
+    def record_render_quality_signal(
+        self,
+        *,
+        model: str | None,
+        outcome: str,
+        quality_signals: tuple[str, ...] = (),
+        fallback_sink: RouterTelemetrySink | None = None,
+    ) -> None:
+        self.emit(
+            RouterAttemptEvent(
+                event_type="render_quality_signal",
+                operation_id=self.operation_id,
+                task_id=self.task_id,
+                stage=self.stage,
+                work_unit=self.work_unit,
+                timestamp=self._wall_clock(),
+                model=_safe_token(model or self.current_model),
+                attempt=max(self.attempt, 1),
+                http_attempt=self.http_attempt,
+                outcome=_safe_token(outcome),
+                quality_signals=tuple(_safe_token(s) for s in quality_signals),
             ),
             fallback_sink=fallback_sink,
         )
@@ -1700,4 +1877,69 @@ def compare_representation_runs(
         measured_prompt_tokens=measured_tokens,
         real_token_savings_verified=real_verified,
         by_stage=by_stage,
+    )
+
+
+@dataclass(frozen=True)
+class RenderProfileComparison:
+    """Сравнение контрольного Flash-прогона и опытного Lite/Complexity прогона."""
+
+    baseline_task_id: str
+    candidate_task_id: str
+    baseline_models_and_efforts: tuple[tuple[str, str | None], ...]
+    candidate_models_and_efforts: tuple[tuple[str, str | None], ...]
+    baseline_render_sections: int
+    candidate_render_sections: int
+    candidate_lite_routed: int
+    candidate_complex_routed: int
+    candidate_quality_escalations: int
+    candidate_escalation_rate: float
+    candidate_lite_escalation_rate: float
+    baseline_duration_ms: float
+    candidate_duration_ms: float
+    duration_delta_ms: float
+    baseline_http_attempts: int
+    candidate_http_attempts: int
+    baseline_prompt_tokens: int
+    candidate_prompt_tokens: int
+    baseline_output_tokens: int
+    candidate_output_tokens: int
+    candidate_quality_errors: int
+    candidate_overload_errors: int
+    is_live_measurement: bool = False
+
+
+def compare_render_profile_runs(
+    baseline: TaskAttemptSummary,
+    candidate: TaskAttemptSummary,
+    *,
+    is_live_measurement: bool = False,
+) -> RenderProfileComparison:
+    """Сравнить прогоны оформления по доле эскалаций, времени, расходу и причинам ошибок."""
+    base_render = baseline.by_stage.get("render", StageAttemptSummary())
+    cand_render = candidate.by_stage.get("render", StageAttemptSummary())
+    return RenderProfileComparison(
+        baseline_task_id=baseline.task_id,
+        candidate_task_id=candidate.task_id,
+        baseline_models_and_efforts=base_render.models_and_efforts,
+        candidate_models_and_efforts=cand_render.models_and_efforts,
+        baseline_render_sections=base_render.render_sections_total,
+        candidate_render_sections=cand_render.render_sections_total,
+        candidate_lite_routed=cand_render.render_lite_routed,
+        candidate_complex_routed=cand_render.render_complex_routed,
+        candidate_quality_escalations=cand_render.render_quality_escalations,
+        candidate_escalation_rate=cand_render.render_escalation_rate,
+        candidate_lite_escalation_rate=cand_render.render_lite_escalation_rate,
+        baseline_duration_ms=base_render.total_duration_ms,
+        candidate_duration_ms=cand_render.total_duration_ms,
+        duration_delta_ms=round(cand_render.total_duration_ms - base_render.total_duration_ms, 3),
+        baseline_http_attempts=base_render.router_http_attempts,
+        candidate_http_attempts=cand_render.router_http_attempts,
+        baseline_prompt_tokens=base_render.prompt_tokens,
+        candidate_prompt_tokens=cand_render.prompt_tokens,
+        baseline_output_tokens=base_render.output_tokens,
+        candidate_output_tokens=cand_render.output_tokens,
+        candidate_quality_errors=cand_render.quality_errors,
+        candidate_overload_errors=cand_render.overload_errors,
+        is_live_measurement=is_live_measurement,
     )

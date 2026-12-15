@@ -10,6 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from lecturelog.config.model_policy import (
     DEFAULT_FLASH_MODELS,
+    DEFAULT_RENDER_LITE_MODELS,
     DEFAULT_VIDEO_QC_MODELS,
     sanitize_stage_models,
 )
@@ -18,6 +19,7 @@ from lecturelog.config.quota_policy import QuotaPacingPolicy, build_pacing_polic
 _BASE = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 _YOUTUBE_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks4a", "socks5", "socks5h"})
 _DEFAULT_FLASH_CSV = ",".join(DEFAULT_FLASH_MODELS)
+_DEFAULT_RENDER_LITE_CSV = ",".join(DEFAULT_RENDER_LITE_MODELS)
 _DEFAULT_VIDEO_QC_CSV = ",".join(DEFAULT_VIDEO_QC_MODELS)
 
 
@@ -84,6 +86,14 @@ class LlmConfig(BaseSettings):
     # Контрольный профиль оформления остаётся на Flash (эксперименты Lite здесь
     # не включаются по умолчанию и задаются оператором явно при необходимости).
     models_render: str = Field(_DEFAULT_FLASH_CSV, alias="LLM_MODELS_RENDER")
+    # Независимый профиль оформления разделов:
+    # - flash (по умолчанию): текущий проверенный Flash без Lite и без эвристики;
+    # - lite: одиночный Lite с ограниченным исправлением дефектов на Flash;
+    # - complexity: локальный выбор по сложности (обычный раздел -> Lite, сложный -> Flash).
+    render_profile: Literal["flash", "lite", "complexity"] = Field(
+        "flash", alias="LLM_RENDER_PROFILE"
+    )
+    models_render_lite: str = Field(_DEFAULT_RENDER_LITE_CSV, alias="LLM_MODELS_RENDER_LITE")
     # Потолок ответа (включая reasoning-токены). Обрезанный JSON рвал каталог
     # слайдов молча, поэтому по умолчанию берём предел самих моделей Gemini.
     max_tokens: int = Field(65536, alias="LLM_MAX_TOKENS")
@@ -103,6 +113,8 @@ class LlmConfig(BaseSettings):
     effort_split: str = Field("medium", alias="LLM_EFFORT_SPLIT")
     effort_subsplit: str = Field("medium", alias="LLM_EFFORT_SUBSPLIT")
     effort_render: str = Field("medium", alias="LLM_EFFORT_RENDER")
+    # Отдельный effort для Lite-оформления (пусто — наследует LLM_EFFORT_RENDER).
+    effort_render_lite: str = Field("", alias="LLM_EFFORT_RENDER_LITE")
     # Сопоставление слайдов идёт строго структурированными ответами: с ростом
     # reasoning модель хуже держит схему (пропускает обязательные поля), поэтому
     # у матчера свой effort, независимый от контентных стадий.
@@ -155,6 +167,11 @@ class LlmConfig(BaseSettings):
             stage="LLM_MODELS_RENDER",
             fallback_on_empty=DEFAULT_FLASH_MODELS,
         )
+        render_lite = sanitize_stage_models(
+            _split_csv(self.models_render_lite),
+            stage="LLM_MODELS_RENDER_LITE",
+            fallback_on_empty=DEFAULT_RENDER_LITE_MODELS,
+        )
         slide_match = sanitize_stage_models(
             _split_csv(self.models_slide_match),
             stage="LLM_MODELS_SLIDE_MATCH",
@@ -183,6 +200,7 @@ class LlmConfig(BaseSettings):
         self.models_split = ",".join(split)
         self.models_subsplit = ",".join(subsplit)
         self.models_render = ",".join(render)
+        self.models_render_lite = ",".join(render_lite)
         self.models_slide_match = ",".join(slide_match)
         self.models_slide_match_legacy_pass1 = ",".join(legacy_pass1)
         self.models_slide_match_legacy_pass2 = ",".join(legacy_pass2)
@@ -208,6 +226,14 @@ class LlmConfig(BaseSettings):
     @property
     def render_models(self) -> list[str]:
         return _split_csv(self.models_render)
+
+    @property
+    def render_lite_models(self) -> list[str]:
+        return _split_csv(self.models_render_lite)
+
+    @property
+    def effort_render_lite_resolved(self) -> str:
+        return self.effort_render_lite.strip() or self.effort_render
 
     @property
     def slide_match_models(self) -> list[str]:
