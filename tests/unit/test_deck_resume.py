@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,6 +36,7 @@ from lecturelog.domain.media_source import AudioSource
 from lecturelog.domain.models import Task, TaskLease
 from lecturelog.domain.ports import ExportResult
 from lecturelog.domain.slides import SlideAsset, StructurizeContext
+from lecturelog.infrastructure.export.obsidian_exporter import ObsidianExporter
 from lecturelog.infrastructure.llm.telemetry import (
     RouterTelemetryRegistry,
     bind_task_telemetry,
@@ -150,6 +152,8 @@ class _ScriptedDeckLlm:
         legacy_rough: dict[str, list[int]] | None = None,
         legacy_fine: dict[int, dict[str, list[int]]] | None = None,
         fail_on: dict[tuple[str, str], int] | None = None,
+        cancel_on: dict[tuple[str, str], int] | None = None,
+        render_overrides: dict[str, str] | None = None,
         model_name: str = "gemini-3-flash",
     ) -> None:
         self._catalog_entries = catalog_entries
@@ -157,6 +161,8 @@ class _ScriptedDeckLlm:
         self._legacy_rough = legacy_rough or {"0": [1, 2], "1": [3]}
         self._legacy_fine = legacy_fine or {0: {"0": [1], "1": [2]}, 1: {"0": [1]}}
         self._fail_on = dict(fail_on or {})
+        self._cancel_on = dict(cancel_on or {})
+        self._render_overrides = dict(render_overrides or {})
         self._model_name = model_name
         self.calls: list[tuple[str, str]] = []
         self.render_prompts: dict[str, str] = {}
@@ -176,6 +182,9 @@ class _ScriptedDeckLlm:
         self.calls.append((stage, work_unit))
 
         key = (stage, work_unit)
+        if self._cancel_on.get(key, 0) > 0:
+            self._cancel_on[key] -= 1
+            raise asyncio.CancelledError(f"Injected cancellation at {stage}:{work_unit}")
         if self._fail_on.get(key, 0) > 0:
             self._fail_on[key] -= 1
             raise RuntimeError(f"Injected crash at {stage}:{work_unit}")
@@ -251,6 +260,8 @@ class _ScriptedDeckLlm:
             return json.dumps(self._legacy_fine.get(topic_idx, {}), ensure_ascii=False)
         if stage == "render":
             self.render_prompts[work_unit] = prompt
+            if work_unit in self._render_overrides:
+                return self._render_overrides[work_unit]
             if work_unit == "section:0":
                 return (
                     "В этом разделе рассматривается протокол консенсуса Raft и выборы лидера "
@@ -692,14 +703,13 @@ async def test_structurize_resume_matches_continuous_run_across_modes(
     # 2. Прерванный прогон + возобновление.
     repo, storage, task, lease, engine = await _make_repo_and_task(f"task-mode-{mode}")
     try:
-        # В v2/shadow ломаем вторую группу каталога (slides:3) на 1-м прогоне;
-        # в legacy ломаем stage 3b topic:1.
+        # В legacy/shadow ломаем stage 3b (slide_match_sections topic:1) после сохранения
+        # topic:0; в v2 ломаем render section:1 после завершения каталога и verify
+        # (обрывы внутри каталога и verify в v2 проверяются отдельным тестом).
         fail_map: dict[tuple[str, str], int]
         if mode == "legacy":
             fail_map = {("slide_match_sections", "topic:1"): 1}
         elif mode == "v2":
-            # Падаем на render section:1 после завершения каталога и verify,
-            # плюс отдельно проверяем обрыв каталога через прямой fail на verify.
             fail_map = {("render", "section:1"): 1}
         else:  # shadow
             fail_map = {("slide_match_sections", "topic:1"): 1}
@@ -1192,3 +1202,429 @@ async def test_no_slides_mode_and_task_ownership_lost_propagation(
             )
     finally:
         await engine2.dispose()
+
+
+@pytest.mark.asyncio
+async def test_v2_interruption_mid_catalog_and_mid_semantic_verify(
+    tmp_path: Path,
+) -> None:
+    pdf_path = _make_pdf(
+        tmp_path / "deck.pdf",
+        [
+            "Raft AppendEntries RequestVote выборы лидера",
+            "B-tree сбалансированные листья поиск по диапазону",
+            "Алгоритм Дейкстры кратчайшие пути приоритетная очередь",
+        ],
+    )
+    assets = await DocumentSlideProvider(slides_path=pdf_path).get_slides(
+        output_dir=tmp_path / "slides"
+    )
+    srt_path = tmp_path / "lecture.srt"
+    srt_path.write_text(SAMPLE_SRT, encoding="utf-8")
+
+    # Эталонный непрерывный прогон в v2.
+    llm_cont = _ScriptedDeckLlm(
+        catalog_entries=_default_catalog_entries(),
+        verify_responses=_default_verify_responses(),
+    )
+    res_cont = await _make_structurizer(llm_cont, mode="v2").structurize(
+        srt_path=srt_path,
+        output_dir=tmp_path / "cont_v2",
+        slide_assets=assets,
+    )
+
+    # Сценарий 1: обрыв между батчами каталога — ("slide_catalog", "slides:3") после "slides:1,2".
+    repo1, storage1, task1, lease1, engine1 = await _make_repo_and_task("task-v2-mid-catalog")
+    try:
+        llm_cat = _ScriptedDeckLlm(
+            catalog_entries=_default_catalog_entries(),
+            verify_responses=_default_verify_responses(),
+            cancel_on={("slide_catalog", "slides:3"): 1},
+        )
+        s_cat = _make_structurizer(llm_cat, mode="v2")
+        registry1 = RouterTelemetryRegistry()
+
+        session1 = await _make_session(repo1, storage1, task1, lease1, tmp_path / "cp_cat_1")
+        with (
+            bind_task_telemetry(task1.task_id, registry1),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await s_cat.structurize(
+                srt_path=srt_path,
+                output_dir=tmp_path / "res_cat_1",
+                slide_assets=assets,
+                checkpoints=session1,
+            )
+
+        assert ("slide_catalog", "slides:1,2") in llm_cat.calls
+        assert ("slide_catalog", "slides:3") in llm_cat.calls
+        saved_mid_cat = await repo1.get(task1.task_id)
+        assert saved_mid_cat is not None
+        cp_mid_cat = parse_task_checkpoints(saved_mid_cat.checkpoints)
+        assert "slides:1,2" in cp_mid_cat.slide_catalog_batches
+        assert "slides:3" not in cp_mid_cat.slide_catalog_batches
+
+        llm_cat.calls.clear()
+        session2 = await _make_session(repo1, storage1, task1, lease1, tmp_path / "cp_cat_2")
+        with bind_task_telemetry(task1.task_id, registry1):
+            res_cat = await s_cat.structurize(
+                srt_path=srt_path,
+                output_dir=tmp_path / "res_cat_2",
+                slide_assets=assets,
+                checkpoints=session2,
+            )
+
+        assert ("slide_catalog", "slides:1,2") not in llm_cat.calls
+        assert ("slide_catalog", "slides:3") in llm_cat.calls
+        assert [t.model_dump() for t in res_cat.topics] == [t.model_dump() for t in res_cont.topics]
+        assert res_cat.slide_assignments == res_cont.slide_assignments
+        assert res_cat.slide_placements == res_cont.slide_placements
+    finally:
+        await engine1.dispose()
+
+    # Сценарий 2: обрыв внутри slide_semantic_verify — ("slide_semantic_verify", "slide:2")
+    # после завершения "slide:1".
+    repo2, storage2, task2, lease2, engine2 = await _make_repo_and_task("task-v2-mid-verify")
+    try:
+        llm_ver = _ScriptedDeckLlm(
+            catalog_entries=_default_catalog_entries(),
+            verify_responses=_default_verify_responses(),
+            cancel_on={("slide_semantic_verify", "slide:2"): 1},
+        )
+        s_ver = _make_structurizer(llm_ver, mode="v2")
+        registry2 = RouterTelemetryRegistry()
+
+        session3 = await _make_session(repo2, storage2, task2, lease2, tmp_path / "cp_ver_1")
+        with (
+            bind_task_telemetry(task2.task_id, registry2),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await s_ver.structurize(
+                srt_path=srt_path,
+                output_dir=tmp_path / "res_ver_1",
+                slide_assets=assets,
+                checkpoints=session3,
+            )
+
+        assert ("slide_semantic_verify", "slide:1") in llm_ver.calls
+        assert ("slide_semantic_verify", "slide:2") in llm_ver.calls
+        saved_mid_ver = await repo2.get(task2.task_id)
+        assert saved_mid_ver is not None
+        cp_mid_ver = parse_task_checkpoints(saved_mid_ver.checkpoints)
+        assert "1" in cp_mid_ver.slide_semantic_verifications
+        assert "2" not in cp_mid_ver.slide_semantic_verifications
+
+        llm_ver.calls.clear()
+        session4 = await _make_session(repo2, storage2, task2, lease2, tmp_path / "cp_ver_2")
+        with bind_task_telemetry(task2.task_id, registry2):
+            res_ver = await s_ver.structurize(
+                srt_path=srt_path,
+                output_dir=tmp_path / "res_ver_2",
+                slide_assets=assets,
+                checkpoints=session4,
+            )
+
+        assert ("slide_catalog", "slides:1,2") not in llm_ver.calls
+        assert ("slide_catalog", "slides:3") not in llm_ver.calls
+        assert ("slide_semantic_verify", "slide:1") not in llm_ver.calls
+        assert ("slide_semantic_verify", "slide:2") in llm_ver.calls
+        assert ("slide_semantic_verify", "slide:3") in llm_ver.calls
+        assert [t.model_dump() for t in res_ver.topics] == [t.model_dump() for t in res_cont.topics]
+        assert res_ver.slide_assignments == res_cont.slide_assignments
+        assert res_ver.slide_placements == res_cont.slide_placements
+    finally:
+        await engine2.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resume_preserves_unbound_vs_unmentioned_and_all_export_placements(
+    tmp_path: Path,
+) -> None:
+    # 4 слайда:
+    # 1 -> discussed (inline внутри текста раздела 0)
+    # 2 -> unbound + stronger_competitor (section_gallery в разделе 1)
+    # 3 -> unmentioned + no_candidates (appendix)
+    # 4 -> unmentioned + service_role / blank (appendix)
+    pdf_path = _make_pdf(
+        tmp_path / "deck_mixed.pdf",
+        [
+            "Raft AppendEntries RequestVote выборы лидера",
+            "B-tree сбалансированные листья поиск по диапазону и протокол Raft",
+            "Квантовая механика уравнение Шрёдингера гамильтониан",
+            "",
+        ],
+    )
+    assets = await DocumentSlideProvider(slides_path=pdf_path).get_slides(
+        output_dir=tmp_path / "slides"
+    )
+    srt_path = tmp_path / "lecture.srt"
+    srt_path.write_text(SAMPLE_SRT, encoding="utf-8")
+
+    catalog_entries = {
+        1: _default_catalog_entries()[1],
+        2: {
+            "slide_num": 2,
+            "role": "content",
+            "title": "Индексы B-tree и консенсус",
+            "visible_text": "B-tree сбалансированные листья поиск по диапазону и протокол Raft",
+            "source_concepts": ["B-tree", "индексы", "сбалансированные листья"],
+            "transcript_language_terms": [
+                "B-tree",
+                "сбалансированные листья",
+                "поиск по диапазону",
+                "Raft",
+            ],
+            "visual_summary": "Дерево B-tree со сбалансированными листьями и поиском по диапазону",
+            "formulas": [],
+            "proper_nouns": ["B-tree", "Raft"],
+        },
+        3: {
+            "slide_num": 3,
+            "role": "content",
+            "title": "Квантовая механика",
+            "visible_text": "Квантовая механика уравнение Шрёдингера гамильтониан",
+            "source_concepts": ["квантовая механика", "гамильтониан"],
+            "transcript_language_terms": ["уравнение Шрёдингера"],
+            "visual_summary": "Волновая функция частицы в потенциальной яме",
+            "formulas": [],
+            "proper_nouns": ["Schrodinger"],
+        },
+        4: {
+            "slide_num": 4,
+            "role": "blank",
+            "title": None,
+            "visible_text": "",
+            "source_concepts": [],
+            "transcript_language_terms": [],
+            "visual_summary": "",
+            "formulas": [],
+            "proper_nouns": [],
+        },
+    }
+    # Судья для слайда 2 указывает на раздел 0 (Raft), но лексически раздел 1 (B-tree)
+    # заметно сильнее -> margin < min_margin -> unbound(stronger_competitor) в section_gallery(1).
+    verify_responses = {
+        1: _default_verify_responses()[1],
+        2: [
+            json.dumps(
+                {
+                    "slide_num": 2,
+                    "global_section_id": 0,
+                    "semantic_tier": "explicit",
+                    "evidence_block_ids": [1, 2],
+                    "evidence_quote": "Узлы Raft обмениваются сообщениями AppendEntries",
+                },
+                ensure_ascii=False,
+            )
+        ],
+        3: [
+            json.dumps(
+                {
+                    "slide_num": 3,
+                    "global_section_id": 0,
+                    "semantic_tier": "none",
+                    "evidence_block_ids": [],
+                    "evidence_quote": "",
+                },
+                ensure_ascii=False,
+            )
+        ],
+    }
+    render_overrides = {
+        "section:0": (
+            "В этом разделе рассматривается протокол консенсуса Raft и выборы лидера "
+            "через AppendEntries и RequestVote.\n\n"
+            "Завершающий абзац раздела подводит итог механизма репликации."
+        ),
+    }
+
+    # Непрерывный эталон.
+    llm_cont = _ScriptedDeckLlm(
+        catalog_entries=catalog_entries,
+        verify_responses=verify_responses,
+        render_overrides=render_overrides,
+    )
+    res_cont = await _make_structurizer(llm_cont, mode="v2").structurize(
+        srt_path=srt_path,
+        output_dir=tmp_path / "cont_mixed",
+        slide_assets=assets,
+    )
+
+    # Прерванный и возобновлённый прогон.
+    repo, storage, task, lease, engine = await _make_repo_and_task("task-mixed-statuses")
+    try:
+        llm_res = _ScriptedDeckLlm(
+            catalog_entries=catalog_entries,
+            verify_responses=verify_responses,
+            fail_on={("render", "section:1"): 1},
+            render_overrides=render_overrides,
+        )
+        s_res = _make_structurizer(llm_res, mode="v2")
+        registry = RouterTelemetryRegistry()
+
+        session1 = await _make_session(repo, storage, task, lease, tmp_path / "cp_mix_1")
+        with (
+            bind_task_telemetry(task.task_id, registry),
+            pytest.raises(RuntimeError, match="Injected crash"),
+        ):
+            await s_res.structurize(
+                srt_path=srt_path,
+                output_dir=tmp_path / "res_mix_1",
+                slide_assets=assets,
+                checkpoints=session1,
+            )
+
+        session2 = await _make_session(repo, storage, task, lease, tmp_path / "cp_mix_2")
+        with bind_task_telemetry(task.task_id, registry):
+            res_resumed = await s_res.structurize(
+                srt_path=srt_path,
+                output_dir=tmp_path / "res_mix_2",
+                slide_assets=assets,
+                checkpoints=session2,
+            )
+
+        # Статусы и status_reason идентичны эталону и не ослабляют требования к доказательствам.
+        assert res_resumed.slide_assignments == res_cont.slide_assignments
+        assert res_resumed.slide_placements == res_cont.slide_placements
+
+        by_slide = {a.slide_num: a for a in res_resumed.slide_assignments}
+        assert by_slide[1].match_status == "discussed"
+        assert by_slide[1].status_reason is None
+        assert by_slide[1].global_section_id == 0
+
+        assert by_slide[2].match_status == "unbound"
+        assert by_slide[2].status_reason == "stronger_competitor"
+        assert by_slide[2].global_section_id == 1
+
+        assert by_slide[3].match_status == "unmentioned"
+        assert by_slide[3].status_reason == "no_candidates"
+        assert by_slide[3].global_section_id is None
+
+        assert by_slide[4].match_status == "unmentioned"
+        assert by_slide[4].status_reason == "service_role"
+        assert by_slide[4].global_section_id is None
+
+        placements_by_slide = {p.slide_num: p for p in res_resumed.slide_placements}
+        assert placements_by_slide[1].output_kind == "inline"
+        assert placements_by_slide[1].global_section_id == 0
+        assert placements_by_slide[2].output_kind == "section_gallery"
+        assert placements_by_slide[2].global_section_id == 1
+        assert placements_by_slide[3].output_kind == "appendix"
+        assert placements_by_slide[3].global_section_id is None
+        assert placements_by_slide[4].output_kind == "appendix"
+        assert placements_by_slide[4].global_section_id is None
+
+        # Реальный ObsidianExporter: inline, section_gallery, appendix и отсутствие дублей.
+        exporter = ObsidianExporter()
+        exp_cont = await exporter.export(
+            res_cont.topics,
+            media_fragments=[],
+            output_dir=tmp_path / "export_cont",
+            media_kind="audio",
+            slide_assets=assets,
+            slide_placements=res_cont.slide_placements,
+        )
+        exp_resumed = await exporter.export(
+            res_resumed.topics,
+            media_fragments=[],
+            output_dir=tmp_path / "export_resumed",
+            media_kind="audio",
+            slide_assets=assets,
+            slide_placements=res_resumed.slide_placements,
+        )
+        md_cont = (exp_cont.output_root / "конспект.md").read_text(encoding="utf-8")
+        md_resumed = (exp_resumed.output_root / "конспект.md").read_text(encoding="utf-8")
+        assert md_resumed == md_cont
+        assert "<!-- slide:" not in md_resumed
+
+        # Каждый слайд встроен ровно один раз — без дублей.
+        for idx in (1, 2, 3, 4):
+            assert md_resumed.count(f"slides/slide-0{idx}.") == 1
+
+        # 1. Inline: слайд 1 внутри текста раздела 0 (между первым и вторым абзацем).
+        sec0_start = md_resumed.index("## Протокол Raft")
+        sec1_start = md_resumed.index("## Индексы B-tree")
+        topic2_start = md_resumed.index("# Тема 2: Графы")
+        appendix_start = md_resumed.index("# Непривязанные слайды")
+
+        sec0_body = md_resumed[sec0_start:sec1_start]
+        assert "slides/slide-01." in sec0_body
+        assert (
+            sec0_body.index("AppendEntries и RequestVote")
+            < sec0_body.index("slides/slide-01.")
+            < sec0_body.index("Завершающий абзац раздела")
+        )
+
+        # 2. Section gallery: unbound-слайд 2 после текста раздела 1, до следующей темы.
+        sec1_body = md_resumed[sec1_start:topic2_start]
+        assert "slides/slide-02." in sec1_body
+        assert sec1_body.index("быстрый поиск по диапазону") < sec1_body.index("slides/slide-02.")
+
+        # 3. Appendix: unmentioned-слайды 3 и 4 в блоке приложения.
+        appendix_body = md_resumed[appendix_start:]
+        assert "## Слайд 3" in appendix_body
+        assert "slides/slide-03." in appendix_body
+        assert "## Слайд 4" in appendix_body
+        assert "slides/slide-04." in appendix_body
+        assert "slides/slide-01." not in appendix_body
+        assert "slides/slide-02." not in appendix_body
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_loaders_reject_corrupt_section_id_and_bool_ints(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    # _deserialize_catalog_entry отклоняет bool в slide_num.
+    with pytest.raises(ValueError, match="некорректный slide_num"):
+        TaskCheckpointSession._deserialize_catalog_entry(
+            {
+                "slide_num": True,
+                "role": "content",
+                "title": "T",
+                "visible_text": "text",
+                "visual_summary": "",
+            }
+        )
+
+    # load_slide_semantic_verify возвращает None (пересчёт через LLM) при битом
+    # first_verdict_section_id (не-числовая строка или bool), а не падает с ValueError.
+    repo, storage, task, lease, engine = await _make_repo_and_task("task-corrupt-sec-id")
+    try:
+        for bad_sec_id in ("not-an-int", True):
+            session = await _make_session(repo, storage, task, lease, tmp_path / "cp_bad")
+            ref = await session.save_slide_semantic_verify(
+                plan_id="plan-1",
+                slide_num=1,
+                decision="strong_pending_recheck",
+                fingerprint="fp-1",
+                srt_sha256="srt-1",
+                raw_response='{"slide_num": 1}',
+                first_verdict_section_id=0,
+                first_verdict_tier="strong",
+                model="gemini-3-flash",
+            )
+            payload = json.loads(storage.objects[ref.artifact.key].decode("utf-8"))
+            payload["first_verdict_section_id"] = bad_sec_id
+            raw_bytes = json.dumps(
+                payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+            storage.objects[ref.artifact.key] = raw_bytes
+            new_sha = hashlib.sha256(raw_bytes).hexdigest()
+            ref_in_state = session._state.slide_semantic_verifications["1"]
+            ref_in_state.artifact.sha256 = new_sha
+            ref_in_state.artifact.size_bytes = len(raw_bytes)
+
+            loaded = await session.load_slide_semantic_verify(
+                plan_id="plan-1",
+                slide_num=1,
+                fingerprint="fp-1",
+                srt_sha256="srt-1",
+                allowed_models=["gemini-3-flash"],
+            )
+            assert loaded is None
+    finally:
+        await engine.dispose()

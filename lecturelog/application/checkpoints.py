@@ -1462,13 +1462,15 @@ class TaskCheckpointSession:
             extracted_text = item.get("extracted_text")
             text_quality = item.get("native_text_quality")
             if (
-                slide_num != idx
+                isinstance(slide_num, bool)
+                or slide_num != idx
                 or not isinstance(filename, str)
                 or safe_input_filename(filename, default="") != filename
                 or not isinstance(key, str)
                 or not is_valid_checkpoint_key(self._task.task_id, key)
                 or not isinstance(expected_sha, str)
                 or not isinstance(expected_size, int)
+                or isinstance(expected_size, bool)
                 or expected_size <= 0
                 or not isinstance(extracted_text, str)
                 or text_quality not in {"good", "sparse", "none"}
@@ -1621,7 +1623,7 @@ class TaskCheckpointSession:
         }:
             raise ValueError(f"недопустимая роль слайда: {role!r}")
         slide_num = raw.get("slide_num")
-        if not isinstance(slide_num, int) or slide_num < 1:
+        if not isinstance(slide_num, int) or isinstance(slide_num, bool) or slide_num < 1:
             raise ValueError(f"некорректный slide_num: {slide_num!r}")
         title = raw.get("title")
         if title is not None and not isinstance(title, str):
@@ -1797,7 +1799,15 @@ class TaskCheckpointSession:
         if not isinstance(raw_response, str) or not raw_response.strip():
             return None
         raw_sec_id = payload.get("first_verdict_section_id")
-        first_verdict_section_id = int(raw_sec_id) if raw_sec_id is not None else None
+        if raw_sec_id is None:
+            first_verdict_section_id = None
+        elif isinstance(raw_sec_id, bool):
+            return None
+        else:
+            try:
+                first_verdict_section_id = int(raw_sec_id)
+            except (TypeError, ValueError):
+                return None
         raw_tier = payload.get("first_verdict_tier")
         first_verdict_tier = str(raw_tier) if raw_tier is not None else None
         return LoadedSlideSemanticVerify(
