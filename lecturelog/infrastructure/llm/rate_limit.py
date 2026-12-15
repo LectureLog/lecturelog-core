@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import re
@@ -203,6 +204,40 @@ def _parse_google_payload(
                         )
 
     kinds = {v.kind for v in violations}
+    if not violations and isinstance(data, dict):
+        error_obj = data.get("error") if isinstance(data.get("error"), dict) else data
+        msg_lower = str(error_obj.get("message") or "").lower()
+        if any(
+            tok in msg_lower
+            for tok in (
+                "per_day",
+                "perday",
+                "requests_per_day",
+                "daily quota",
+                "daily limit",
+            )
+        ):
+            kinds.add("rpd")
+        if any(
+            tok in msg_lower
+            for tok in (
+                "tokens_per_minute",
+                "tokensperminute",
+                "input_token_count",
+            )
+        ):
+            kinds.add("tpm")
+        if any(
+            tok in msg_lower
+            for tok in (
+                "requests_per_minute",
+                "requestsperminute",
+                "per_minute",
+                "perminute",
+            )
+        ):
+            kinds.add("rpm")
+
     positive_hints = [
         h for h in (retry_info_seconds, retry_after_seconds) if h is not None and h > 0.0
     ]
@@ -249,8 +284,42 @@ def _extract_error_obj(payload: Any) -> dict[str, Any] | None:
     return parsed
 
 
-def _extract_metadata(error: Any) -> dict[str, Any]:
-    candidates: list[Any] = [getattr(error, "body", None)]
+def _object_to_error_dict(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, (dict, str)):
+        return _extract_error_obj(value)
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = model_dump()
+        except Exception:
+            dumped = None
+        if dumped is not None:
+            return _extract_error_obj(dumped)
+    inner_error = getattr(value, "error", None)
+    if inner_error is not None and inner_error is not value:
+        inner_dict = _object_to_error_dict(inner_error)
+        if inner_dict is not None:
+            return inner_dict
+    extracted: dict[str, Any] = {}
+    for attr in ("code", "status", "message", "details", "metadata"):
+        attr_val = getattr(value, attr, None)
+        if attr_val is not None:
+            if attr == "metadata" and callable(getattr(attr_val, "model_dump", None)):
+                with contextlib.suppress(Exception):
+                    attr_val = attr_val.model_dump()
+            extracted[attr] = attr_val
+    return extracted or None
+
+
+def _iter_error_candidates(error: Any) -> list[Any]:
+    if isinstance(error, (dict, str)):
+        return [error]
+    candidates: list[Any] = []
+    body = getattr(error, "body", None)
+    if body is not None:
+        candidates.append(body)
     response = getattr(error, "response", None)
     if response is not None:
         try:
@@ -259,12 +328,28 @@ def _extract_metadata(error: Any) -> dict[str, Any]:
             text = getattr(response, "text", None)
             if isinstance(text, str):
                 candidates.append(text)
+    candidates.append(error)
+    return candidates
 
-    for candidate in candidates:
-        err_obj = _extract_error_obj(candidate)
+
+def _extract_primary_error_obj(error: Any) -> dict[str, Any] | None:
+    for candidate in _iter_error_candidates(error):
+        err_obj = _object_to_error_dict(candidate)
+        if isinstance(err_obj, dict):
+            return err_obj
+    return None
+
+
+def _extract_metadata(error: Any) -> dict[str, Any]:
+    for candidate in _iter_error_candidates(error):
+        err_obj = _object_to_error_dict(candidate)
         if not isinstance(err_obj, dict):
             continue
-        meta = _maybe_parse_json(err_obj.get("metadata"))
+        raw_meta = err_obj.get("metadata")
+        if callable(getattr(raw_meta, "model_dump", None)):
+            with contextlib.suppress(Exception):
+                raw_meta = raw_meta.model_dump()
+        meta = _maybe_parse_json(raw_meta)
         if isinstance(meta, dict):
             return meta
     return {}
@@ -288,6 +373,7 @@ def parse_rate_limit_error(
     headers = getattr(response, "headers", None) if response is not None else None
     retry_after = _parse_retry_after_header(headers, now=now)
 
+    primary_err_obj = _extract_primary_error_obj(error)
     metadata = _extract_metadata(error)
     provider_name = (
         str(metadata["provider_name"]) if metadata.get("provider_name") is not None else None
@@ -295,6 +381,8 @@ def parse_rate_limit_error(
     is_byok = metadata.get("is_byok") if isinstance(metadata.get("is_byok"), bool) else None
 
     raw_current = metadata.get("raw")
+    if raw_current is None or (isinstance(raw_current, str) and not raw_current.strip()):
+        raw_current = primary_err_obj
     kind, ttl, violations, retry_info = _parse_google_payload(
         raw_current,
         seconds_to_midnight=seconds_to_midnight,

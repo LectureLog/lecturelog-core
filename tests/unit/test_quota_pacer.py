@@ -476,3 +476,135 @@ async def test_llm_client_propagates_429_byok_401_and_circuit_open_blocks_to_pac
         await client3.call("p", ["google/gemini-3.5-flash-lite"])
     blk_503 = await store.get_block(QuotaScope("default", "gemini-3.5-flash-lite"))
     assert blk_503 is not None and blk_503.blocked_kind == "upstream_5xx"
+
+
+@pytest.mark.asyncio
+async def test_pacer_heartbeat_retries_transient_errors_and_stops_on_false() -> None:
+    store = InMemoryQuotaStore()
+    scope = QuotaScope("default", "gemini-3.6-flash")
+    policy = QuotaPacingPolicy(
+        global_max_inflight=2,
+        limits={scope: QuotaGroupLimit(rpm=60.0)},
+    )
+    cd = ModelCooldown()
+    pacer = GlobalQuotaPacer(
+        store=store,
+        policy=policy,
+        cooldown=cd,
+        permit_ttl_s=0.4,
+        heartbeat_interval_s=0.04,
+    )
+
+    calls = 0
+    orig_renew = store.renew_permit
+
+    async def flaky_renew(permit_id: str, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise RuntimeError("transient db error")
+        if calls == 3:
+            return await orig_renew(permit_id, **kwargs)
+        return False
+
+    store.renew_permit = flaky_renew  # type: ignore[method-assign]
+
+    acquired = await pacer.acquire(["google/gemini-3.6-flash"])
+    assert isinstance(acquired, AcquiredPermit)
+    try:
+        # Ждём 2 временных сбоя, 1 успешное продление и 1 возврат False -> остановка.
+        for _ in range(40):
+            if calls >= 4:
+                break
+            await asyncio.sleep(0.02)
+        assert calls >= 4
+        hb = pacer._heartbeats.get(acquired.permit.permit_id)
+        if hb is not None:
+            await asyncio.wait_for(hb, timeout=1.0)
+        calls_after_stop = calls
+        await asyncio.sleep(0.08)
+        assert calls == calls_after_stop
+    finally:
+        await pacer.release(acquired, outcome="ok")
+        await pacer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pacer_scope_cache_and_explicit_rpm_jitter() -> None:
+    clock = _VirtualClock()
+    store = InMemoryQuotaStore(clock=clock.dt)
+    scope = QuotaScope("default", "gemini-3.6-flash")
+    policy = QuotaPacingPolicy(
+        global_max_inflight=4,
+        limits={scope: QuotaGroupLimit(rpm=60.0)},
+    )
+    cd = ModelCooldown(time_func=clock.wall, sleep_func=clock.sleep)
+    await cd.mark_rate_limited("google/gemini-3.6-flash", 10.0, kind="rpm")
+
+    pacer = GlobalQuotaPacer(
+        store=store,
+        policy=policy,
+        cooldown=cd,
+        clock=clock.monotonic,
+        wall_clock=clock.wall,
+        sleep=clock.sleep,
+        jitter=lambda: 0.5,
+        heartbeat_interval_s=None,
+    )
+    start_mono = clock.monotonic()
+    acquired = await pacer.acquire(["google/gemini-3.6-flash"])
+    assert isinstance(acquired, AcquiredPermit)
+    # 10.0 + min(0.5, 10.0 * 0.15) * 0.5 = 10.25
+    assert clock.monotonic() - start_mono == pytest.approx(10.25)
+    await pacer.release(acquired, outcome="ok")
+    await pacer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pacer_scope_cache_deduplicates_db_calls_in_single_pass() -> None:
+    store = InMemoryQuotaStore()
+    scope = QuotaScope("default", "gemini-3.6-flash")
+    policy = QuotaPacingPolicy(
+        global_max_inflight=4,
+        scarce_max_inflight=1,
+        limits={scope: QuotaGroupLimit(rpm=5.0, max_inflight=1)},
+    )
+    cd = ModelCooldown()
+    pacer = GlobalQuotaPacer(
+        store=store,
+        policy=policy,
+        cooldown=cd,
+        poll_interval_s=0.05,
+        heartbeat_interval_s=None,
+    )
+
+    try_calls = 0
+    orig_try = store.try_acquire
+
+    async def counting_try(**kwargs):
+        nonlocal try_calls
+        try_calls += 1
+        return await orig_try(**kwargs)
+
+    store.try_acquire = counting_try  # type: ignore[method-assign]
+
+    first = await pacer.acquire(["google/gemini-3.6-flash"], task_id="t0")
+    assert isinstance(first, AcquiredPermit)
+    try_calls = 0
+
+    waiters = [
+        asyncio.create_task(
+            pacer.acquire(["google/gemini-3.6-flash"], task_id=f"t{i}", wait_timeout_s=0.08)
+        )
+        for i in range(1, 7)
+    ]
+    await asyncio.sleep(0.02)
+    # Все 6 ожидающих за один непродуктивный цикл делят кеш scope_inflight и _next_poll_mono,
+    # а не бьют в store по 6 раз на каждый проход.
+    assert try_calls <= 6
+
+    for w in waiters:
+        w.cancel()
+    await asyncio.gather(*waiters, return_exceptions=True)
+    await pacer.release(first, outcome="ok")
+    await pacer.aclose()

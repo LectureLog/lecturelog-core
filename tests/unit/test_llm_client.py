@@ -890,3 +890,122 @@ async def test_http_200_choice_overload_handled_identically_to_http_503():
         "google/gemini-3.6-flash",
     ]
     assert slept == [_NETWORK_BACKOFF_S_EXPECTED]
+
+
+@pytest.mark.asyncio
+async def test_http200_body_429_rpd_all_models_raises_deferrable_quota_blocked() -> None:
+    from types import SimpleNamespace
+
+    from lecturelog.domain.exceptions import LlmCallError
+
+    rpd_raw = json.dumps(
+        {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {
+                                "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                                "quotaMetric": (
+                                    "generativelanguage.googleapis.com/"
+                                    "generate_content_free_tier_requests"
+                                ),
+                                "quotaValue": "20",
+                            }
+                        ],
+                    }
+                ],
+            }
+        }
+    )
+    err_payload = {
+        "code": 429,
+        "message": "Provider returned error",
+        "metadata": {"provider_name": "Google AI Studio", "is_byok": True, "raw": rpd_raw},
+    }
+    resp_no_choices = SimpleNamespace(choices=[], error=err_payload, usage=None)
+    resp_choice_err = _truncated_resp("partial", choice_error=err_payload)
+
+    cooldown = ModelCooldown()
+    fake = FakeAsyncOpenAI([resp_no_choices, resp_choice_err])
+    client = LlmClient(fake, cooldown, max_attempts_required=2)
+
+    with pytest.raises(LlmCallError) as exc_info:
+        await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+
+    err = exc_info.value
+    assert err.outcome == "quota_blocked"
+    assert err.quota_kind == "rpd"
+    assert err.rpd_deferrable is True
+    assert err.attempts_used == 2
+    for m in ("google/gemini-3.6-flash", "google/gemini-3.5-flash"):
+        blk = await cooldown.next_available([m])
+        assert blk is not None and blk.kind == "rpd"
+
+
+@pytest.mark.asyncio
+async def test_http200_body_401_non_byok_fails_fast_and_byok_fails_over() -> None:
+    from types import SimpleNamespace
+
+    from lecturelog.domain.exceptions import LlmCallError
+
+    cooldown = ModelCooldown()
+    non_byok_resp = SimpleNamespace(
+        choices=[],
+        error={"code": 401, "message": "Invalid API key"},
+        usage=None,
+    )
+    fake1 = FakeAsyncOpenAI([non_byok_resp, _resp("should-not-run")])
+    client1 = LlmClient(fake1, cooldown, max_attempts_required=3)
+
+    with pytest.raises(LlmCallError) as exc_info:
+        await client1.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+    assert exc_info.value.outcome == "auth_error"
+    assert exc_info.value.attempts_used == 1
+    assert len(fake1.chat.completions.kwargs_history) == 1
+
+    byok_resp = SimpleNamespace(
+        choices=[],
+        error={
+            "code": 401,
+            "message": "API key not valid",
+            "metadata": {"provider_name": "Google AI Studio", "is_byok": True},
+        },
+        usage=None,
+    )
+    fake2 = FakeAsyncOpenAI([byok_resp, _resp("fallback-ok")])
+    client2 = LlmClient(fake2, cooldown, max_attempts_required=3)
+    out = await client2.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+    assert out == "fallback-ok"
+    blk = await cooldown.next_available(["google/gemini-3.6-flash"])
+    assert blk is not None and blk.kind == "byok_auth"
+
+
+@pytest.mark.asyncio
+async def test_http200_malformed_choices_type_and_json_decode_error_failover() -> None:
+    from types import SimpleNamespace
+
+    cooldown = ModelCooldown()
+    fake = FakeAsyncOpenAI(
+        [
+            SimpleNamespace(choices="oops", error=None, usage=None),
+            json.JSONDecodeError("Expecting value", "", 0),
+            _resp("recovered"),
+        ]
+    )
+    client = LlmClient(fake, cooldown, max_attempts_required=3)
+    out = await client.call(
+        "q",
+        models=[
+            "google/gemini-3.6-flash",
+            "google/gemini-3.5-flash",
+            "google/gemini-3.5-flash-lite",
+        ],
+    )
+    assert out == "recovered"
+    assert len(fake.chat.completions.kwargs_history) == 3
+    blk_json = await cooldown.next_available(["google/gemini-3.5-flash"])
+    assert blk_json is not None and blk_json.kind == "invalid_json"

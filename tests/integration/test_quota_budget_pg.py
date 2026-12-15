@@ -269,3 +269,182 @@ async def test_pg_pacific_dst_reset_and_concurrent_starts_no_double_counting(
     )
     snap = await store.budget_snapshot(scope, now=t_after + timedelta(milliseconds=60))
     assert snap.daily_requests_used == 2
+
+
+async def test_pg_expired_permit_reconciles_tokens_and_last_reserved_slot_restores(
+    pg_budget_env,
+):
+    """NEG-04c + NEG-03c на PostgreSQL:
+    1) Поздний release_permit на истёкшем permit идемпотентно сверяет actual_input_tokens.
+    2) Отмена последнего слота резерва (1 -> 0) до отправки восстанавливает резерв в тот же
+       Pacific-день и не восстанавливает после смены суток.
+    """
+    _pg_url, _engine, session_factory = pg_budget_env
+    store = PostgresQuotaStore(session_factory=session_factory)
+    scope = QuotaScope("pg-wave2", "gemini-3.6-flash")
+    policy = QuotaPacingPolicy(
+        default_project_group="pg-wave2",
+        global_max_inflight=4,
+        limits={scope: QuotaGroupLimit(rpm=600.0, tpm=50_000, rpd=10)},
+    )
+    t0 = datetime(2026, 5, 10, 18, 0, 0, tzinfo=UTC)
+
+    # 1) NEG-04c: истёкший permit получает позднюю сверку actual_input_tokens.
+    d_exp = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="holder-exp",
+        policy=policy,
+        permit_ttl_s=1.0,
+        estimated_input_tokens=1000,
+        now=t0,
+    )
+    assert d_exp.granted and d_exp.permit is not None
+
+    d_next = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="holder-next",
+        policy=policy,
+        permit_ttl_s=10.0,
+        estimated_input_tokens=500,
+        now=t0 + timedelta(seconds=2),
+    )
+    assert d_next.granted and d_next.permit is not None
+
+    late_ok = await store.release_permit(
+        d_exp.permit.permit_id,
+        holder_id="holder-exp",
+        outcome="ok",
+        actual_input_tokens=3200,
+        now=t0 + timedelta(seconds=3),
+    )
+    assert late_ok is False
+    snap_tpm = await store.budget_snapshot(scope, now=t0 + timedelta(seconds=3))
+    assert snap_tpm.tpm_window_used == 3700
+
+    # Повторный вызов не перезаписывает actual_input_tokens.
+    await store.release_permit(
+        d_exp.permit.permit_id,
+        holder_id="holder-exp",
+        outcome="ok",
+        actual_input_tokens=111,
+        now=t0 + timedelta(seconds=4),
+    )
+    assert (
+        await store.budget_snapshot(scope, now=t0 + timedelta(seconds=4))
+    ).tpm_window_used == 3700
+    await store.release_permit(
+        d_next.permit.permit_id,
+        holder_id="holder-next",
+        outcome="ok",
+        actual_input_tokens=500,
+        now=t0 + timedelta(seconds=4),
+    )
+
+    # 2) NEG-03c: последний (1 -> 0) слот резерва восстанавливается при cancelled_before_send.
+    res = await store.reserve_task_budget(
+        task_id="lec-last-slot",
+        scope=scope,
+        required_requests=1,
+        policy=policy,
+        now=t0 + timedelta(seconds=5),
+    )
+    assert res.granted and res.reserved_requests == 1
+
+    d_res = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="holder-res",
+        policy=policy,
+        permit_ttl_s=10.0,
+        task_id="lec-last-slot",
+        now=t0 + timedelta(seconds=6),
+    )
+    assert d_res.granted and d_res.permit is not None
+    assert (
+        await store.budget_snapshot(scope, now=t0 + timedelta(seconds=6))
+    ).daily_requests_reserved == 0
+
+    cancelled = await store.release_permit(
+        d_res.permit.permit_id,
+        holder_id="holder-res",
+        outcome="cancelled_before_send",
+        now=t0 + timedelta(seconds=7),
+    )
+    assert cancelled is True
+    snap_restored = await store.budget_snapshot(scope, now=t0 + timedelta(seconds=7))
+    assert snap_restored.daily_requests_reserved == 1
+
+
+async def test_pg_fairness_handoff_and_wake_listener(pg_budget_env):
+    """SCEN-2 на PostgreSQL: уступка слота конкурирующему holder_id и LISTEN/NOTIFY wake."""
+    _pg_url, _engine, session_factory = pg_budget_env
+    store = PostgresQuotaStore(session_factory=session_factory)
+    scope = QuotaScope("pg-fair", "gemini-3.6-flash")
+    policy = QuotaPacingPolicy(
+        default_project_group="pg-fair",
+        global_max_inflight=1,
+        limits={scope: QuotaGroupLimit(rpm=60000.0)},
+    )
+    t0 = datetime(2026, 5, 10, 18, 0, 0, tzinfo=UTC)
+
+    woke = asyncio.Event()
+    await store.ensure_wake_listener(woke.set)
+    try:
+        d_a = await store.try_acquire(
+            scope=scope,
+            model="google/gemini-3.6-flash",
+            holder_id="pg-proc-A",
+            policy=policy,
+            permit_ttl_s=10.0,
+            now=t0,
+        )
+        assert d_a.granted and d_a.permit is not None
+
+        d_b_wait = await store.try_acquire(
+            scope=scope,
+            model="google/gemini-3.6-flash",
+            holder_id="pg-proc-B",
+            policy=policy,
+            permit_ttl_s=10.0,
+            now=t0 + timedelta(milliseconds=10),
+        )
+        assert not d_b_wait.granted
+
+        await store.release_permit(
+            d_a.permit.permit_id,
+            holder_id="pg-proc-A",
+            outcome="ok",
+            now=t0 + timedelta(milliseconds=20),
+        )
+        await asyncio.wait_for(woke.wait(), timeout=2.0)
+
+        d_a_again = await store.try_acquire(
+            scope=scope,
+            model="google/gemini-3.6-flash",
+            holder_id="pg-proc-A",
+            policy=policy,
+            permit_ttl_s=10.0,
+            now=t0 + timedelta(milliseconds=40),
+        )
+        assert not d_a_again.granted
+
+        d_b_grant = await store.try_acquire(
+            scope=scope,
+            model="google/gemini-3.6-flash",
+            holder_id="pg-proc-B",
+            policy=policy,
+            permit_ttl_s=10.0,
+            now=t0 + timedelta(milliseconds=50),
+        )
+        assert d_b_grant.granted and d_b_grant.permit is not None
+        await store.release_permit(
+            d_b_grant.permit.permit_id,
+            holder_id="pg-proc-B",
+            outcome="ok",
+            now=t0 + timedelta(milliseconds=60),
+        )
+    finally:
+        await store.remove_wake_listener(woke.set)
+        await store.aclose()

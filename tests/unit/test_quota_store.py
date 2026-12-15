@@ -276,3 +276,158 @@ async def test_permit_ttl_expiry_renewal_and_monotonic_blocks(store_and_clock):
     assert not d_blocked.granted
     assert d_blocked.reason == "blocked"
     assert d_blocked.blocked_kind == "rpd"
+
+
+@pytest.mark.asyncio
+async def test_inmemory_expired_permit_reconciles_actual_tokens_idempotently() -> None:
+    clock = _MutableClock()
+    store = InMemoryQuotaStore(clock=clock)
+    scope = QuotaScope("default", "gemini-3.6-flash")
+    policy = QuotaPacingPolicy(
+        global_max_inflight=2,
+        limits={scope: QuotaGroupLimit(rpm=60.0, tpm=10_000, rpd=10)},
+    )
+
+    d1 = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="h1",
+        policy=policy,
+        permit_ttl_s=1.0,
+        estimated_input_tokens=1000,
+    )
+    assert d1.granted and d1.permit is not None
+
+    clock.advance(2.0)
+    # Новый acquire явно закрывает истёкший permit как expired.
+    d2 = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="h2",
+        policy=policy,
+        permit_ttl_s=10.0,
+        estimated_input_tokens=500,
+    )
+    assert d2.granted and d2.permit is not None
+
+    # Поздний release истёкшего permit сверяет actual_input_tokens один раз и возвращает False.
+    ok1 = await store.release_permit(
+        d1.permit.permit_id, holder_id="h1", outcome="ok", actual_input_tokens=4000
+    )
+    assert ok1 is False
+    snap1 = await store.budget_snapshot(scope)
+    assert snap1.tpm_window_used == 4500
+
+    # Повторный поздний release не перезаписывает уже сверенные токены.
+    ok2 = await store.release_permit(
+        d1.permit.permit_id, holder_id="h1", outcome="ok", actual_input_tokens=999
+    )
+    assert ok2 is False
+    snap2 = await store.budget_snapshot(scope)
+    assert snap2.tpm_window_used == 4500
+
+
+@pytest.mark.asyncio
+async def test_inmemory_last_reserved_slot_cancel_restores_reservation_same_day_only() -> None:
+    clock = _MutableClock()
+    store = InMemoryQuotaStore(clock=clock)
+    scope = QuotaScope("default", "gemini-3.6-flash")
+    policy = QuotaPacingPolicy(
+        global_max_inflight=4,
+        limits={scope: QuotaGroupLimit(rpm=600.0, tpm=100_000, rpd=5)},
+    )
+
+    res = await store.reserve_task_budget(
+        task_id="lec-1", scope=scope, required_requests=1, policy=policy
+    )
+    assert res.granted and res.reserved_requests == 1
+
+    # Списание последнего (1 -> 0) слота резерва.
+    d1 = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="h1",
+        policy=policy,
+        permit_ttl_s=10.0,
+        task_id="lec-1",
+    )
+    assert d1.granted and d1.permit is not None
+    assert (await store.budget_snapshot(scope)).daily_requests_reserved == 0
+
+    # Отмена до отправки в тот же Pacific-день восстанавливает резерв до 1.
+    released = await store.release_permit(
+        d1.permit.permit_id, holder_id="h1", outcome="cancelled_before_send"
+    )
+    assert released is True
+    snap = await store.budget_snapshot(scope)
+    assert snap.daily_requests_used == 0
+    assert snap.daily_requests_reserved == 1
+
+    # Повторный захват без резерва (другой task_id) не создаёт фантомный резерв при отмене.
+    clock.advance(0.2)
+    d_other = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="h2",
+        policy=policy,
+        permit_ttl_s=10.0,
+        task_id="lec-no-res",
+    )
+    assert d_other.granted and d_other.permit is not None
+    await store.release_permit(
+        d_other.permit.permit_id, holder_id="h2", outcome="cancelled_before_send"
+    )
+    assert (await store.budget_snapshot(scope)).daily_requests_reserved == 1
+
+
+@pytest.mark.asyncio
+async def test_inmemory_fairness_handoff_yields_to_competing_holder() -> None:
+    clock = _MutableClock()
+    store = InMemoryQuotaStore(clock=clock)
+    scope = QuotaScope("default", "gemini-3.6-flash")
+    policy = QuotaPacingPolicy(
+        global_max_inflight=1,
+        limits={scope: QuotaGroupLimit(rpm=60000.0)},
+    )
+
+    d_a1 = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="proc-A",
+        policy=policy,
+        permit_ttl_s=10.0,
+    )
+    assert d_a1.granted and d_a1.permit is not None
+
+    # proc-B получает отказ и регистрируется как ожидающий.
+    d_b_wait = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="proc-B",
+        policy=policy,
+        permit_ttl_s=10.0,
+    )
+    assert not d_b_wait.granted and d_b_wait.reason in ("scope_inflight", "global_inflight")
+
+    # proc-A освобождает слот и сразу пытается забрать его повторно — обязан уступить proc-B.
+    await store.release_permit(d_a1.permit.permit_id, holder_id="proc-A", outcome="ok")
+    clock.advance(0.02)
+    d_a_yield = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="proc-A",
+        policy=policy,
+        permit_ttl_s=10.0,
+    )
+    assert not d_a_yield.granted
+    assert d_a_yield.reason in ("scope_inflight", "global_inflight")
+
+    d_b_grant = await store.try_acquire(
+        scope=scope,
+        model="google/gemini-3.6-flash",
+        holder_id="proc-B",
+        policy=policy,
+        permit_ttl_s=10.0,
+    )
+    assert d_b_grant.granted and d_b_grant.permit is not None
+    await store.release_permit(d_b_grant.permit.permit_id, holder_id="proc-B", outcome="ok")

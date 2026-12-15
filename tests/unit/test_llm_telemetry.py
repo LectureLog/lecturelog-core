@@ -667,3 +667,85 @@ def test_record_skipped_operation_updates_summary_and_metrics_without_task_id():
         },
     ]
     assert "task-skip-1" not in json.dumps(metrics.to_dict(), ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_transport_mid_body_read_error_records_indeterminate_not_ok() -> None:
+    from lecturelog.infrastructure.llm.telemetry import AttemptTrackingTransport
+
+    class _FailingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"choices": ['
+            raise httpx.RemoteProtocolError("peer closed connection mid-body")
+
+        async def aclose(self) -> None:
+            return None
+
+    class _InnerTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                stream=_FailingStream(),
+                request=request,
+            )
+
+    registry = RouterTelemetryRegistry()
+    transport = AttemptTrackingTransport(_InnerTransport(), telemetry=registry)
+
+    with (
+        bind_task_telemetry("task-mid-body", registry),
+        llm_operation("structurize", "chunk-1", sink=registry) as op,
+    ):
+        op.begin_attempt(1, "google/gemini-3.6-flash")
+        req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+        with pytest.raises(httpx.RemoteProtocolError):
+            await transport.handle_async_request(req)
+
+    events = registry.events_for("task-mid-body")
+    http_events = [e for e in events if e.event_type == "router_http_attempt"]
+    assert len(http_events) == 1
+    assert http_events[0].http_status == 200
+    assert http_events[0].outcome == "network_error"
+    assert http_events[0].indeterminate is True
+    assert any(
+        e.event_type == "attempt_indeterminate" and e.outcome == "network_error" for e in events
+    )
+
+
+def test_llm_operation_finished_outcome_ok_after_rejected_first_attempt_and_failover() -> None:
+    registry = RouterTelemetryRegistry()
+    with (
+        bind_task_telemetry("task-failover-ok", registry),
+        llm_operation("structurize", "sec-1", sink=registry) as op,
+    ):
+        op.begin_attempt(1, "google/gemini-3.6-flash")
+        op.record_http_attempt(
+            model="google/gemini-3.6-flash",
+            http_status=200,
+            outcome="ok",
+            duration_ms=10.0,
+        )
+        op.reject("empty_choices")
+
+        op.begin_attempt(2, "google/gemini-3.5-flash")
+        op.record_http_attempt(
+            model="google/gemini-3.5-flash",
+            http_status=200,
+            outcome="ok",
+            duration_ms=12.0,
+        )
+        op.record_response_with_usage(
+            model="google/gemini-3.5-flash",
+            prompt_tokens=100,
+            output_tokens=20,
+        )
+
+    events = registry.events_for("task-failover-ok")
+    rejected_events = [e for e in events if e.event_type == "result_rejected"]
+    finished_events = [e for e in events if e.event_type == "operation_finished"]
+    assert len(rejected_events) == 1
+    assert rejected_events[0].outcome == "empty_choices"
+    assert len(finished_events) == 1
+    assert finished_events[0].outcome == "ok"
+    assert finished_events[0].result_accepted is None

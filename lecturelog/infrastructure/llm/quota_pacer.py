@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import random
 import socket
 import time
 from collections import defaultdict, deque
@@ -45,6 +46,17 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PERMIT_TTL_S = 30.0
 _DEFAULT_HEARTBEAT_INTERVAL_S = 10.0
 _DEFAULT_POLL_INTERVAL_S = 0.1
+_CACHEABLE_SCOPE_REASONS = frozenset(
+    {
+        "scope_inflight",
+        "pacing",
+        "rpm_window",
+        "probe_in_progress",
+        "blocked",
+        "rpd_exhausted",
+        "rpd_zero_limit",
+    }
+)
 
 
 def _default_holder_id() -> str:
@@ -184,6 +196,7 @@ class GlobalQuotaPacer:
         clock: Callable[[], float] | None = None,
         wall_clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
+        jitter: Callable[[], float] | None = None,
     ) -> None:
         if permit_ttl_s <= 0:
             raise ValueError("permit_ttl_s должен быть > 0")
@@ -207,9 +220,15 @@ class GlobalQuotaPacer:
         self._clock = clock or time.monotonic
         self._wall_clock = wall_clock or cooldown.now
         self._sleep = sleep
+        self._jitter = jitter or random.random
+        self._jitter_explicit = jitter is not None
 
         self._dispatch_lock = asyncio.Lock()
         self._wake_event = asyncio.Event()
+        self._dispatch_gen: int = 0
+        self._last_unproductive_gen: int = -1
+        self._next_poll_mono: float = 0.0
+        self._wake_listener_registered: bool = False
         self._waiter_seq = 0
         self._queues_by_task: dict[str, deque[_Waiter]] = {}
         self._rr_order: deque[str] = deque()
@@ -248,11 +267,14 @@ class GlobalQuotaPacer:
         return sum(len(q) for q in self._queues_by_task.values())
 
     def _notify_waiters(self) -> None:
+        self._dispatch_gen += 1
+        self._next_poll_mono = 0.0
         old = self._wake_event
         self._wake_event = asyncio.Event()
         old.set()
 
     def _enqueue_locked(self, waiter: _Waiter) -> None:
+        self._dispatch_gen += 1
         queue = self._queues_by_task.get(waiter.task_key)
         if queue is None:
             queue = deque()
@@ -340,29 +362,61 @@ class GlobalQuotaPacer:
         interval = self._heartbeat_interval_s
 
         async def _beat() -> None:
+            expires_mono = self._clock() + self._permit_ttl_s
+            consecutive_errors = 0
+            max_consecutive_errors = 5
+            next_sleep = interval
             try:
                 while True:
                     sleep_fn = self._sleep or asyncio.sleep
-                    await sleep_fn(interval)
+                    await sleep_fn(next_sleep)
                     if permit.permit_id in self._released_permits:
                         return
-                    renewed = await self._store.renew_permit(
-                        permit.permit_id,
-                        holder_id=self._holder_id,
-                        ttl_s=self._permit_ttl_s,
-                        now=self._now_dt(),
-                    )
+                    attempt_started_mono = self._clock()
+                    try:
+                        renewed = await self._store.renew_permit(
+                            permit.permit_id,
+                            holder_id=self._holder_id,
+                            ttl_s=self._permit_ttl_s,
+                            now=self._now_dt(),
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        consecutive_errors += 1
+                        remaining_s = expires_mono - self._clock()
+                        if remaining_s <= 0 or consecutive_errors >= max_consecutive_errors:
+                            logger.warning(
+                                "Heartbeat разрешения %s (scope=%s) остановлен после %d ошибок "
+                                "(остаток TTL=%.3f с)",
+                                permit.permit_id,
+                                permit.scope.key,
+                                consecutive_errors,
+                                remaining_s,
+                                exc_info=True,
+                            )
+                            return
+                        logger.debug(
+                            "Временная ошибка продления разрешения %s (scope=%s, попытка %d/%d)",
+                            permit.permit_id,
+                            permit.scope.key,
+                            consecutive_errors,
+                            max_consecutive_errors,
+                            exc_info=True,
+                        )
+                        next_sleep = min(
+                            interval,
+                            max(0.01, interval * 0.25) * (2 ** (consecutive_errors - 1)),
+                            max(0.005, remaining_s * 0.5),
+                        )
+                        continue
                     if not renewed:
                         return
+                    consecutive_errors = 0
+                    expires_mono = attempt_started_mono + self._permit_ttl_s
+                    next_sleep = interval
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.debug(
-                    "Не удалось продлить временное разрешение %s (scope=%s)",
-                    permit.permit_id,
-                    permit.scope.key,
-                    exc_info=True,
-                )
 
         self._heartbeats[permit.permit_id] = asyncio.create_task(_beat())
 
@@ -390,6 +444,7 @@ class GlobalQuotaPacer:
         waiter: _Waiter,
         now_mono: float,
         now_dt: datetime,
+        scope_cache: dict[str, QuotaDecision] | None = None,
     ) -> str:
         if waiter.deadline_monotonic is not None and now_mono >= waiter.deadline_monotonic:
             self._remove_waiter_locked(waiter)
@@ -450,19 +505,29 @@ class GlobalQuotaPacer:
                     continue
                 picked_model, is_probe = picked
 
-            decision = await self._store.try_acquire(
-                scope=scope,
-                model=picked_model,
-                holder_id=self._holder_id,
-                policy=self._policy,
-                permit_ttl_s=self._permit_ttl_s,
-                task_id=waiter.task_id,
-                stage=waiter.stage,
-                estimated_input_tokens=waiter.estimated_input_tokens,
-                priority=waiter.priority,
-                overload_threshold=overload_threshold,
-                now=now_dt,
-            )
+            cached_decision = scope_cache.get(scope.key) if scope_cache is not None else None
+            if cached_decision is not None:
+                decision = cached_decision
+            else:
+                decision = await self._store.try_acquire(
+                    scope=scope,
+                    model=picked_model,
+                    holder_id=self._holder_id,
+                    policy=self._policy,
+                    permit_ttl_s=self._permit_ttl_s,
+                    task_id=waiter.task_id,
+                    stage=waiter.stage,
+                    estimated_input_tokens=waiter.estimated_input_tokens,
+                    priority=waiter.priority,
+                    overload_threshold=overload_threshold,
+                    now=now_dt,
+                )
+                if (
+                    not decision.granted
+                    and scope_cache is not None
+                    and decision.reason in _CACHEABLE_SCOPE_REASONS
+                ):
+                    scope_cache[scope.key] = decision
             last_global_inflight = decision.global_inflight
 
             if decision.granted and decision.permit is not None:
@@ -729,7 +794,17 @@ class GlobalQuotaPacer:
                     )
                     waiter.ready_event.set()
                     return "resolved"
-            waiter.next_wait_s = max(0.0, soonest.remaining_seconds)
+            base_wait = max(0.0, soonest.remaining_seconds)
+            if (
+                soonest.kind in ("rpm", "tpm")
+                and base_wait > 0
+                and (self._sleep is None or self._jitter_explicit)
+            ):
+                jitter_val = max(0.0, min(1.0, float(self._jitter())))
+                base_wait += min(0.5, base_wait * 0.15) * jitter_val
+                if waiter.deadline_monotonic is not None:
+                    base_wait = min(base_wait, max(0.0, waiter.deadline_monotonic - now_mono))
+            waiter.next_wait_s = base_wait
             waiter.wait_probe_events = []
             return "waiting"
 
@@ -745,11 +820,13 @@ class GlobalQuotaPacer:
         return "global_full" if saw_global_full else "waiting"
 
     async def _dispatch_once_locked(self) -> None:
+        any_progress = False
         while True:
             made_progress = False
             global_full = False
             now_mono = self._clock()
             now_dt = self._now_dt()
+            scope_cache: dict[str, QuotaDecision] = {}
             for priority_pass in ("required", "optional"):
                 for task_key in list(self._rr_order):
                     queue = self._queues_by_task.get(task_key)
@@ -761,13 +838,18 @@ class GlobalQuotaPacer:
                             priority_pass == "optional" and not is_optional
                         ):
                             continue
-                        status = await self._try_serve_waiter_locked(waiter, now_mono, now_dt)
+                        status = await self._try_serve_waiter_locked(
+                            waiter, now_mono, now_dt, scope_cache=scope_cache
+                        )
                         if status == "granted":
                             made_progress = True
+                            any_progress = True
+                            scope_cache.clear()
                             self._rotate_task_to_back_locked(task_key)
                             break
                         if status == "resolved":
                             made_progress = True
+                            any_progress = True
                             break
                         if status == "global_full":
                             global_full = True
@@ -785,6 +867,22 @@ class GlobalQuotaPacer:
                             pending_waiter.next_wait_s = self._poll_interval_s
             if not made_progress or global_full:
                 break
+
+        if not any_progress:
+            self._last_unproductive_gen = self._dispatch_gen
+            pending_waits = [
+                w.next_wait_s
+                for q in self._queues_by_task.values()
+                for w in q
+                if w.next_wait_s is not None
+            ]
+            if pending_waits:
+                min_wait = max(0.0, min(pending_waits))
+                self._next_poll_mono = self._clock() + min_wait if min_wait > 0 else 0.0
+            else:
+                self._next_poll_mono = 0.0
+        else:
+            self._next_poll_mono = 0.0
 
     async def _wait_step(
         self,
@@ -881,8 +979,18 @@ class GlobalQuotaPacer:
         returned_result = False
         try:
             while True:
+                need_wake_listener = False
                 async with self._dispatch_lock:
-                    if not waiter.ready_event.is_set():
+                    now_mono = self._clock()
+                    deadline_hit = deadline_mono is not None and now_mono >= deadline_mono
+                    skip_dispatch = (
+                        self._sleep is None
+                        and not deadline_hit
+                        and self._last_unproductive_gen == self._dispatch_gen
+                        and now_mono < self._next_poll_mono
+                        and waiter.next_wait_s is not None
+                    )
+                    if not waiter.ready_event.is_set() and not skip_dispatch:
                         await self._dispatch_once_locked()
                     if waiter.ready_event.is_set():
                         if waiter.error is not None:
@@ -892,7 +1000,11 @@ class GlobalQuotaPacer:
                         return waiter.result
 
                     wake_ev = self._wake_event
-                    delay = waiter.next_wait_s
+                    delay = (
+                        max(0.0, self._next_poll_mono - self._clock())
+                        if skip_dispatch
+                        else waiter.next_wait_s
+                    )
                     probe_events = list(waiter.wait_probe_events)
                     if deadline_mono is not None:
                         remaining = deadline_mono - self._clock()
@@ -901,6 +1013,14 @@ class GlobalQuotaPacer:
                             self._notify_waiters()
                             raise TimeoutError
                         delay = remaining if delay is None else min(delay, remaining)
+                    if self._sleep is None and not self._wake_listener_registered:
+                        self._wake_listener_registered = True
+                        need_wake_listener = True
+
+                if need_wake_listener:
+                    ensure_fn = getattr(self._store, "ensure_wake_listener", None)
+                    if callable(ensure_fn):
+                        await ensure_fn(self._notify_waiters)
 
                 await self._wait_step(
                     waiter=waiter,
@@ -1220,7 +1340,7 @@ class GlobalQuotaPacer:
         )
 
     async def aclose(self) -> None:
-        """Остановить все фоновые heartbeat-задачи при завершении приложения."""
+        """Остановить все фоновые heartbeat-задачи и LISTEN-подписку при завершении приложения."""
         tasks = list(self._heartbeats.values())
         self._heartbeats.clear()
         for task in tasks:
@@ -1228,3 +1348,8 @@ class GlobalQuotaPacer:
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self._wake_listener_registered:
+            self._wake_listener_registered = False
+            remove_fn = getattr(self._store, "remove_wake_listener", None)
+            if callable(remove_fn):
+                await remove_fn(self._notify_waiters)

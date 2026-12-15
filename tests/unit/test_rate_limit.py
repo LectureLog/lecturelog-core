@@ -265,3 +265,39 @@ def test_parse_rate_limit_error_extracts_previous_rpd_from_prod_401_fixture():
     assert parsed.kind == "unknown"
     assert len(parsed.previous_errors) == 3
     assert all(prev.kind == "rpd" and prev.ttl_seconds == 7200.0 for prev in parsed.previous_errors)
+
+
+def test_parse_rate_limit_error_handles_http200_dict_payloads_and_explicit_markers() -> None:
+    rpd_dict = {
+        "code": 429,
+        "message": "Quota exceeded: requests_per_day limit reached",
+        "metadata": {"provider_name": "Google AI Studio", "is_byok": True},
+    }
+    parsed_rpd = parse_rate_limit_error(rpd_dict, seconds_to_midnight=5000.0)
+    assert parsed_rpd.kind == "rpd"
+    assert parsed_rpd.ttl_seconds == 5000.0
+    assert parsed_rpd.provider_name == "Google AI Studio"
+    assert parsed_rpd.is_byok is True
+
+    tpm_dict = {
+        "code": 429,
+        "message": "Rate limit exceeded for tokens_per_minute",
+    }
+    parsed_tpm = parse_rate_limit_error(tpm_dict, seconds_to_midnight=5000.0)
+    assert parsed_tpm.kind == "tpm"
+
+    rpm_dict = {
+        "code": 429,
+        "message": "Too many requests_per_minute",
+    }
+    parsed_rpm = parse_rate_limit_error(rpm_dict, seconds_to_midnight=5000.0)
+    assert parsed_rpm.kind == "rpm"
+
+    # Обычный 429 без явного маркера PerDay НЕ должен ложно классифицироваться как RPD.
+    generic_dict = {
+        "code": 429,
+        "message": "Provider returned rate limit error, try again later",
+    }
+    parsed_generic = parse_rate_limit_error(generic_dict, seconds_to_midnight=5000.0)
+    assert parsed_generic.kind == "unknown"
+    assert parsed_generic.ttl_seconds == 60.0

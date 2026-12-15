@@ -8,11 +8,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -29,12 +31,21 @@ from lecturelog.infrastructure.persistence.orm import (
     _as_utc,
 )
 
+logger = logging.getLogger(__name__)
+
 # Фиксированный 64-битный ключ advisory-блокировки на время короткой транзакции
 # выдачи разрешения, резервирования бюджета и записи блокировок.
 _PG_PACING_LOCK_KEY = 7184920319421081
 _RPM_WINDOW_SECONDS = 60.0
 _TPM_WINDOW_SECONDS = 60.0
 _PERMIT_RETENTION_SECONDS = 300.0
+_PG_PRUNE_INTERVAL_S = 5.0
+_PG_WAKE_CHANNEL = "lecturelog_quota_wake"
+_RESERVED_ACTIVE_OUTCOME = "reserved_active"
+_FAIRNESS_WAITER_PREFIX = "__fairness_waiter__::"
+_FAIRNESS_WAITER_GROUP = "__fairness_waiter__"
+_FAIRNESS_WAITER_TTL_S = 0.6
+_FAIRNESS_HANDOFF_WINDOW_S = 0.20
 _PACIFIC = ZoneInfo("America/Los_Angeles")
 
 DecisionReason = Literal[
@@ -324,6 +335,7 @@ class _MemPermit:
     counted_in_daily: bool = True
     is_probe: bool = False
     priority: str = "required"
+    consumed_reservation: bool = False
 
 
 @dataclass
@@ -345,6 +357,8 @@ class InMemoryQuotaStore:
         self._states: dict[str, _MemState] = {}
         self._permits: dict[str, _MemPermit] = {}
         self._reservations: dict[tuple[str, str], _MemReservation] = {}
+        self._fairness_waiters: dict[str, tuple[str, datetime]] = {}
+        self._last_released_slot: tuple[str, str, datetime] | None = None
 
     def _prune_locked(self, current: datetime, day_key: str) -> None:
         cutoff = current - timedelta(seconds=_PERMIT_RETENTION_SECONDS)
@@ -358,6 +372,9 @@ class InMemoryQuotaStore:
         stale_res = [k for k, r in self._reservations.items() if r.day_key != day_key]
         for key in stale_res:
             self._reservations.pop(key, None)
+        stale_waiters = [h for h, (_mk, exp) in self._fairness_waiters.items() if exp <= current]
+        for h in stale_waiters:
+            self._fairness_waiters.pop(h, None)
 
     def _sync_daily_state_locked(self, state: _MemState, current: datetime, day_key: str) -> None:
         if state.daily_day_key != day_key:
@@ -410,6 +427,11 @@ class InMemoryQuotaStore:
             current = _ensure_utc(now, self._clock)
             day_key = pacific_day_key(current)
             self._prune_locked(current, day_key)
+
+            for p in self._permits.values():
+                if p.released_at is None and p.expires_at <= current:
+                    p.released_at = current
+                    p.outcome = "expired"
 
             active_all = [
                 p
@@ -560,6 +582,10 @@ class InMemoryQuotaStore:
 
             scope_max = policy.max_inflight_for(scope)
             if scope_inflight >= scope_max:
+                self._fairness_waiters[holder_id] = (
+                    scope.key,
+                    current + timedelta(seconds=_FAIRNESS_WAITER_TTL_S),
+                )
                 soonest = min(p.expires_at for p in active_scope)
                 return QuotaDecision(
                     granted=False,
@@ -574,6 +600,10 @@ class InMemoryQuotaStore:
                 )
 
             if global_inflight >= policy.global_max_inflight:
+                self._fairness_waiters[holder_id] = (
+                    "__global__",
+                    current + timedelta(seconds=_FAIRNESS_WAITER_TTL_S),
+                )
                 soonest = min(p.expires_at for p in active_all)
                 return QuotaDecision(
                     granted=False,
@@ -662,6 +692,47 @@ class InMemoryQuotaStore:
                         daily_requests_limit=effective_rpd,
                     )
 
+            if not grant_as_probe and self._last_released_slot is not None:
+                last_holder, _last_scope, last_rel_at = self._last_released_slot
+                elapsed_rel = (current - last_rel_at).total_seconds()
+                if last_holder == holder_id and 0.0 <= elapsed_rel < _FAIRNESS_HANDOFF_WINDOW_S:
+                    other_markers = [
+                        mk
+                        for h, (mk, exp) in self._fairness_waiters.items()
+                        if h != holder_id and exp > current and mk in ("__global__", scope.key)
+                    ]
+                    if other_markers:
+                        other_is_global = "__global__" in other_markers
+                        self._fairness_waiters[holder_id] = (
+                            "__global__" if other_is_global else scope.key,
+                            current + timedelta(seconds=_FAIRNESS_WAITER_TTL_S),
+                        )
+                        return QuotaDecision(
+                            granted=False,
+                            wait_seconds=max(0.01, _FAIRNESS_HANDOFF_WINDOW_S - elapsed_rel),
+                            reason="global_inflight" if other_is_global else "scope_inflight",
+                            global_inflight=global_inflight,
+                            scope_inflight=scope_inflight,
+                            estimated_input_tokens=est_tokens,
+                            effective_tpm=effective_tpm,
+                            daily_requests_used=daily_used,
+                            daily_requests_limit=effective_rpd,
+                        )
+
+            self._fairness_waiters.pop(holder_id, None)
+
+            consumed_reservation = False
+            if priority != "optional" and task_id is not None:
+                own_res = self._reservations.get((task_id, scope.key))
+                if (
+                    own_res is not None
+                    and own_res.day_key == day_key
+                    and own_res.reserved_requests > 0
+                ):
+                    own_res.reserved_requests -= 1
+                    own_res.updated_at = current
+                    consumed_reservation = True
+
             permit_id = uuid4().hex
             expires_at = current + timedelta(seconds=permit_ttl_s)
             record = _MemPermit(
@@ -677,6 +748,7 @@ class InMemoryQuotaStore:
                 counted_in_daily=True,
                 is_probe=grant_as_probe,
                 priority=priority,
+                consumed_reservation=consumed_reservation,
             )
             self._permits[permit_id] = record
 
@@ -693,15 +765,6 @@ class InMemoryQuotaStore:
                 state.probe_holder_id = holder_id
                 state.probe_expires_at = expires_at
             state.updated_at = current
-
-            if priority != "optional" and task_id is not None:
-                own_res = self._reservations.get((task_id, scope.key))
-                if own_res is not None and own_res.day_key == day_key:
-                    if own_res.reserved_requests > 1:
-                        own_res.reserved_requests -= 1
-                        own_res.updated_at = current
-                    else:
-                        self._reservations.pop((task_id, scope.key), None)
 
             permit = QuotaPermit(
                 permit_id=permit_id,
@@ -771,9 +834,18 @@ class InMemoryQuotaStore:
         async with self._lock:
             current = _ensure_utc(now, self._clock)
             record = self._permits.get(permit_id)
-            if record is None or record.released_at is not None:
+            if record is None:
                 return False
             if holder_id is not None and record.holder_id != holder_id:
+                return False
+            if record.released_at is not None:
+                if (
+                    record.outcome != "cancelled_before_send"
+                    and actual_input_tokens is not None
+                    and record.reconciled_at is None
+                ):
+                    record.actual_input_tokens = max(0, int(actual_input_tokens))
+                    record.reconciled_at = current
                 return False
             record.released_at = current
             record.outcome = outcome
@@ -783,13 +855,22 @@ class InMemoryQuotaStore:
             state = self._states.get(record.scope.key)
             if outcome == "cancelled_before_send" and record.counted_in_daily:
                 record.counted_in_daily = False
-                if state is not None and state.daily_day_key == pacific_day_key(record.acquired_at):
+                acq_day = pacific_day_key(record.acquired_at)
+                cur_day = pacific_day_key(current)
+                if state is not None and state.daily_day_key == acq_day:
                     state.daily_requests_used = max(0, state.daily_requests_used - 1)
-                if record.priority != "optional" and record.task_id is not None:
+                if (
+                    record.consumed_reservation
+                    and record.priority != "optional"
+                    and record.task_id is not None
+                    and cur_day == acq_day
+                ):
                     res = self._reservations.get((record.task_id, record.scope.key))
-                    if res is not None and res.day_key == pacific_day_key(record.acquired_at):
+                    if res is not None and res.day_key == acq_day:
                         res.reserved_requests += 1
                         res.updated_at = current
+            if outcome != "cancelled_before_send":
+                self._last_released_slot = (record.holder_id, record.scope.key, current)
             if (
                 record.is_probe
                 and state is not None
@@ -1112,6 +1193,14 @@ class PostgresQuotaStore:
         self._sqlite_lock = asyncio.Lock()
         bind = getattr(session_factory, "kw", {}).get("bind")
         self._is_pg: bool | None = bind.dialect.name == "postgresql" if bind is not None else None
+        self._bind_url: Any = getattr(bind, "url", None) if bind is not None else None
+        self._last_prune_day_key: str | None = None
+        self._last_prune_dt: datetime | None = None
+        self._registered_waiter_holders: set[str] = set()
+        self._wake_callbacks: set[Callable[[], None]] = set()
+        self._listener_conn: Any = None
+        self._listener_cb: Callable[..., None] | None = None
+        self._listener_lock = asyncio.Lock()
 
     async def _is_postgresql(self) -> bool:
         if self._is_pg is not None:
@@ -1119,8 +1208,109 @@ class PostgresQuotaStore:
         async with self._session_factory() as session:
             conn = await session.connection()
             self._is_pg = conn.dialect.name == "postgresql"
+            if self._bind_url is None:
+                self._bind_url = getattr(getattr(conn, "engine", None), "url", None)
             await session.rollback()
         return self._is_pg
+
+    async def ensure_wake_listener(self, callback: Callable[[], None]) -> None:
+        """Подписать локальный диспетчер на PostgreSQL LISTEN/NOTIFY при освобождении слотов."""
+        self._wake_callbacks.add(callback)
+        try:
+            if not await self._is_postgresql():
+                return
+            async with self._listener_lock:
+                if self._listener_conn is not None and not self._listener_conn.is_closed():
+                    return
+                if self._bind_url is None:
+                    return
+                import asyncpg
+
+                dsn = self._bind_url.set(drivername="postgresql").render_as_string(
+                    hide_password=False
+                )
+                conn = await asyncpg.connect(dsn)
+
+                def _on_notify(_conn: Any, _pid: int, _channel: str, _payload: str) -> None:
+                    for cb in list(self._wake_callbacks):
+                        with contextlib.suppress(Exception):
+                            cb()
+
+                await conn.add_listener(_PG_WAKE_CHANNEL, _on_notify)
+                self._listener_conn = conn
+                self._listener_cb = _on_notify
+        except Exception:
+            logger.debug(
+                "Не удалось запустить LISTEN-подписку %s; продолжаем работу через опрос",
+                _PG_WAKE_CHANNEL,
+                exc_info=True,
+            )
+
+    async def _close_listener_locked(self) -> None:
+        conn = self._listener_conn
+        cb = self._listener_cb
+        self._listener_conn = None
+        self._listener_cb = None
+        if conn is None:
+            return
+        if cb is not None:
+            with contextlib.suppress(Exception):
+                await conn.remove_listener(_PG_WAKE_CHANNEL, cb)
+        with contextlib.suppress(Exception):
+            await conn.close()
+
+    async def remove_wake_listener(self, callback: Callable[[], None]) -> None:
+        """Отписать диспетчер от LISTEN/NOTIFY и закрыть соединение, если слушателей не осталось."""
+        self._wake_callbacks.discard(callback)
+        if not self._wake_callbacks:
+            async with self._listener_lock:
+                if not self._wake_callbacks:
+                    await self._close_listener_locked()
+
+    async def aclose(self) -> None:
+        """Закрыть фоновое LISTEN-соединение хранилища."""
+        self._wake_callbacks.clear()
+        async with self._listener_lock:
+            await self._close_listener_locked()
+
+    async def _upsert_fairness_waiter(
+        self,
+        session: Any,
+        holder_id: str,
+        marker: str,
+        current: datetime,
+    ) -> None:
+        holder_key = holder_id[:128]
+        waiter_scope_key = f"{_FAIRNESS_WAITER_PREFIX}{holder_key}"
+        waiter_marker = marker[:128]
+        expires_at = current + timedelta(seconds=_FAIRNESS_WAITER_TTL_S)
+        row = await session.get(QuotaPacingStateRow, waiter_scope_key)
+        if row is None:
+            session.add(
+                QuotaPacingStateRow(
+                    scope_key=waiter_scope_key,
+                    project_group=_FAIRNESS_WAITER_GROUP,
+                    model_group=waiter_marker,
+                    next_allowed_at=None,
+                    blocked_until=None,
+                    blocked_kind=None,
+                    daily_day_key=None,
+                    daily_requests_used=0,
+                    daily_provider_exhausted_until=None,
+                    overload_failures=0,
+                    overload_open_until=None,
+                    probe_holder_id=holder_key,
+                    probe_expires_at=expires_at,
+                    updated_at=current,
+                )
+            )
+        else:
+            row.project_group = _FAIRNESS_WAITER_GROUP
+            row.model_group = waiter_marker
+            row.probe_holder_id = holder_key
+            row.probe_expires_at = expires_at
+            row.updated_at = current
+        self._registered_waiter_holders.add(holder_key)
 
     async def _acquire_xact_lock(self, session) -> None:
         await session.execute(
@@ -1228,21 +1418,40 @@ class PostgresQuotaStore:
             if use_pg_lock:
                 await self._acquire_xact_lock(session)
 
-            cutoff = current - timedelta(seconds=_PERMIT_RETENTION_SECONDS)
-            await session.execute(
-                sa_delete(QuotaPermitRow).where(
-                    and_(
-                        QuotaPermitRow.acquired_at < cutoff,
+            should_prune = (
+                self._last_prune_day_key != day_key
+                or self._last_prune_dt is None
+                or abs((current - self._last_prune_dt).total_seconds()) >= _PG_PRUNE_INTERVAL_S
+            )
+            if should_prune:
+                cutoff = current - timedelta(seconds=_PERMIT_RETENTION_SECONDS)
+                await session.execute(
+                    sa_delete(QuotaPermitRow).where(
+                        and_(
+                            QuotaPermitRow.acquired_at < cutoff,
+                            or_(
+                                QuotaPermitRow.released_at.is_not(None),
+                                QuotaPermitRow.expires_at <= current,
+                            ),
+                        )
+                    )
+                )
+                await session.execute(
+                    sa_delete(QuotaTaskReservationRow).where(
+                        QuotaTaskReservationRow.day_key != day_key
+                    )
+                )
+                await session.execute(
+                    sa_delete(QuotaPacingStateRow).where(
+                        QuotaPacingStateRow.project_group == _FAIRNESS_WAITER_GROUP,
                         or_(
-                            QuotaPermitRow.released_at.is_not(None),
-                            QuotaPermitRow.expires_at <= current,
+                            QuotaPacingStateRow.probe_expires_at.is_(None),
+                            QuotaPacingStateRow.probe_expires_at <= current,
                         ),
                     )
                 )
-            )
-            await session.execute(
-                sa_delete(QuotaTaskReservationRow).where(QuotaTaskReservationRow.day_key != day_key)
-            )
+                self._last_prune_day_key = day_key
+                self._last_prune_dt = current
 
             # Явно закрываем протухшие разрешения внутри транзакции под блокировкой,
             # чтобы конкурирующий heartbeat (renew_permit) не мог «воскресить» истёкший слот.
@@ -1427,6 +1636,7 @@ class PostgresQuotaStore:
 
             scope_max = policy.max_inflight_for(scope)
             if scope_inflight >= scope_max:
+                await self._upsert_fairness_waiter(session, holder_id, scope.key, current)
                 soonest = min(active_scope_exp)
                 await session.commit()
                 return QuotaDecision(
@@ -1442,6 +1652,7 @@ class PostgresQuotaStore:
                 )
 
             if global_inflight >= policy.global_max_inflight:
+                await self._upsert_fairness_waiter(session, holder_id, "__global__", current)
                 soonest = min(active_all_exp)
                 await session.commit()
                 return QuotaDecision(
@@ -1540,6 +1751,93 @@ class PostgresQuotaStore:
                         daily_requests_limit=effective_rpd,
                     )
 
+            holder_key = holder_id[:128]
+            if not grant_as_probe:
+                other_waiter_markers = (
+                    (
+                        await session.execute(
+                            select(QuotaPacingStateRow.model_group).where(
+                                QuotaPacingStateRow.project_group == _FAIRNESS_WAITER_GROUP,
+                                QuotaPacingStateRow.probe_expires_at > current,
+                                QuotaPacingStateRow.probe_holder_id != holder_key,
+                                QuotaPacingStateRow.model_group.in_(
+                                    ("__global__", scope.key[:128])
+                                ),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if other_waiter_markers:
+                    handoff_cutoff = current - timedelta(seconds=_FAIRNESS_HANDOFF_WINDOW_S)
+                    last_rel_row = (
+                        await session.execute(
+                            select(QuotaPermitRow.holder_id, QuotaPermitRow.released_at)
+                            .where(
+                                QuotaPermitRow.released_at.is_not(None),
+                                QuotaPermitRow.released_at > handoff_cutoff,
+                                or_(
+                                    QuotaPermitRow.outcome.is_(None),
+                                    QuotaPermitRow.outcome != "cancelled_before_send",
+                                ),
+                            )
+                            .order_by(QuotaPermitRow.released_at.desc())
+                            .limit(1)
+                        )
+                    ).first()
+                    if last_rel_row is not None:
+                        last_holder, last_rel_raw = last_rel_row
+                        last_rel_at = _as_utc(last_rel_raw)
+                        if (
+                            last_holder == holder_id
+                            and last_rel_at is not None
+                            and last_rel_at <= current
+                        ):
+                            elapsed_rel = (current - last_rel_at).total_seconds()
+                            if 0.0 <= elapsed_rel < _FAIRNESS_HANDOFF_WINDOW_S:
+                                other_is_global = "__global__" in other_waiter_markers
+                                await self._upsert_fairness_waiter(
+                                    session,
+                                    holder_id,
+                                    "__global__" if other_is_global else scope.key,
+                                    current,
+                                )
+                                await session.commit()
+                                return QuotaDecision(
+                                    granted=False,
+                                    wait_seconds=max(
+                                        0.01, _FAIRNESS_HANDOFF_WINDOW_S - elapsed_rel
+                                    ),
+                                    reason=(
+                                        "global_inflight" if other_is_global else "scope_inflight"
+                                    ),
+                                    global_inflight=global_inflight,
+                                    scope_inflight=scope_inflight,
+                                    estimated_input_tokens=estimated_input_tokens,
+                                    effective_tpm=effective_tpm,
+                                    daily_requests_used=daily_used,
+                                    daily_requests_limit=effective_rpd,
+                                )
+
+            if holder_key in self._registered_waiter_holders:
+                await session.execute(
+                    sa_delete(QuotaPacingStateRow).where(
+                        QuotaPacingStateRow.scope_key == f"{_FAIRNESS_WAITER_PREFIX}{holder_key}"
+                    )
+                )
+                self._registered_waiter_holders.discard(holder_key)
+
+            consumed_reservation = False
+            if (
+                priority != "optional"
+                and own_res_row is not None
+                and int(own_res_row.reserved_requests or 0) > 0
+            ):
+                own_res_row.reserved_requests = int(own_res_row.reserved_requests) - 1
+                own_res_row.updated_at = current
+                consumed_reservation = True
+
             permit_id = uuid4().hex
             expires_at = current + timedelta(seconds=permit_ttl_s)
             session.add(
@@ -1555,7 +1853,7 @@ class PostgresQuotaStore:
                     acquired_at=current,
                     expires_at=expires_at,
                     released_at=None,
-                    outcome=None,
+                    outcome=_RESERVED_ACTIVE_OUTCOME if consumed_reservation else None,
                     estimated_input_tokens=estimated_input_tokens,
                     actual_input_tokens=None,
                     reconciled_at=None,
@@ -1594,13 +1892,6 @@ class PostgresQuotaStore:
                     state.probe_holder_id = holder_id
                     state.probe_expires_at = expires_at
                 state.updated_at = current
-
-            if priority != "optional" and own_res_row is not None:
-                if int(own_res_row.reserved_requests or 0) > 1:
-                    own_res_row.reserved_requests = int(own_res_row.reserved_requests) - 1
-                    own_res_row.updated_at = current
-                else:
-                    await session.delete(own_res_row)
 
             await session.commit()
 
@@ -1689,12 +1980,23 @@ class PostgresQuotaStore:
                 if use_pg_lock:
                     await self._acquire_xact_lock(session)
                 row = await session.get(QuotaPermitRow, permit_id)
-                if row is None or row.released_at is not None:
+                if row is None:
                     await session.commit()
                     return False
                 if holder_id is not None and row.holder_id != holder_id:
                     await session.commit()
                     return False
+                if row.released_at is not None:
+                    if (
+                        row.outcome != "cancelled_before_send"
+                        and actual_input_tokens is not None
+                        and row.reconciled_at is None
+                    ):
+                        row.actual_input_tokens = max(0, int(actual_input_tokens))
+                        row.reconciled_at = current
+                    await session.commit()
+                    return False
+                consumed_reservation = row.outcome == _RESERVED_ACTIVE_OUTCOME
                 row.released_at = current
                 row.outcome = outcome
                 if actual_input_tokens is not None:
@@ -1704,9 +2006,15 @@ class PostgresQuotaStore:
                 if outcome == "cancelled_before_send" and row.counted_in_daily:
                     row.counted_in_daily = False
                     acq_day = pacific_day_key(_as_utc(row.acquired_at) or current)
+                    cur_day = pacific_day_key(current)
                     if state is not None and state.daily_day_key == acq_day:
                         state.daily_requests_used = max(0, int(state.daily_requests_used or 0) - 1)
-                    if row.priority != "optional" and row.task_id is not None:
+                    if (
+                        consumed_reservation
+                        and row.priority != "optional"
+                        and row.task_id is not None
+                        and cur_day == acq_day
+                    ):
                         res = await session.get(
                             QuotaTaskReservationRow, (row.task_id, row.scope_key)
                         )
@@ -1721,6 +2029,11 @@ class PostgresQuotaStore:
                 ):
                     state.probe_holder_id = None
                     state.probe_expires_at = None
+                if use_pg_lock:
+                    await session.execute(
+                        text("SELECT pg_notify(:chan, :payload)"),
+                        {"chan": _PG_WAKE_CHANNEL, "payload": row.scope_key},
+                    )
                 await session.commit()
                 return True
 

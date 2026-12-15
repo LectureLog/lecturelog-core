@@ -19,7 +19,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import openai
 
@@ -76,7 +76,7 @@ def _format_utc_iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=UTC).isoformat(timespec="seconds")
 
 
-def _is_google_byok_auth_error(error: openai.AuthenticationError) -> bool:
+def _is_google_byok_auth_error(error: Any) -> bool:
     """True только для отказа привязанного Google BYOK-ключа.
 
     Невалидный ключ самого OpenRouter обязан пробрасываться сразу: это ошибка
@@ -90,18 +90,152 @@ def _is_google_byok_auth_error(error: openai.AuthenticationError) -> bool:
                 body = response.json()
             except Exception:
                 body = None
+    if body is None:
+        if isinstance(error, (dict, str)):
+            body = error
+        elif callable(getattr(error, "model_dump", None)):
+            try:
+                body = error.model_dump()
+            except Exception:
+                body = None
+        elif hasattr(error, "metadata"):
+            body = {"metadata": getattr(error, "metadata", None)}
     try:
         if isinstance(body, str):
             body = json.loads(body)
+        if not isinstance(body, dict):
+            return False
         error_body = body.get("error", body)
+        if not isinstance(error_body, dict):
+            return False
         metadata = error_body.get("metadata", {})
+        if callable(getattr(metadata, "model_dump", None)):
+            metadata = metadata.model_dump()
         if isinstance(metadata, str):
             metadata = json.loads(metadata)
         return (
-            metadata.get("is_byok") is True and metadata.get("provider_name") == "Google AI Studio"
+            isinstance(metadata, dict)
+            and metadata.get("is_byok") is True
+            and metadata.get("provider_name") == "Google AI Studio"
         )
     except (AttributeError, ValueError, TypeError):
         return False
+
+
+def _extract_http200_error_fields(
+    error_obj: Any,
+) -> tuple[Any, str, str, dict[str, Any]]:
+    if isinstance(error_obj, str):
+        text = error_obj.strip()
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return _extract_http200_error_fields(parsed)
+            except ValueError:
+                pass
+        return None, "", error_obj.lower(), {}
+    if callable(getattr(error_obj, "model_dump", None)):
+        try:
+            dumped = error_obj.model_dump()
+            if isinstance(dumped, dict):
+                return _extract_http200_error_fields(dumped)
+        except Exception:
+            pass
+    if isinstance(error_obj, dict):
+        inner = error_obj.get("error")
+        if isinstance(inner, dict):
+            error_obj = inner
+        code = error_obj.get("code")
+        status = str(error_obj.get("status") or "").upper()
+        message = str(error_obj.get("message") or "").lower()
+        raw_meta = error_obj.get("metadata")
+    else:
+        code = getattr(error_obj, "code", None)
+        status = str(getattr(error_obj, "status", "") or "").upper()
+        message = str(getattr(error_obj, "message", "") or "").lower()
+        raw_meta = getattr(error_obj, "metadata", None)
+    if callable(getattr(raw_meta, "model_dump", None)):
+        try:
+            raw_meta = raw_meta.model_dump()
+        except Exception:
+            raw_meta = None
+    if isinstance(raw_meta, str):
+        try:
+            raw_meta = json.loads(raw_meta)
+        except ValueError:
+            raw_meta = None
+    metadata = raw_meta if isinstance(raw_meta, dict) else {}
+    return code, status, message, metadata
+
+
+def _classify_http200_error_payload(
+    error_obj: Any,
+) -> Literal["auth_401", "rate_limit_429", "overload_503"] | None:
+    """Классифицировать error payload внутри HTTP 200 (401/429/503)."""
+    if error_obj is None:
+        return None
+    code, status, message, metadata = _extract_http200_error_fields(error_obj)
+    provider_code = str(metadata.get("provider_error_code", ""))
+    error_type = str(metadata.get("error_type") or "").lower()
+
+    raw_err_code = ""
+    raw_err_status = ""
+    raw_payload = metadata.get("raw")
+    if isinstance(raw_payload, str):
+        try:
+            raw_payload = json.loads(raw_payload)
+        except ValueError:
+            raw_payload = None
+    if isinstance(raw_payload, dict):
+        raw_err = (
+            raw_payload.get("error") if isinstance(raw_payload.get("error"), dict) else raw_payload
+        )
+        raw_err_code = str(raw_err.get("code") or "")
+        raw_err_status = str(raw_err.get("status") or "").upper()
+
+    if (
+        str(code) == "401"
+        or provider_code == "401"
+        or raw_err_code == "401"
+        or status in ("UNAUTHENTICATED", "UNAUTHORIZED")
+        or raw_err_status in ("UNAUTHENTICATED", "UNAUTHORIZED")
+        or any(
+            tok in message
+            for tok in (
+                "unauthorized",
+                "unauthenticated",
+                "invalid api key",
+                "api key not valid",
+                "user not found",
+            )
+        )
+    ):
+        return "auth_401"
+
+    if (
+        str(code) == "429"
+        or provider_code == "429"
+        or raw_err_code == "429"
+        or status == "RESOURCE_EXHAUSTED"
+        or raw_err_status == "RESOURCE_EXHAUSTED"
+        or error_type in ("rate_limit", "rate_limited", "quota_exceeded", "resource_exhausted")
+        or any(
+            tok in message
+            for tok in (
+                "resource_exhausted",
+                "rate limit",
+                "rate-limit",
+                "quota exceeded",
+                "too many requests",
+            )
+        )
+    ):
+        return "rate_limit_429"
+
+    if _is_overload_error_payload(error_obj):
+        return "overload_503"
+    return None
 
 
 def _is_overload_error_payload(error_obj: Any) -> bool:
@@ -257,6 +391,7 @@ class LlmClient:
         self._clock = clock or time.monotonic
         self._sleep = sleep
         self._jitter = jitter or random.random
+        self._jitter_explicit = jitter is not None
         self._telemetry = telemetry
         self._pacer = pacer
         self._quota_key_id = quota_key_id
@@ -588,6 +723,203 @@ class LlmClient:
             )
             return True, False, wait
 
+        async def _handle_rate_limit_429(
+            failed_model: str,
+            err_payload: Any,
+            err_exc: Exception,
+            *,
+            from_http200: bool = False,
+        ) -> tuple[bool, bool]:
+            """Единая обработка 429 (HTTP 429 и error payload внутри HTTP 200).
+
+            Возвращает (should_retry, should_break).
+            """
+            nonlocal preferred_model, last_error, last_reason, last_outcome, last_indeterminate
+            nonlocal last_quota_kind, last_quota_scope, last_retry_after_s, last_next_available_at
+            preferred_model = None
+            if from_http200:
+                op.reject("rate_limited", fallback_sink=self._telemetry)
+            op.set_next_route_change_reason("rate_limit_429")
+            last_error = err_exc
+            last_reason = "429/RESOURCE_EXHAUSTED"
+            last_outcome = "rate_limit"
+            last_indeterminate = False
+            parsed = parse_rate_limit_error(
+                err_payload,
+                seconds_to_midnight=self._cooldown.seconds_to_midnight(),
+                now=self._cooldown.now(),
+            )
+            scope_key = (
+                self._pacer.policy.resolve_scope(
+                    failed_model,
+                    key_id=self._quota_key_id,
+                    project_group=self._quota_project_group,
+                ).key
+                if self._pacer is not None
+                else f"{self._quota_project_group or 'default'}::{failed_model}"
+            )
+            if parsed.is_zero_limit:
+                zero_limit_models.add(failed_model)
+                local_excluded.add(failed_model)
+                last_quota_kind = "rpd_zero_limit"
+                last_quota_scope = scope_key
+                last_outcome = "rpd_zero_limit"
+                last_reason = "429/RPD_ZERO_LIMIT"
+                last_next_available_at = None
+                last_retry_after_s = None
+                op.record_quota_cooldown(
+                    model=failed_model,
+                    quota_kind="rpd_zero_limit",
+                    retry_after_s=0.0,
+                    outcome="rpd_zero_limit",
+                    quota_scope=scope_key,
+                    quota_source="provider",
+                    fallback_sink=self._telemetry,
+                )
+                if set(safe_models).issubset(zero_limit_models):
+                    return False, True
+                return True, False
+
+            effective_ttl = await self._cooldown.mark_rate_limited(
+                failed_model, parsed.ttl_seconds, kind=parsed.kind
+            )
+            next_at = self._cooldown.now() + effective_ttl
+            if self._pacer is not None:
+                await self._pacer.record_block(
+                    model=failed_model,
+                    blocked_until=next_at,
+                    kind=parsed.kind,
+                    key_id=self._quota_key_id,
+                    project_group=self._quota_project_group,
+                )
+            last_quota_kind = parsed.kind
+            last_quota_scope = scope_key
+            last_retry_after_s = effective_ttl
+            last_next_available_at = next_at
+            if parsed.kind == "rpd":
+                rpd_blocked_models[failed_model] = (scope_key, next_at)
+            op.record_quota_cooldown(
+                model=failed_model,
+                quota_kind=parsed.kind,
+                retry_after_s=effective_ttl,
+                next_available_at=next_at,
+                outcome="rate_limited",
+                quota_scope=scope_key,
+                quota_source="provider",
+                fallback_sink=self._telemetry,
+            )
+            prev_rpd = [
+                p for p in parsed.previous_errors if p.kind == "rpd" and not p.is_zero_limit
+            ]
+            if prev_rpd and parsed.kind != "rpd":
+                max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
+                rpd_ttl = await self._cooldown.mark_rate_limited(
+                    failed_model, max_rpd_ttl, kind="rpd"
+                )
+                rpd_until = self._cooldown.now() + rpd_ttl
+                if self._pacer is not None:
+                    await self._pacer.record_block(
+                        model=failed_model,
+                        blocked_until=rpd_until,
+                        kind="rpd",
+                        key_id=self._quota_key_id,
+                        project_group=self._quota_project_group,
+                    )
+                last_quota_kind = "rpd"
+                last_quota_scope = scope_key
+                last_retry_after_s = rpd_ttl
+                last_next_available_at = rpd_until
+                rpd_blocked_models[failed_model] = (scope_key, rpd_until)
+                op.record_quota_cooldown(
+                    model=failed_model,
+                    quota_kind="rpd",
+                    retry_after_s=rpd_ttl,
+                    next_available_at=rpd_until,
+                    outcome="rate_limit_previous_rpd",
+                    quota_scope=scope_key,
+                    quota_source="provider",
+                    fallback_sink=self._telemetry,
+                )
+            logger.warning(
+                "Лимит квоты 429 (%s) для %s: блокировка %.1f с до %s",
+                last_quota_kind or parsed.kind,
+                failed_model,
+                last_retry_after_s if last_retry_after_s is not None else effective_ttl,
+                _format_utc_iso(
+                    last_next_available_at if last_next_available_at is not None else next_at
+                ),
+            )
+            return True, False
+
+        async def _handle_byok_auth_401(
+            failed_model: str,
+            err_payload: Any,
+            err_exc: Exception,
+            *,
+            from_http200: bool = False,
+        ) -> None:
+            """Единая обработка отказа Google BYOK 401 (HTTP 401 или HTTP 200 payload)."""
+            nonlocal preferred_model, last_error, last_reason, last_outcome, last_quota_kind
+            nonlocal last_indeterminate, last_retry_after_s, last_next_available_at
+            preferred_model = None
+            if from_http200:
+                op.reject("auth_error", fallback_sink=self._telemetry)
+            op.set_next_route_change_reason("byok_auth_error")
+            last_error = err_exc
+            last_reason = "401: BYOK-ключ отклонён"
+            last_outcome = "auth_error"
+            last_quota_kind = "byok_auth"
+            last_indeterminate = False
+            logger.warning(
+                "Google BYOK credential rejected for %s; trying next model",
+                failed_model,
+            )
+            effective_ttl = await self._cooldown.mark_rate_limited(
+                failed_model, _BYOK_AUTH_COOLDOWN_S, kind="byok_auth"
+            )
+            byok_until = self._cooldown.now() + effective_ttl
+            if self._pacer is not None:
+                await self._pacer.record_block(
+                    model=failed_model,
+                    blocked_until=byok_until,
+                    kind="byok_auth",
+                    key_id=self._quota_key_id,
+                    project_group=self._quota_project_group,
+                )
+            parsed_auth = parse_rate_limit_error(
+                err_payload,
+                seconds_to_midnight=self._cooldown.seconds_to_midnight(),
+                now=self._cooldown.now(),
+            )
+            prev_rpd = [
+                p for p in parsed_auth.previous_errors if p.kind == "rpd" and not p.is_zero_limit
+            ]
+            if prev_rpd:
+                max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
+                effective_ttl = await self._cooldown.mark_rate_limited(
+                    failed_model, max_rpd_ttl, kind="rpd"
+                )
+                rpd_until = self._cooldown.now() + effective_ttl
+                if self._pacer is not None:
+                    await self._pacer.record_block(
+                        model=failed_model,
+                        blocked_until=rpd_until,
+                        kind="rpd",
+                        key_id=self._quota_key_id,
+                        project_group=self._quota_project_group,
+                    )
+                op.record_quota_cooldown(
+                    model=failed_model,
+                    quota_kind="rpd",
+                    retry_after_s=effective_ttl,
+                    next_available_at=rpd_until,
+                    outcome="byok_auth_previous_rpd",
+                    quota_source="provider",
+                    fallback_sink=self._telemetry,
+                )
+            last_retry_after_s = effective_ttl
+            last_next_available_at = self._cooldown.now() + effective_ttl
+
         while True:
             if op.remaining_attempts is not None and op.remaining_attempts <= 0:
                 break
@@ -790,7 +1122,17 @@ class LlmClient:
                         block.remaining_seconds,
                         _format_utc_iso(block.blocked_until),
                     )
-                    await self._wait(block.remaining_seconds)
+                    wait_s = block.remaining_seconds
+                    if (
+                        block.kind in ("rpm", "tpm")
+                        and wait_s > 0
+                        and (self._sleep is None or self._jitter_explicit)
+                    ):
+                        jitter_val = max(0.0, min(1.0, float(self._jitter())))
+                        wait_s += min(0.5, wait_s * 0.15) * jitter_val
+                        if remaining_s is not None:
+                            wait_s = min(wait_s, max(0.0, remaining_s))
+                    await self._wait(wait_s)
                     continue
                 if picked is None:
                     try:
@@ -887,7 +1229,6 @@ class LlmClient:
                     raise
                 except openai.RateLimitError as error:
                     permit_outcome = "rate_limited"
-                    preferred_model = None
                     if not op.transport_recorded_current:
                         op.record_http_attempt(
                             model=model,
@@ -896,124 +1237,14 @@ class LlmClient:
                             duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
                             fallback_sink=self._telemetry,
                         )
-                    op.set_next_route_change_reason("rate_limit_429")
-                    last_error = error
-                    last_reason = "429/RESOURCE_EXHAUSTED"
-                    last_outcome = "rate_limit"
-                    last_indeterminate = False
-                    parsed = parse_rate_limit_error(
-                        error,
-                        seconds_to_midnight=self._cooldown.seconds_to_midnight(),
-                        now=self._cooldown.now(),
+                    retry_429, break_429 = await _handle_rate_limit_429(
+                        model, error, error, from_http200=False
                     )
-                    scope_key = (
-                        self._pacer.policy.resolve_scope(
-                            model,
-                            key_id=self._quota_key_id,
-                            project_group=self._quota_project_group,
-                        ).key
-                        if self._pacer is not None
-                        else f"{self._quota_project_group or 'default'}::{model}"
-                    )
-                    if parsed.is_zero_limit:
-                        probe_settled = True
-                        zero_limit_models.add(model)
-                        local_excluded.add(model)
-                        last_quota_kind = "rpd_zero_limit"
-                        last_quota_scope = scope_key
-                        last_outcome = "rpd_zero_limit"
-                        last_reason = "429/RPD_ZERO_LIMIT"
-                        last_next_available_at = None
-                        last_retry_after_s = None
-                        op.record_quota_cooldown(
-                            model=model,
-                            quota_kind="rpd_zero_limit",
-                            retry_after_s=0.0,
-                            outcome="rpd_zero_limit",
-                            quota_scope=scope_key,
-                            quota_source="provider",
-                            fallback_sink=self._telemetry,
-                        )
-                        if set(safe_models).issubset(zero_limit_models):
-                            should_break = True
-                        else:
-                            should_retry = True
-                    else:
-                        effective_ttl = await self._cooldown.mark_rate_limited(
-                            model, parsed.ttl_seconds, kind=parsed.kind
-                        )
-                        probe_settled = True
-                        next_at = self._cooldown.now() + effective_ttl
-                        if self._pacer is not None:
-                            await self._pacer.record_block(
-                                model=model,
-                                blocked_until=next_at,
-                                kind=parsed.kind,
-                                key_id=self._quota_key_id,
-                                project_group=self._quota_project_group,
-                            )
-                        last_quota_kind = parsed.kind
-                        last_quota_scope = scope_key
-                        last_retry_after_s = effective_ttl
-                        last_next_available_at = next_at
-                        if parsed.kind == "rpd":
-                            rpd_blocked_models[model] = (scope_key, next_at)
-                        op.record_quota_cooldown(
-                            model=model,
-                            quota_kind=parsed.kind,
-                            retry_after_s=effective_ttl,
-                            next_available_at=next_at,
-                            outcome="rate_limited",
-                            quota_scope=scope_key,
-                            quota_source="provider",
-                            fallback_sink=self._telemetry,
-                        )
-                        prev_rpd = [
-                            p
-                            for p in parsed.previous_errors
-                            if p.kind == "rpd" and not p.is_zero_limit
-                        ]
-                        if prev_rpd and parsed.kind != "rpd":
-                            max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
-                            rpd_ttl = await self._cooldown.mark_rate_limited(
-                                model, max_rpd_ttl, kind="rpd"
-                            )
-                            rpd_until = self._cooldown.now() + rpd_ttl
-                            if self._pacer is not None:
-                                await self._pacer.record_block(
-                                    model=model,
-                                    blocked_until=rpd_until,
-                                    kind="rpd",
-                                    key_id=self._quota_key_id,
-                                    project_group=self._quota_project_group,
-                                )
-                            last_quota_kind = "rpd"
-                            last_quota_scope = scope_key
-                            last_retry_after_s = rpd_ttl
-                            last_next_available_at = rpd_until
-                            rpd_blocked_models[model] = (scope_key, rpd_until)
-                            op.record_quota_cooldown(
-                                model=model,
-                                quota_kind="rpd",
-                                retry_after_s=rpd_ttl,
-                                next_available_at=rpd_until,
-                                outcome="rate_limit_previous_rpd",
-                                quota_scope=scope_key,
-                                quota_source="provider",
-                                fallback_sink=self._telemetry,
-                            )
-                        logger.warning(
-                            "Лимит квоты 429 (%s) для %s: блокировка %.1f с до %s",
-                            last_quota_kind or parsed.kind,
-                            model,
-                            last_retry_after_s if last_retry_after_s is not None else effective_ttl,
-                            _format_utc_iso(
-                                last_next_available_at
-                                if last_next_available_at is not None
-                                else next_at
-                            ),
-                        )
-                        continue
+                    probe_settled = True
+                    if break_429:
+                        should_break = True
+                    elif retry_429:
+                        should_retry = True
                 except openai.AuthenticationError as error:
                     permit_outcome = "auth_error"
                     preferred_model = None
@@ -1028,65 +1259,9 @@ class LlmClient:
                     # Невалидный общий ключ OpenRouter немедленно прекращает перебор.
                     if not _is_google_byok_auth_error(error):
                         raise
-                    op.set_next_route_change_reason("byok_auth_error")
-                    last_error = error
-                    last_reason = "401: BYOK-ключ отклонён"
-                    last_outcome = "auth_error"
-                    last_quota_kind = "byok_auth"
-                    last_indeterminate = False
-                    logger.warning(
-                        "Google BYOK credential rejected for %s; trying next model",
-                        model,
-                    )
-                    effective_ttl = await self._cooldown.mark_rate_limited(
-                        model, _BYOK_AUTH_COOLDOWN_S, kind="byok_auth"
-                    )
+                    await _handle_byok_auth_401(model, error, error, from_http200=False)
                     probe_settled = True
-                    byok_until = self._cooldown.now() + effective_ttl
-                    if self._pacer is not None:
-                        await self._pacer.record_block(
-                            model=model,
-                            blocked_until=byok_until,
-                            kind="byok_auth",
-                            key_id=self._quota_key_id,
-                            project_group=self._quota_project_group,
-                        )
-                    parsed_auth = parse_rate_limit_error(
-                        error,
-                        seconds_to_midnight=self._cooldown.seconds_to_midnight(),
-                        now=self._cooldown.now(),
-                    )
-                    prev_rpd = [
-                        p
-                        for p in parsed_auth.previous_errors
-                        if p.kind == "rpd" and not p.is_zero_limit
-                    ]
-                    if prev_rpd:
-                        max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
-                        effective_ttl = await self._cooldown.mark_rate_limited(
-                            model, max_rpd_ttl, kind="rpd"
-                        )
-                        rpd_until = self._cooldown.now() + effective_ttl
-                        if self._pacer is not None:
-                            await self._pacer.record_block(
-                                model=model,
-                                blocked_until=rpd_until,
-                                kind="rpd",
-                                key_id=self._quota_key_id,
-                                project_group=self._quota_project_group,
-                            )
-                        op.record_quota_cooldown(
-                            model=model,
-                            quota_kind="rpd",
-                            retry_after_s=effective_ttl,
-                            next_available_at=rpd_until,
-                            outcome="byok_auth_previous_rpd",
-                            quota_source="provider",
-                            fallback_sink=self._telemetry,
-                        )
-                    last_retry_after_s = effective_ttl
-                    last_next_available_at = self._cooldown.now() + effective_ttl
-                    continue
+                    should_retry = True
                 except openai.PermissionDeniedError as error:
                     permit_outcome = "auth_error"
                     if not op.transport_recorded_current:
@@ -1197,6 +1372,38 @@ class LlmClient:
                     )
                     pending_backoff_wait = wait
                     should_retry = True
+                except json.JSONDecodeError as error:
+                    permit_outcome = "invalid_json"
+                    preferred_model = None
+                    if not op.transport_recorded_current:
+                        op.record_http_attempt(
+                            model=model,
+                            http_status=200,
+                            outcome="invalid_json",
+                            duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                            fallback_sink=self._telemetry,
+                        )
+                    op.reject("invalid_json", fallback_sink=self._telemetry)
+                    op.set_next_route_change_reason("invalid_json")
+                    last_error = error
+                    last_reason = "невалидный JSON в ответе апстрима"
+                    last_outcome = "invalid_json"
+                    last_quota_kind = None
+                    last_next_available_at = None
+                    last_retry_after_s = None
+                    last_indeterminate = False
+                    logger.warning(
+                        "Невалидный JSON в ответе OpenRouter (%s), попытка %d/%d: %s",
+                        model,
+                        attempt_no,
+                        op.max_attempts or attempt_no,
+                        error,
+                    )
+                    await self._cooldown.mark_rate_limited(
+                        model, _UPSTREAM_ERROR_COOLDOWN_S, kind="invalid_json"
+                    )
+                    probe_settled = True
+                    should_retry = True
                 if not should_retry and not should_break:
                     if not op.transport_recorded_current:
                         op.record_http_attempt(
@@ -1217,9 +1424,44 @@ class LlmClient:
                     # отсутствует вовсе. Перегрузка в теле HTTP 200 обрабатывается так же,
                     # как сетевой HTTP 503.
                     choices = getattr(resp, "choices", None)
-                    if not choices:
+                    if not isinstance(choices, list) or not choices:
                         resp_error = getattr(resp, "error", None)
-                        if _is_overload_error_payload(resp_error):
+                        err_class = _classify_http200_error_payload(resp_error)
+                        if err_class == "auth_401":
+                            permit_outcome = "auth_error"
+                            if _is_google_byok_auth_error(resp_error):
+                                auth_exc = RuntimeError(
+                                    f"ответ модели {model} пришёл без choices (error={resp_error})"
+                                )
+                                await _handle_byok_auth_401(
+                                    model, resp_error, auth_exc, from_http200=True
+                                )
+                                probe_settled = True
+                                should_retry = True
+                            else:
+                                op.reject("auth_error", fallback_sink=self._telemetry)
+                                raise LlmCallError(
+                                    f"Ошибка авторизации OpenRouter в HTTP 200 ({model}): "
+                                    f"{resp_error}",
+                                    outcome="auth_error",
+                                    attempts_used=op.attempts_used,
+                                    indeterminate=False,
+                                    tried_models=tuple(tried),
+                                )
+                        elif err_class == "rate_limit_429":
+                            permit_outcome = "rate_limited"
+                            rl_exc = RuntimeError(
+                                f"ответ модели {model} пришёл без choices (error={resp_error})"
+                            )
+                            retry_429, break_429 = await _handle_rate_limit_429(
+                                model, resp_error, rl_exc, from_http200=True
+                            )
+                            probe_settled = True
+                            if break_429:
+                                should_break = True
+                            elif retry_429:
+                                should_retry = True
+                        elif err_class == "overload_503":
                             permit_outcome = "upstream_unavailable"
                             op.reject("upstream_unavailable", fallback_sink=self._telemetry)
                             last_error = RuntimeError(
@@ -1263,13 +1505,10 @@ class LlmClient:
                         choice = choices[0]
                         # Апстрим может оборвать генерацию посреди потока: HTTP-ошибки нет,
                         # приходит 200 с частичным контентом и признаком отказа (RECITATION,
-                        # 503 provider_overloaded, ограничение длины max_tokens/length).
+                        # 503 provider_overloaded, 429/401 payload, ограничение длины max_tokens).
                         choice_error = getattr(choice, "error", None)
-                        overload_error = (
-                            choice_error
-                            if choice_error is not None
-                            else getattr(resp, "error", None)
-                        )
+                        resp_error = getattr(resp, "error", None)
+                        inline_error = choice_error if choice_error is not None else resp_error
                         raw_finish = getattr(choice, "finish_reason", None)
                         raw_native_finish = getattr(choice, "native_finish_reason", None)
                         finish_lower = str(raw_finish or "").lower()
@@ -1278,16 +1517,58 @@ class LlmClient:
                             finish_lower in ("error", "recitation")
                             or native_upper == "RECITATION"
                             or choice_error
+                            or resp_error
                         ):
                             is_recitation = (
                                 finish_lower == "recitation" or native_upper == "RECITATION"
                             )
-                            if not is_recitation and _is_overload_error_payload(overload_error):
+                            err_class = (
+                                None
+                                if is_recitation
+                                else _classify_http200_error_payload(inline_error)
+                            )
+                            if err_class == "auth_401":
+                                permit_outcome = "auth_error"
+                                if _is_google_byok_auth_error(inline_error):
+                                    auth_exc = RuntimeError(
+                                        f"ответ модели {model} оборван ошибкой авторизации "
+                                        f"(error={inline_error})"
+                                    )
+                                    await _handle_byok_auth_401(
+                                        model, inline_error, auth_exc, from_http200=True
+                                    )
+                                    probe_settled = True
+                                    should_retry = True
+                                else:
+                                    op.reject("auth_error", fallback_sink=self._telemetry)
+                                    raise LlmCallError(
+                                        f"Ошибка авторизации OpenRouter в HTTP 200 ({model}): "
+                                        f"{inline_error}",
+                                        outcome="auth_error",
+                                        attempts_used=op.attempts_used,
+                                        indeterminate=False,
+                                        tried_models=tuple(tried),
+                                    )
+                            elif err_class == "rate_limit_429":
+                                permit_outcome = "rate_limited"
+                                rl_exc = RuntimeError(
+                                    f"ответ модели {model} оборван лимитом квоты 429 "
+                                    f"(error={inline_error})"
+                                )
+                                retry_429, break_429 = await _handle_rate_limit_429(
+                                    model, inline_error, rl_exc, from_http200=True
+                                )
+                                probe_settled = True
+                                if break_429:
+                                    should_break = True
+                                elif retry_429:
+                                    should_retry = True
+                            elif err_class == "overload_503":
                                 permit_outcome = "upstream_unavailable"
                                 op.reject("upstream_unavailable", fallback_sink=self._telemetry)
                                 last_error = RuntimeError(
                                     f"ответ модели {model} оборван перегрузкой апстрима "
-                                    f"(error={overload_error})"
+                                    f"(error={inline_error})"
                                 )
                                 last_reason = "HTTP 503 (перегрузка апстрима)"
                                 last_outcome = "upstream_unavailable"

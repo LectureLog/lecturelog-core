@@ -21,7 +21,7 @@ import json
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -1055,6 +1055,7 @@ class ActiveOperation:
     ) -> None:
         self.has_response_with_usage = True
         self.has_response_for_current_attempt = True
+        self.last_outcome = "ok"
         resolved_model = _safe_token(model)
         self.current_model = resolved_model
         self.emit(
@@ -1501,7 +1502,7 @@ def llm_operation(
         duration_ms = round((op._clock() - op.started_monotonic) * 1000.0, 3)
         if op.accepted:
             final_outcome = "accepted"
-        elif op.rejected:
+        elif op._rejected_current:
             final_outcome = "rejected"
         elif cancelled:
             final_outcome = "cancelled"
@@ -1528,7 +1529,9 @@ def llm_operation(
                 transcript_representation=op.transcript_representation,
                 representation_fingerprint=op.representation_fingerprint,
                 has_usage=op.has_response_with_usage,
-                result_accepted=True if op.accepted else (False if op.rejected else None),
+                result_accepted=(
+                    True if op.accepted else (False if op._rejected_current else None)
+                ),
             )
         )
         _current_operation.reset(token)
@@ -1614,14 +1617,27 @@ class AttemptTrackingTransport(_ASYNC_BASE_TRANSPORT):  # type: ignore[misc]
                 headers=list(request.headers.raw),
                 content=raw_body,
             )
+        response: Any = None
         try:
             response = await self._inner.handle_async_request(inner_request)
+            headers = getattr(response, "headers", None)
+            content_type = ""
+            if headers is not None and hasattr(headers, "get"):
+                content_type = str(
+                    headers.get("content-type") or headers.get("Content-Type") or ""
+                ).lower()
+            if "text/event-stream" not in content_type and hasattr(response, "aread"):
+                await response.aread()
         except _TIMEOUT_ERRORS as exc:
+            status_code = getattr(response, "status_code", None)
+            if response is not None and hasattr(response, "aclose"):
+                with suppress(Exception):
+                    await response.aclose()
             duration_ms = round((self._clock() - started) * 1000.0, 3)
             self._record_attempt(
                 op=op,
                 model=model,
-                http_status=None,
+                http_status=status_code,
                 outcome="timeout",
                 duration_ms=duration_ms,
                 indeterminate=True,
@@ -1630,11 +1646,15 @@ class AttemptTrackingTransport(_ASYNC_BASE_TRANSPORT):  # type: ignore[misc]
                 raise _httpx2.ReadTimeout(str(exc), request=request) from exc
             raise
         except _HTTP_ERRORS as exc:
+            status_code = getattr(response, "status_code", None)
+            if response is not None and hasattr(response, "aclose"):
+                with suppress(Exception):
+                    await response.aclose()
             duration_ms = round((self._clock() - started) * 1000.0, 3)
             self._record_attempt(
                 op=op,
                 model=model,
-                http_status=None,
+                http_status=status_code,
                 outcome="network_error",
                 duration_ms=duration_ms,
                 indeterminate=True,
@@ -1643,11 +1663,15 @@ class AttemptTrackingTransport(_ASYNC_BASE_TRANSPORT):  # type: ignore[misc]
                 raise _httpx2.ConnectError(str(exc), request=request) from exc
             raise
         except asyncio.CancelledError:
+            status_code = getattr(response, "status_code", None)
+            if response is not None and hasattr(response, "aclose"):
+                with suppress(Exception):
+                    await response.aclose()
             duration_ms = round((self._clock() - started) * 1000.0, 3)
             self._record_attempt(
                 op=op,
                 model=model,
-                http_status=None,
+                http_status=status_code,
                 outcome="cancelled",
                 duration_ms=duration_ms,
                 indeterminate=True,
