@@ -35,9 +35,26 @@ from lecturelog.api.app import create_app  # noqa: E402
 _OUTPUT = Path(__file__).resolve().parents[1] / "docs" / "openapi.json"
 
 
+def _normalize_openapi_schema(node: object) -> None:
+    """Сгладить косметическое расхождение FastAPI >=0.168 для бинарных UploadFile-полей."""
+    if isinstance(node, dict):
+        if (
+            node.get("contentMediaType") == "application/octet-stream"
+            and node.get("type") == "string"
+            and node.get("format") == "binary"
+        ):
+            node.pop("format", None)
+        for value in node.values():
+            _normalize_openapi_schema(value)
+    elif isinstance(node, list):
+        for item in node:
+            _normalize_openapi_schema(item)
+
+
 def build_openapi_bytes() -> bytes:
     """Построить детерминированные байты openapi.json (стабильный git diff)."""
     schema = create_app().openapi()
+    _normalize_openapi_schema(schema)
     text = json.dumps(schema, sort_keys=True, indent=2, ensure_ascii=False)
     return (text + "\n").encode("utf-8")
 

@@ -1550,16 +1550,40 @@ def _extract_model_from_request(request: httpx.Request) -> str | None:
     return None
 
 
-class AttemptTrackingTransport(httpx.AsyncBaseTransport):
+try:
+    import httpx2 as _httpx2  # type: ignore[import-not-found]
+except ImportError:
+    _httpx2 = None
+
+_USES_HTTPX2 = bool(
+    _httpx2 is not None
+    and hasattr(openai, "DefaultAsyncHttpxClient")
+    and issubclass(openai.DefaultAsyncHttpxClient, _httpx2.AsyncClient)
+)
+_ASYNC_BASE_TRANSPORT: type[Any] = (
+    _httpx2.AsyncBaseTransport if _USES_HTTPX2 else httpx.AsyncBaseTransport
+)
+_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (
+    (httpx.TimeoutException, _httpx2.TimeoutException)
+    if _httpx2 is not None
+    else (httpx.TimeoutException,)
+)
+_HTTP_ERRORS: tuple[type[BaseException], ...] = (
+    (httpx.HTTPError, _httpx2.HTTPError) if _httpx2 is not None else (httpx.HTTPError,)
+)
+
+
+class AttemptTrackingTransport(_ASYNC_BASE_TRANSPORT):  # type: ignore[misc]
     """Обёртка над httpx-транспортом: фиксирует каждую реальную HTTP-отправку к OpenRouter.
 
     Срабатывает ниже уровня `openai.AsyncOpenAI`, поэтому учитывает в том числе
-    внутренние повторы SDK (`max_retries > 0`).
+    внутренние повторы SDK (`max_retries > 0`). Совместима с `openai` 2.x (`httpx`)
+    и `openai` 3.x (`httpx2`).
     """
 
     def __init__(
         self,
-        inner: httpx.AsyncBaseTransport,
+        inner: Any,
         *,
         telemetry: RouterTelemetrySink | None = None,
         clock: Callable[[], float] | None = None,
@@ -1570,15 +1594,29 @@ class AttemptTrackingTransport(httpx.AsyncBaseTransport):
         self._clock = clock or time.monotonic
         self._wall_clock = wall_clock or time.time
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: Any) -> Any:
         op = _current_operation.get()
         started = self._clock()
         model = (op.current_model if op is not None else None) or _extract_model_from_request(
             request
         )
+        adapt_httpx_to_httpx2 = bool(
+            _httpx2 is not None
+            and isinstance(request, _httpx2.Request)
+            and isinstance(self._inner, httpx.AsyncBaseTransport)
+        )
+        inner_request = request
+        if adapt_httpx_to_httpx2:
+            raw_body = await request.aread()
+            inner_request = httpx.Request(
+                method=request.method,
+                url=str(request.url),
+                headers=list(request.headers.raw),
+                content=raw_body,
+            )
         try:
-            response = await self._inner.handle_async_request(request)
-        except httpx.TimeoutException:
+            response = await self._inner.handle_async_request(inner_request)
+        except _TIMEOUT_ERRORS as exc:
             duration_ms = round((self._clock() - started) * 1000.0, 3)
             self._record_attempt(
                 op=op,
@@ -1588,8 +1626,10 @@ class AttemptTrackingTransport(httpx.AsyncBaseTransport):
                 duration_ms=duration_ms,
                 indeterminate=True,
             )
+            if adapt_httpx_to_httpx2 and isinstance(exc, httpx.TimeoutException):
+                raise _httpx2.ReadTimeout(str(exc), request=request) from exc
             raise
-        except httpx.HTTPError:
+        except _HTTP_ERRORS as exc:
             duration_ms = round((self._clock() - started) * 1000.0, 3)
             self._record_attempt(
                 op=op,
@@ -1599,6 +1639,8 @@ class AttemptTrackingTransport(httpx.AsyncBaseTransport):
                 duration_ms=duration_ms,
                 indeterminate=True,
             )
+            if adapt_httpx_to_httpx2 and isinstance(exc, httpx.HTTPError):
+                raise _httpx2.ConnectError(str(exc), request=request) from exc
             raise
         except asyncio.CancelledError:
             duration_ms = round((self._clock() - started) * 1000.0, 3)
@@ -1611,6 +1653,19 @@ class AttemptTrackingTransport(httpx.AsyncBaseTransport):
                 indeterminate=True,
             )
             raise
+
+        if (
+            adapt_httpx_to_httpx2
+            and isinstance(response, httpx.Response)
+            and not isinstance(response, _httpx2.Response)
+        ):
+            resp_body = await response.aread()
+            response = _httpx2.Response(
+                status_code=response.status_code,
+                headers=list(response.headers.raw),
+                content=resp_body,
+                request=request,
+            )
 
         duration_ms = round((self._clock() - started) * 1000.0, 3)
         self._record_attempt(
