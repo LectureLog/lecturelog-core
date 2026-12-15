@@ -97,7 +97,10 @@ async def test_http_attempts_match_real_wire_sends_regardless_of_sdk_retries(sdk
             bind_task_telemetry("task-1", registry),
             llm_operation(stage="split_topics", work_unit="lecture") as op,
         ):
-            raw = await llm.call("секретный текст лекции", models=["m1", "m2"])
+            raw = await llm.call(
+                "секретный текст лекции",
+                models=["google/gemini-3.6-flash", "google/gemini-3.8-flash"],
+            )
             assert json.loads(raw) == {"ok": True}
             op.accept()
     finally:
@@ -120,10 +123,16 @@ async def test_http_attempts_match_real_wire_sends_regardless_of_sdk_retries(sdk
     assert http_events[0].route_change_reason is None
     if sdk_max_retries == 0:
         assert http_events[1].route_change_reason == "rate_limit_429"
-        assert [e.model for e in http_events] == ["m1", "m2"]
+        assert [e.model for e in http_events] == [
+            "google/gemini-3.6-flash",
+            "google/gemini-3.8-flash",
+        ]
     else:
         assert http_events[1].route_change_reason == "sdk_retry"
-        assert [e.model for e in http_events] == ["m1", "m1"]
+        assert [e.model for e in http_events] == [
+            "google/gemini-3.6-flash",
+            "google/gemini-3.6-flash",
+        ]
 
 
 @pytest.mark.asyncio
@@ -153,13 +162,15 @@ async def test_invalid_json_records_usage_without_accepted_result():
             bind_task_telemetry("task-bad-json", registry),
             llm_operation(stage="subsplit", work_unit="topic:0") as op,
         ):
-            raw = await llm.call("prompt", models=["m1"], on_usage=usages.append)
+            raw = await llm.call(
+                "prompt", models=["google/gemini-3.6-flash"], on_usage=usages.append
+            )
             json.loads(raw)
             op.accept()
     finally:
         await sdk_client.close()
 
-    assert usages == [{"model": "m1", "prompt": 80, "output": 20}]
+    assert usages == [{"model": "google/gemini-3.6-flash", "prompt": 80, "output": 20}]
     summary = registry.summary_for("task-bad-json")
     assert summary.logical_operations == 1
     assert summary.router_http_attempts == 1
@@ -207,7 +218,7 @@ async def test_timeout_after_send_marks_indeterminate_outcome(monkeypatch):
             bind_task_telemetry("task-timeout", registry),
             llm_operation(stage="render", work_unit="section:0") as op,
         ):
-            out = await llm.call("prompt", models=["m1"])
+            out = await llm.call("prompt", models=["google/gemini-3.6-flash"])
             assert out == "ok"
             op.accept()
     finally:
@@ -253,7 +264,7 @@ async def test_metrics_exclude_task_id_and_events_are_sanitized():
             bind_task_telemetry("task-sanitized-99", registry),
             llm_operation(stage="slide_catalog", work_unit="slides:1") as op,
         ):
-            await llm.call(secret_prompt, models=["m1"], images=[fake_image])
+            await llm.call(secret_prompt, models=["google/gemini-3.6-flash"], images=[fake_image])
             op.accept()
     finally:
         await sdk_client.close()
@@ -305,7 +316,7 @@ async def test_parallel_runs_isolate_events_by_task_id():
             bind_task_telemetry(task_id, registry),
             llm_operation(stage=stage, work_unit=work_unit) as op,
         ):
-            await llm.call("p", models=["m1"])
+            await llm.call("p", models=["google/gemini-3.6-flash"])
             op.accept()
 
     try:
@@ -495,9 +506,9 @@ async def test_visual_branches_and_structurizer_stages_restore_full_attribution(
         with bind_task_telemetry("task-all-stages", registry):
             structurizer = GeminiStructurizer(
                 gemini_client=llm,
-                split_models=["m-split"],
-                subsplit_models=["m-sub"],
-                render_models=["m-render"],
+                split_models=["google/gemini-3.6-flash"],
+                subsplit_models=["google/gemini-3.6-flash"],
+                render_models=["google/gemini-3.8-flash"],
                 concurrency_subsplit=1,
                 concurrency_render=1,
                 prompts_dir=prompts_dir,
@@ -521,7 +532,7 @@ async def test_visual_branches_and_structurizer_stages_restore_full_attribution(
             )
             await classify_regimes(
                 llm,
-                ["m-frames-cls"],
+                ["google/gemini-3.6-flash"],
                 "low",
                 [Regime(start_s=0.0, end_s=10.0, kind="slides")],
                 [img],
@@ -531,7 +542,7 @@ async def test_visual_branches_and_structurizer_stages_restore_full_attribution(
             )
             await qc_frames(
                 llm,
-                ["m-frames-qc"],
+                ["google/gemini-3.5-flash-lite"],
                 "low",
                 [SlideImage(path=slide_path, timestamp=5.0)],
                 srt_text_at=lambda _ts: "реплика",
@@ -540,7 +551,7 @@ async def test_visual_branches_and_structurizer_stages_restore_full_attribution(
             )
             aligner = DocumentAlignmentService(
                 llm=llm,
-                models=["m-v2"],
+                models=["google/gemini-3.6-flash"],
                 effort="low",
                 prompts_dir=prompts_dir,
             )
