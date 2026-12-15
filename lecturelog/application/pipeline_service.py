@@ -8,8 +8,11 @@ import logging
 import shutil
 import traceback
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
+
+import openai
 
 from lecturelog.application.checkpoints import TaskCheckpointSession
 from lecturelog.application.durable_inputs import (
@@ -30,7 +33,12 @@ from lecturelog.domain.checkpoints import (
 )
 from lecturelog.domain.durable_inputs import safe_input_filename, task_artifacts_prefix
 from lecturelog.domain.enums import PipelineStage, TaskStatus
-from lecturelog.domain.exceptions import MediaIngestError, TaskOwnershipLost
+from lecturelog.domain.exceptions import (
+    LlmCallError,
+    MediaIngestError,
+    TaskDeferredForQuota,
+    TaskOwnershipLost,
+)
 from lecturelog.domain.media_source import (
     AudioSource,
     MediaSource,
@@ -63,6 +71,7 @@ from lecturelog.infrastructure.export.zip_utils import zip_dir
 from lecturelog.infrastructure.frames.binding import bind_frames_to_sections
 from lecturelog.infrastructure.frames.checkpoints import VideoFrameCheckpointStore
 from lecturelog.infrastructure.frames.placement import place_slides_in_sections
+from lecturelog.infrastructure.llm.quota_store import next_pacific_midnight_utc
 from lecturelog.infrastructure.llm.telemetry import (
     RouterTelemetrySink,
     bind_task_telemetry,
@@ -80,6 +89,69 @@ _TERMINAL = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _flatten_leaves(exc: BaseException) -> list[BaseException]:
+    if isinstance(exc, BaseExceptionGroup):
+        leaves: list[BaseException] = []
+        for sub in exc.exceptions:
+            leaves.extend(_flatten_leaves(sub))
+        return leaves
+    return [exc]
+
+
+def _extract_ownership_loss(exc: BaseException) -> TaskOwnershipLost | None:
+    for leaf in _flatten_leaves(exc):
+        if isinstance(leaf, TaskOwnershipLost):
+            return leaf
+    return None
+
+
+def _is_non_deferrable_fatal_llm(exc: BaseException) -> bool:
+    if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        return True
+    if isinstance(exc, LlmCallError):
+        return exc.outcome in ("auth_error", "rpd_zero_limit") or exc.quota_kind in (
+            "byok_auth",
+            "rpd_zero_limit",
+        )
+    return False
+
+
+def _extract_non_deferrable_fatal_llm(exc: BaseException) -> Exception | None:
+    for leaf in _flatten_leaves(exc):
+        if isinstance(leaf, Exception) and _is_non_deferrable_fatal_llm(leaf):
+            return leaf
+    return None
+
+
+def _extract_deferrable_rpd_error(exc: BaseException) -> LlmCallError | None:
+    leaves = _flatten_leaves(exc)
+    if any(
+        isinstance(leaf, TaskOwnershipLost) or _is_non_deferrable_fatal_llm(leaf) for leaf in leaves
+    ):
+        return None
+    deferrable = [leaf for leaf in leaves if isinstance(leaf, LlmCallError) and leaf.rpd_deferrable]
+    if not deferrable:
+        return None
+    with_ts = [err for err in deferrable if err.next_available_at is not None]
+    if with_ts:
+        return min(with_ts, key=lambda err: err.next_available_at or 0.0)
+    return deferrable[0]
+
+
+def _resolve_next_retry_at(err: LlmCallError, now: datetime) -> datetime:
+    if err.next_available_at is not None:
+        candidate = datetime.fromtimestamp(err.next_available_at, tz=UTC)
+        if candidate > now:
+            return candidate
+    if err.retry_after_s is not None and err.retry_after_s > 0:
+        return now + timedelta(seconds=err.retry_after_s)
+    return next_pacific_midnight_utc(now)
 
 
 def _compute_slides_signature(slide_items: list[SlideAsset]) -> str:
@@ -142,6 +214,9 @@ class PipelineService:
         storage: Storage | None = None,
         telemetry: RouterTelemetrySink | None = None,
         clock: Callable[[], datetime] = _utcnow,
+        quota_defer_enabled: bool = True,
+        quota_wait_deadline: timedelta = timedelta(hours=48),
+        quota_pacer: Any | None = None,
     ):
         self._repo = repository
         self._transcriber = transcriber
@@ -158,6 +233,19 @@ class PipelineService:
         self._storage = storage
         self._telemetry = telemetry
         self._clock = clock
+        self._quota_defer_enabled = quota_defer_enabled
+        self._quota_wait_deadline = quota_wait_deadline
+        self._quota_pacer = quota_pacer
+
+    async def _release_task_rpd_reservation(self, task_id: str) -> None:
+        """Best-effort освобождение суточного RPD-резерва задачи при откладывании/отказе."""
+        if self._quota_pacer is not None and hasattr(self._quota_pacer, "release_task_reservation"):
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._quota_pacer.release_task_reservation(task_id=task_id))
+            return
+        if hasattr(self._structurizer, "release_task_budget"):
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._structurizer.release_task_budget(task_id))
 
     async def _persist_task(self, task: Task, lease: TaskLease | None) -> None:
         """Зафиксировать состояние задачи; при наличии аренды — с fencing-проверкой в БД."""
@@ -240,6 +328,12 @@ class PipelineService:
             task.error_code = error_code
         if result_path is not None:
             task.result_path = result_path
+        if status == TaskStatus.DONE:
+            task.error = None
+            task.error_code = None
+            task.defer_reason = None
+            task.deferred_quota_scope = None
+            task.next_retry_at = None
         await self._persist_task(task, lease)
 
         # Пуш платформе только на терминальных статусах и только после успешного
@@ -1072,18 +1166,91 @@ class PipelineService:
             sync_usage_if_applicable()
             raise
         except (Exception, BaseExceptionGroup) as exc:
-            root_exc = primary_exception(exc)
-            if isinstance(root_exc, TaskOwnershipLost):
+            ownership_err = _extract_ownership_loss(exc)
+            if ownership_err is not None:
                 logger.warning(
                     "Потеряно право владения task=%s, останавливаем пайплайн без изменения БД",
                     task.task_id,
                 )
-                raise root_exc from exc
+                raise ownership_err from exc
+            root_exc = _extract_non_deferrable_fatal_llm(exc) or primary_exception(exc)
             if isinstance(root_exc, asyncio.CancelledError):
                 sync_usage_if_applicable()
                 raise root_exc from exc
             if not isinstance(root_exc, Exception):
                 raise
+
+            deferrable_err = _extract_deferrable_rpd_error(exc)
+            if (
+                deferrable_err is not None
+                and self._quota_defer_enabled
+                and task.input_manifest is not None
+                and hasattr(self._repo, "defer_for_quota_fenced")
+            ):
+                now = _as_utc(self._clock())
+                wait_deadline_expired = task.wait_deadline_at is not None and now >= _as_utc(
+                    task.wait_deadline_at
+                )
+                if not wait_deadline_expired:
+                    sync_usage_if_applicable()
+                    next_retry_at = _resolve_next_retry_at(deferrable_err, now)
+                    reason = deferrable_err.quota_kind or deferrable_err.outcome or "rpd_exhausted"
+                    deferred = await self._repo.defer_for_quota_fenced(
+                        task,
+                        owner_id=lease.owner_id if lease is not None else None,
+                        lease_token=lease.lease_token if lease is not None else None,
+                        reason=reason,
+                        quota_scope=deferrable_err.quota_scope,
+                        next_retry_at=next_retry_at,
+                        wait_deadline_duration=self._quota_wait_deadline,
+                        now=now,
+                    )
+                    if deferred is None:
+                        raise TaskOwnershipLost(
+                            task.task_id,
+                            lease.owner_id if lease is not None else "unknown",
+                            lease.lease_token if lease is not None else 0,
+                        ) from exc
+                    task.status = deferred.status
+                    task.progress_pct = deferred.progress_pct
+                    task.error = None
+                    task.error_code = None
+                    task.result_path = None
+                    task.owner_id = None
+                    task.lease_expires_at = None
+                    task.defer_reason = deferred.defer_reason
+                    task.deferred_quota_scope = deferred.deferred_quota_scope
+                    task.next_retry_at = deferred.next_retry_at
+                    task.defer_count = deferred.defer_count
+                    task.first_deferred_at = deferred.first_deferred_at
+                    task.wait_deadline_at = deferred.wait_deadline_at
+                    task.deadline_at = deferred.deadline_at
+                    # Останавливаем heartbeat после сброса аренды без отправки вебхука.
+                    if on_terminal_persisted is not None:
+                        callback_result = on_terminal_persisted()
+                        if inspect.isawaitable(callback_result):
+                            await callback_result
+                    await self._release_task_rpd_reservation(task.task_id)
+                    logger.info(
+                        "Пайплайн отложил task=%s до сброса RPD "
+                        "(reason=%s, scope=%s, next_retry_at=%s, defer_count=%d)",
+                        task.task_id,
+                        deferred.defer_reason,
+                        deferred.deferred_quota_scope,
+                        deferred.next_retry_at,
+                        deferred.defer_count,
+                    )
+                    raise TaskDeferredForQuota(
+                        task.task_id,
+                        reason=deferred.defer_reason or reason,
+                        quota_scope=deferred.deferred_quota_scope,
+                        next_retry_at=deferred.next_retry_at,
+                        defer_count=deferred.defer_count,
+                        wait_deadline_at=deferred.wait_deadline_at,
+                    ) from exc
+                root_exc = deferrable_err
+
+            await self._release_task_rpd_reservation(task.task_id)
             logger.warning("Пайплайн упал для task=%s: %s", task.task_id, root_exc)
             if isinstance(root_exc, MediaIngestError) and root_exc.diagnostic:
                 logger.warning(

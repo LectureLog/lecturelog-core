@@ -272,3 +272,243 @@ async def test_mark_deleting_revokes_ownership_hides_task_and_prevents_resurrect
     assert await repo.mark_deleting("del1", now=t0 + timedelta(seconds=15)) is None
     await repo.update(claimed)
     assert await repo.get("del1") is None
+
+
+@pytest.mark.asyncio
+async def test_defer_for_quota_fenced_and_second_deferral_preserves_deadline(repo):
+    t0 = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+    task = Task(
+        task_id="q1",
+        source_kind="audio",
+        input_manifest=_sample_manifest(),
+    )
+    await repo.create(task)
+    claimed = await repo.try_claim(
+        "q1",
+        "worker-1",
+        timedelta(seconds=60),
+        now=t0,
+        default_deadline=timedelta(hours=48),
+    )
+    assert claimed is not None
+
+    # Record progress & usage first.
+    t1 = t0 + timedelta(hours=2)
+    claimed.stage = PipelineStage.STRUCTURIZE
+    claimed.progress_pct = 65
+    claimed.usage = {"transcribe": {"audio_seconds": 300, "provider": "groq"}}
+    claimed.error = "transient"
+    claimed.error_code = ErrorCode.RATE_LIMIT
+    assert await repo.update_fenced(claimed, owner_id="worker-1", lease_token=1, now=t1) is True
+
+    # Stale owner/token cannot defer.
+    next_retry_1 = t1 + timedelta(hours=6)
+    assert (
+        await repo.defer_for_quota_fenced(
+            claimed,
+            owner_id="worker-2",
+            lease_token=1,
+            reason="rpd_exhausted",
+            quota_scope="default:gemini-2.5-pro",
+            next_retry_at=next_retry_1,
+            wait_deadline_duration=timedelta(hours=48),
+            now=t1,
+        )
+        is None
+    )
+
+    # Current owner defers with lower in-memory progress (must NOT regress DB progress).
+    claimed_lower = claimed.model_copy(
+        update={
+            "progress_pct": 40,
+            "result_path": "stale/path",
+        }
+    )
+    deferred1 = await repo.defer_for_quota_fenced(
+        claimed_lower,
+        owner_id="worker-1",
+        lease_token=1,
+        reason="rpd_exhausted",
+        quota_scope="default:gemini-2.5-pro",
+        next_retry_at=next_retry_1,
+        wait_deadline_duration=timedelta(hours=48),
+        now=t1,
+    )
+    assert deferred1 is not None
+    assert deferred1.status == TaskStatus.WAITING_QUOTA
+    assert deferred1.stage == PipelineStage.STRUCTURIZE
+    assert deferred1.progress_pct == 65
+    assert deferred1.usage == {"transcribe": {"audio_seconds": 300, "provider": "groq"}}
+    assert deferred1.error is None
+    assert deferred1.error_code is None
+    assert deferred1.result_path is None
+    assert deferred1.owner_id is None
+    assert deferred1.lease_expires_at is None
+    assert deferred1.defer_reason == "rpd_exhausted"
+    assert deferred1.deferred_quota_scope == "default:gemini-2.5-pro"
+    assert deferred1.next_retry_at == next_retry_1
+    assert deferred1.defer_count == 1
+    assert deferred1.first_deferred_at == t1
+    assert deferred1.wait_deadline_at == t1 + timedelta(hours=48)
+    # deadline_at was t0+48h, extended to >= wait_deadline_at (t1+48h = t0+50h).
+    assert deferred1.deadline_at is not None
+    assert deferred1.deadline_at >= deferred1.wait_deadline_at
+
+    # Before next_retry_at -> not claimed by claim_next_recoverable or try_claim.
+    assert (
+        await repo.claim_next_recoverable(
+            "worker-2", timedelta(seconds=60), now=next_retry_1 - timedelta(seconds=1)
+        )
+        is None
+    )
+    assert await repo.try_claim("q1", "worker-2", timedelta(seconds=60), now=next_retry_1) is None
+
+    # At next_retry_at -> claimed once.
+    resumed = await repo.claim_next_recoverable("worker-2", timedelta(seconds=60), now=next_retry_1)
+    assert resumed is not None
+    assert resumed.task_id == "q1"
+    assert resumed.status == TaskStatus.PROCESSING
+    assert resumed.lease_token == 2
+    assert resumed.first_deferred_at == t1
+    assert resumed.wait_deadline_at == t1 + timedelta(hours=48)
+
+    # Brief pause / second deferral must NOT reset first_deferred_at or wait_deadline_at!
+    t2 = next_retry_1 + timedelta(minutes=5)
+    next_retry_2 = t2 + timedelta(hours=24)
+    deferred2 = await repo.defer_for_quota_fenced(
+        resumed,
+        owner_id="worker-2",
+        lease_token=2,
+        reason="rpd_exhausted",
+        quota_scope="default:gemini-2.5-flash",
+        next_retry_at=next_retry_2,
+        wait_deadline_duration=timedelta(hours=48),
+        now=t2,
+    )
+    assert deferred2 is not None
+    assert deferred2.defer_count == 2
+    assert deferred2.first_deferred_at == t1
+    assert deferred2.wait_deadline_at == t1 + timedelta(hours=48)
+    assert deferred2.deferred_quota_scope == "default:gemini-2.5-flash"
+    assert deferred2.next_retry_at == next_retry_2
+
+    # When wait_deadline_at expires even though next_retry_at is in the future, it IS claimable!
+    t_expired = t1 + timedelta(hours=48)
+    claimed_expired = await repo.claim_next_recoverable(
+        "worker-3", timedelta(seconds=60), now=t_expired
+    )
+    assert claimed_expired is not None
+    assert claimed_expired.task_id == "q1"
+    assert claimed_expired.wait_deadline_at == t1 + timedelta(hours=48)
+
+
+@pytest.mark.asyncio
+async def test_claim_next_recoverable_staggers_simultaneous_waiting_quota(repo):
+    t0 = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+    reset_at = t0 + timedelta(hours=4)
+    for idx, tid in enumerate(["wq1", "wq2", "wq3"]):
+        await repo.create(
+            Task(
+                task_id=tid,
+                source_kind="audio",
+                status=TaskStatus.WAITING_QUOTA,
+                input_manifest=_sample_manifest(),
+                defer_reason="rpd_exhausted",
+                deferred_quota_scope="default:gemini-2.5-pro",
+                next_retry_at=reset_at,
+                defer_count=1,
+                first_deferred_at=t0,
+                wait_deadline_at=t0 + timedelta(hours=48),
+                created_at=t0 + timedelta(seconds=idx),
+            )
+        )
+
+    stagger = timedelta(seconds=5)
+    # At reset_at: only wq1 wakes up; wq2 and wq3 are staggered to reset_at + 5s.
+    first = await repo.claim_next_recoverable(
+        "worker-1", timedelta(seconds=60), now=reset_at, wakeup_stagger=stagger
+    )
+    assert first is not None and first.task_id == "wq1"
+    assert (
+        await repo.claim_next_recoverable(
+            "worker-2", timedelta(seconds=60), now=reset_at, wakeup_stagger=stagger
+        )
+        is None
+    )
+    assert (await repo.get("wq2")).next_retry_at == reset_at + stagger
+    assert (await repo.get("wq3")).next_retry_at == reset_at + stagger
+
+    # At reset_at + 5s: only wq2 wakes up; wq3 shifts to reset_at + 10s.
+    second = await repo.claim_next_recoverable(
+        "worker-2", timedelta(seconds=60), now=reset_at + stagger, wakeup_stagger=stagger
+    )
+    assert second is not None and second.task_id == "wq2"
+    assert (
+        await repo.claim_next_recoverable(
+            "worker-3", timedelta(seconds=60), now=reset_at + stagger, wakeup_stagger=stagger
+        )
+        is None
+    )
+    assert (await repo.get("wq3")).next_retry_at == reset_at + stagger * 2
+
+    # At reset_at + 10s: wq3 wakes up.
+    third = await repo.claim_next_recoverable(
+        "worker-3", timedelta(seconds=60), now=reset_at + stagger * 2, wakeup_stagger=stagger
+    )
+    assert third is not None and third.task_id == "wq3"
+
+
+@pytest.mark.asyncio
+async def test_update_and_update_fenced_clear_defer_fields_on_done_and_stale_ignores_waiting(repo):
+    t0 = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+    waiting_no_manifest = Task(
+        task_id="wq-legacy",
+        source_kind="audio",
+        status=TaskStatus.WAITING_QUOTA,
+        defer_reason="rpd_exhausted",
+        deferred_quota_scope="default:gemini-2.5-pro",
+        next_retry_at=t0 + timedelta(hours=1),
+    )
+    await repo.create(waiting_no_manifest)
+    # mark_stale_as_interrupted must NOT touch WAITING_QUOTA.
+    assert await repo.mark_stale_as_interrupted(now=t0) == 0
+    assert (await repo.get("wq-legacy")).status == TaskStatus.WAITING_QUOTA
+
+    # update() -> DONE clears defer_reason/deferred_quota_scope/next_retry_at.
+    waiting_no_manifest.status = TaskStatus.DONE
+    waiting_no_manifest.result_path = "results/wq-legacy/"
+    await repo.update(waiting_no_manifest)
+    done_legacy = await repo.get("wq-legacy")
+    assert done_legacy.status == TaskStatus.DONE
+    assert done_legacy.defer_reason is None
+    assert done_legacy.deferred_quota_scope is None
+    assert done_legacy.next_retry_at is None
+
+    # update_fenced() -> DONE clears defer_reason/deferred_quota_scope/next_retry_at.
+    t_fenced = Task(
+        task_id="wq-fenced",
+        source_kind="audio",
+        status=TaskStatus.WAITING_QUOTA,
+        input_manifest=_sample_manifest(),
+        defer_reason="rpd_exhausted",
+        deferred_quota_scope="default:gemini-2.5-pro",
+        next_retry_at=t0,
+        defer_count=1,
+        first_deferred_at=t0 - timedelta(hours=1),
+        wait_deadline_at=t0 + timedelta(hours=47),
+    )
+    await repo.create(t_fenced)
+    claimed = await repo.claim_next_recoverable("worker-1", timedelta(seconds=60), now=t0)
+    assert claimed is not None
+    claimed.status = TaskStatus.DONE
+    claimed.progress_pct = 100
+    claimed.result_path = "results/wq-fenced/"
+    assert await repo.update_fenced(claimed, owner_id="worker-1", lease_token=1, now=t0) is True
+    done_fenced = await repo.get("wq-fenced")
+    assert done_fenced.status == TaskStatus.DONE
+    assert done_fenced.defer_reason is None
+    assert done_fenced.deferred_quota_scope is None
+    assert done_fenced.next_retry_at is None
+    # Audit counters preserved.
+    assert done_fenced.defer_count == 1
+    assert done_fenced.first_deferred_at == t0 - timedelta(hours=1)

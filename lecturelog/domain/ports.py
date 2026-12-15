@@ -147,6 +147,7 @@ class TaskRepository(ABC):
         *,
         now: datetime | None = None,
         default_deadline: timedelta | None = None,
+        wakeup_stagger: timedelta | None = None,
     ) -> Task | None:
         """Атомарно подобрать следующую восстановимую задачу с input_manifest."""
 
@@ -183,6 +184,21 @@ class TaskRepository(ABC):
         now: datetime | None = None,
     ) -> bool:
         """Обновить задачу при совпадении владельца, fencing token и нетерминальном статусе."""
+
+    @abstractmethod
+    async def defer_for_quota_fenced(
+        self,
+        task: Task,
+        *,
+        owner_id: str | None,
+        lease_token: int | None,
+        reason: str,
+        quota_scope: str | None,
+        next_retry_at: datetime,
+        wait_deadline_duration: timedelta,
+        now: datetime | None = None,
+    ) -> Task | None:
+        """Атомарно перевести задачу в WAITING_QUOTA с сохранением прогресса и срока ожидания."""
 
     @abstractmethod
     async def release_lease(

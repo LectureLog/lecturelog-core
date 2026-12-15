@@ -16,7 +16,11 @@ from uuid import uuid4
 
 from lecturelog.domain.durable_inputs import task_artifacts_prefix
 from lecturelog.domain.enums import ErrorCode, TaskStatus
-from lecturelog.domain.exceptions import InputIntegrityError, TaskOwnershipLost
+from lecturelog.domain.exceptions import (
+    InputIntegrityError,
+    TaskDeferredForQuota,
+    TaskOwnershipLost,
+)
 from lecturelog.domain.media_source import MediaSource
 from lecturelog.domain.models import Task, TaskLease
 from lecturelog.domain.ports import SlideProvider, Storage, TaskRepository, WebhookNotifier
@@ -106,7 +110,8 @@ class WorkDirSweeper:
     """Страховочная TTL-очистка workspace упавших задач и промежуточных артефактов в хранилище.
 
     Локально удаляет только каталоги задач в статусе FAILED, чей marker старше срока хранения.
-    PENDING/PROCESSING/DONE/INTERRUPTED, активные аренды и каталоги без строки в БД не трогает.
+    PENDING/PROCESSING/WAITING_QUOTA/DONE/INTERRUPTED, активные аренды и каталоги без строки
+    в БД не трогает.
 
     Если задан `storage`, дополнительно чистит промежуточные артефакты `tasks/<task_id>/`:
     - после подтверждённого экспорта (`DONE` и наличие объектов в `results/<task_id>/`);
@@ -224,9 +229,11 @@ class WorkDirSweeper:
                 if task is None:
                     # Может быть в процессе приёма (POST /tasks ещё не записал строку БД).
                     continue
-                if task.status in (TaskStatus.PENDING, TaskStatus.PROCESSING) or _has_active_lease(
-                    task, now
-                ):
+                if task.status in (
+                    TaskStatus.PENDING,
+                    TaskStatus.PROCESSING,
+                    TaskStatus.WAITING_QUOTA,
+                ) or _has_active_lease(task, now):
                     continue
                 if task.status == TaskStatus.DONE:
                     expected_prefix = f"results/{task_id}/"
@@ -307,6 +314,7 @@ class PipelineWorker:
         heartbeat_interval: timedelta = timedelta(seconds=20),
         recovery_poll_interval: timedelta | None = None,
         task_deadline: timedelta | None = timedelta(hours=48),
+        wakeup_stagger: timedelta | None = timedelta(seconds=5),
     ):
         self._service = service
         self._clock = clock
@@ -321,6 +329,7 @@ class PipelineWorker:
         self._heartbeat_interval = heartbeat_interval
         self._recovery_poll_interval = recovery_poll_interval
         self._task_deadline = task_deadline
+        self._wakeup_stagger = wakeup_stagger
         self._queue: asyncio.Queue[PipelineJob] = asyncio.Queue()
         self._consumers: list[asyncio.Task] = []
         self._recovery_task: asyncio.Task | None = None
@@ -412,12 +421,24 @@ class PipelineWorker:
                 lease_duration=self._lease_duration,
                 now=now,
                 default_deadline=self._task_deadline,
+                wakeup_stagger=self._wakeup_stagger,
             )
             if claimed is None:
                 break
             lease = self._lease_from_task(claimed, now)
             self._track_task(claimed.task_id)
             try:
+                if claimed.wait_deadline_at is not None and now >= _as_utc(
+                    claimed.wait_deadline_at
+                ):
+                    await self._fail_fenced_task(
+                        claimed,
+                        lease,
+                        "Превышен срок ожидания сброса дневной квоты LLM",
+                        now,
+                        error_code=ErrorCode.RATE_LIMIT,
+                    )
+                    continue
                 if lease.deadline_at is not None and now >= _as_utc(lease.deadline_at):
                     await self._fail_fenced_task(claimed, lease, "Срок жизни задачи истёк", now)
                     continue
@@ -505,13 +526,14 @@ class PipelineWorker:
         now: datetime,
         *,
         work_dir: Path | None = None,
+        error_code: ErrorCode = ErrorCode.INTERNAL,
     ) -> None:
         """Атомарно перевести задачу в FAILED с fencing, отправить вебхук и очистить scratch."""
         if self._repo is None or not hasattr(self._repo, "update_fenced"):
             return
         task.status = TaskStatus.FAILED
         task.error = detail
-        task.error_code = ErrorCode.INTERNAL
+        task.error_code = error_code
         persisted = await self._repo.update_fenced(
             task,
             owner_id=lease.owner_id,
@@ -727,9 +749,21 @@ class PipelineWorker:
                         await self._release_lease_best_effort(lease)
                     continue
 
-                if lease is not None and lease.deadline_at is not None:
+                if lease is not None:
                     now = _as_utc(self._clock())
-                    if now >= _as_utc(lease.deadline_at):
+                    if job.task.wait_deadline_at is not None and now >= _as_utc(
+                        job.task.wait_deadline_at
+                    ):
+                        await self._fail_fenced_task(
+                            job.task,
+                            lease,
+                            "Превышен срок ожидания сброса дневной квоты LLM",
+                            now,
+                            work_dir=job.work_dir,
+                            error_code=ErrorCode.RATE_LIMIT,
+                        )
+                        continue
+                    if lease.deadline_at is not None and now >= _as_utc(lease.deadline_at):
                         await self._fail_fenced_task(
                             job.task,
                             lease,
@@ -771,6 +805,18 @@ class PipelineWorker:
                     heartbeat_holder.append(heartbeat_task)
                 try:
                     result_path = await job_task
+                except TaskDeferredForQuota as deferred:
+                    logger.info(
+                        "Воркер %s: задача %s отложена до сброса квоты "
+                        "(reason=%s, scope=%s, next_retry_at=%s, defer_count=%d)",
+                        self._owner_id,
+                        job.task_id,
+                        deferred.reason,
+                        deferred.quota_scope,
+                        deferred.next_retry_at,
+                        deferred.defer_count,
+                    )
+                    continue
                 except TaskOwnershipLost:
                     logger.warning(
                         "Воркер %s: задача %s прервана из-за утраты владения",

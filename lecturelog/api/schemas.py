@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from lecturelog.domain.enums import TaskStatus
 from lecturelog.domain.models import Task
 
 
@@ -117,13 +118,16 @@ class TaskStatusResponse(BaseModel):
 
     @classmethod
     def from_task(cls, task: Task) -> TaskStatusResponse:
+        waiting_quota = task.status == TaskStatus.WAITING_QUOTA
         return cls(
             task_id=task.task_id,
             stage=task.stage.value if task.stage else None,
             progress_pct=task.progress_pct,
-            error=task.error,
-            error_code=task.error_code.value if task.error_code else None,
-            result_path=task.result_path,
+            error=None if waiting_quota else task.error,
+            error_code=None
+            if waiting_quota
+            else (task.error_code.value if task.error_code else None),
+            result_path=None if waiting_quota else task.result_path,
             # Пустой usage ({}) валидируется в Usage() со всеми None-полями.
             usage=Usage.model_validate(task.usage or {}),
         )
@@ -136,12 +140,15 @@ class TaskStatusResponse(BaseModel):
         # байт-в-байт паритет: ключ transcribe.model:null сохраняется, пустой usage
         # остаётся {}, отсутствующие стадии отсутствуют. Типизированная Usage служит
         # только для OpenAPI-схемы (response_model в декораторе роута).
+        waiting_quota = task.status == TaskStatus.WAITING_QUOTA
         return {
             "task_id": task.task_id,
             "stage": task.stage.value if task.stage else None,
             "progress_pct": task.progress_pct,
-            "error": task.error,
-            "error_code": task.error_code.value if task.error_code else None,
-            "result_path": task.result_path,
+            "error": None if waiting_quota else task.error,
+            "error_code": (
+                None if waiting_quota else (task.error_code.value if task.error_code else None)
+            ),
+            "result_path": None if waiting_quota else task.result_path,
             "usage": task.usage or {},
         }

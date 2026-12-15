@@ -196,6 +196,9 @@ async def lifespan(app: FastAPI):
         webhook_notifier=notifier,
         storage=storage,
         telemetry=llm_telemetry,
+        quota_defer_enabled=cfg.worker.quota_defer_enabled,
+        quota_wait_deadline=timedelta(hours=cfg.worker.quota_wait_deadline_hours),
+        quota_pacer=llm_pacer,
     )
     worker = PipelineWorker(
         service=service,
@@ -209,6 +212,7 @@ async def lifespan(app: FastAPI):
         heartbeat_interval=timedelta(seconds=cfg.worker.heartbeat_interval_seconds),
         recovery_poll_interval=timedelta(seconds=cfg.worker.recovery_poll_interval_seconds),
         task_deadline=timedelta(hours=cfg.worker.task_deadline_hours),
+        wakeup_stagger=timedelta(seconds=cfg.worker.quota_wakeup_stagger_seconds),
     )
     await worker.start()
 

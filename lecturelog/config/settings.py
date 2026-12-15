@@ -405,6 +405,12 @@ class WorkerConfig(BaseSettings):
         5.0, alias="TASK_RECOVERY_POLL_INTERVAL_SECONDS", gt=0
     )
     task_deadline_hours: float = Field(48.0, alias="TASK_DEADLINE_HOURS", gt=0)
+    # Автоматическое откладывание и возобновление после исчерпания дневной квоты (RPD).
+    quota_defer_enabled: bool = Field(True, alias="TASK_QUOTA_DEFER_ENABLED")
+    quota_wait_deadline_hours: float = Field(48.0, alias="TASK_QUOTA_WAIT_DEADLINE_HOURS", gt=0)
+    quota_wakeup_stagger_seconds: float = Field(
+        5.0, alias="TASK_QUOTA_WAKEUP_STAGGER_SECONDS", ge=0
+    )
 
     @model_validator(mode="after")
     def validate_cache_retention(self) -> WorkerConfig:
