@@ -14,6 +14,8 @@ from lecturelog.config.model_policy import DEFAULT_RENDER_LITE_MODELS
 from lecturelog.domain.checkpoints import (
     DEFAULT_QUALITY_POLICY_VERSION,
     canonical_models_set,
+    compute_legacy_slide_match_section_fingerprint,
+    compute_legacy_slide_match_topics_fingerprint,
     compute_plan_id,
     compute_rendered_section_fingerprint,
     compute_section_plan_fingerprint,
@@ -288,6 +290,7 @@ class GeminiStructurizer(Structurizer):
             effort=effort_slide_match,
             prompts_dir=self._prompts_dir,
             tuning=document_alignment_tuning,
+            quality_policy_version=quality_policy_version,
         )
 
     def _read_prompt(self, filename: str) -> str:
@@ -423,29 +426,43 @@ class GeminiStructurizer(Structurizer):
         )
         return (idx, sections)
 
-    async def _match_slides_for_topic(
+    async def _match_slides_for_topic_with_meta(
         self,
         topic_index: int,
         sections_data: list[dict[str, Any]],
         slide_bytes: list[bytes],
         slide_indices: list[int],
         on_usage: UsageCallback | None = None,
-    ) -> tuple[int, dict[int, list[int]]]:
-        """Точный slide match для подтем одной темы."""
+        capture_model_from_usage: bool = False,
+    ) -> tuple[int, dict[int, list[int]], str | None, str | None, bool]:
+        """Точный slide match для подтем одной темы с метаданными модели/effort."""
         if not slide_indices or not slide_bytes:
-            return (topic_index, {})
+            return (topic_index, {}, None, None, False)
 
         topic_slide_bytes = [
             slide_bytes[idx - 1] for idx in slide_indices if 1 <= idx <= len(slide_bytes)
         ]
         if not topic_slide_bytes:
-            return (topic_index, {})
+            return (topic_index, {}, None, None, False)
 
         prompt = self._read_prompt("slide_match_v1.md")
         prompt = f"{prompt}\n\nПодразделы темы:\n{json.dumps(sections_data, ensure_ascii=False)}"
 
         section_count = len(sections_data)
         slide_numbers_sorted = sorted(slide_indices)
+        captured_model: str | None = None
+
+        async def _capture_usage(payload: dict) -> None:
+            nonlocal captured_model
+            model_val = payload.get("model")
+            if isinstance(model_val, str) and model_val.strip():
+                captured_model = model_val.strip()
+            if on_usage is not None:
+                maybe = on_usage(payload)
+                if inspect.isawaitable(maybe):
+                    await maybe
+
+        effective_on_usage = _capture_usage if capture_model_from_usage else on_usage
 
         with llm_operation(
             stage="slide_match_sections", work_unit=f"topic:{topic_index}", optional=True
@@ -454,14 +471,24 @@ class GeminiStructurizer(Structurizer):
                 prompt=prompt,
                 models=self._slide_match_legacy_pass2_models,
                 images=topic_slide_bytes,
-                on_usage=on_usage,
+                on_usage=effective_on_usage,
                 effort=self._effort_subsplit,
             )
+            actual_model = (
+                captured_model
+                or op.current_model
+                or (
+                    self._slide_match_legacy_pass2_models[0]
+                    if self._slide_match_legacy_pass2_models
+                    else None
+                )
+            )
+            actual_effort = op.effort or self._effort_subsplit
             try:
                 parsed = _parse_json(raw)
                 if not isinstance(parsed, dict):
                     op.reject("schema_error")
-                    return (topic_index, {})
+                    return (topic_index, {}, actual_model, actual_effort, False)
                 op.accept()
 
                 # Преобразуем локальные индексы слайдов в глобальные
@@ -477,14 +504,32 @@ class GeminiStructurizer(Structurizer):
                     llm_global[int(section_key)] = global_slides
 
                 mapping = normalize_slide_mapping(llm_global, section_count, slide_numbers_sorted)
-                return (topic_index, mapping)
+                return (topic_index, mapping, actual_model, actual_effort, True)
             except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
                 logger.warning(
                     "slide match темы #%d вернул невалидный ответ (%s), слайды не привязаны",
                     topic_index,
                     error,
                 )
-                return (topic_index, {})
+                return (topic_index, {}, actual_model, actual_effort, False)
+
+    async def _match_slides_for_topic(
+        self,
+        topic_index: int,
+        sections_data: list[dict[str, Any]],
+        slide_bytes: list[bytes],
+        slide_indices: list[int],
+        on_usage: UsageCallback | None = None,
+    ) -> tuple[int, dict[int, list[int]]]:
+        """Точный slide match для подтем одной темы."""
+        idx, mapping, _, _, _ = await self._match_slides_for_topic_with_meta(
+            topic_index=topic_index,
+            sections_data=sections_data,
+            slide_bytes=slide_bytes,
+            slide_indices=slide_indices,
+            on_usage=on_usage,
+        )
+        return (idx, mapping)
 
     async def _render_section_with_meta(
         self,
@@ -1237,9 +1282,14 @@ class GeminiStructurizer(Structurizer):
                     section_layout=topics_sections,
                     srt_content=srt_content,
                     on_usage=on_usage,
+                    checkpoints=checkpoints,
+                    plan_id=plan_id,
+                    slide_windows=context.slide_windows,
                 )
                 v2_assignments = alignment.assignments
                 v2_catalog = alignment.catalog
+            except TaskOwnershipLost:
+                raise
             except Exception as error:  # noqa: BLE001 - explicit outer fail-safe
                 logger.exception(
                     "document alignment %s failed: %s",
@@ -1266,70 +1316,216 @@ class GeminiStructurizer(Structurizer):
         topic_slide_mapping: list[dict[int, list[int]]] = [{} for _ in topics_data]
 
         if slide_assets and self._document_alignment_mode != "v2":
-            # 3a. Грубый match: темы → слайды (1 вызов)
-            rough_prompt = self._read_prompt("slide_match_topics_v1.md")
-            topics_json = json.dumps(topics_data, ensure_ascii=False)
-            rough_prompt = f"{rough_prompt}\n\nТемы лекции:\n{topics_json}"
-            with llm_operation(stage="slide_match_topics", work_unit="lecture") as op:
-                rough_raw = await self._gemini.call(
-                    prompt=rough_prompt,
-                    models=self._slide_match_legacy_pass1_models,
-                    images=slide_bytes,
-                    on_usage=on_usage,
-                    effort=self._effort_subsplit,
-                )
-                rough_mapping = _parse_json(rough_raw)
-                if not isinstance(rough_mapping, dict):
-                    op.reject("schema_error")
-                    rough_mapping = {}
-                else:
-                    op.accept()
+            slide_images_sha256 = [hashlib.sha256(b).hexdigest() for b in slide_bytes]
 
-            topic_slides: list[list[int]] = []
-            for i in range(len(topics_data)):
-                raw_list = rough_mapping.get(str(i), rough_mapping.get(i, []))
-                if isinstance(raw_list, list):
-                    try:
-                        topic_slides.append([int(x) for x in raw_list])
-                    except (TypeError, ValueError) as exc:
-                        raise LlmOutputError(
-                            f"Некорректный индекс слайда в ответе slide_match_topics: {exc}",
-                            reason="schema_error",
-                        ) from exc
-                else:
-                    topic_slides.append([])
+            # 3a. Грубый match: темы → слайды (1 вызов)
+            rough_prompt_file = "slide_match_topics_v1.md"
+            rough_prompt_template = self._read_prompt(rough_prompt_file)
+            rough_fp = (
+                compute_legacy_slide_match_topics_fingerprint(
+                    plan_id=plan_id,
+                    plan_fingerprint=topics_plan_fp,
+                    srt_sha256=srt_sha256,
+                    topics_data=topics_data,
+                    slide_images_sha256=slide_images_sha256,
+                    prompt_file=rough_prompt_file,
+                    prompt_sha256=sha256_text(rough_prompt_template),
+                    effort=self._effort_subsplit,
+                    models=self._slide_match_legacy_pass1_models,
+                    quality_policy_version=self._quality_policy_version,
+                )
+                if checkpoints is not None
+                else ""
+            )
+            loaded_rough = (
+                await checkpoints.load_legacy_slide_match_topics(
+                    plan_id=plan_id,
+                    fingerprint=rough_fp,
+                    srt_sha256=srt_sha256,
+                    expected_topic_count=len(topics_data),
+                    allowed_models=self._slide_match_legacy_pass1_models,
+                )
+                if checkpoints is not None
+                else None
+            )
+            if loaded_rough is not None:
+                topic_slides: list[list[int]] = [list(item) for item in loaded_rough.topic_slides]
+                record_checkpoint_hit(
+                    stage="slide_match_topics",
+                    work_unit="lecture",
+                    model=loaded_rough.ref.model,
+                    effort=loaded_rough.ref.effort,
+                )
+            else:
+                topics_json = json.dumps(topics_data, ensure_ascii=False)
+                rough_prompt = f"{rough_prompt_template}\n\nТемы лекции:\n{topics_json}"
+                rough_captured_model: str | None = None
+
+                async def _capture_rough_usage(payload: dict) -> None:
+                    nonlocal rough_captured_model
+                    model_val = payload.get("model")
+                    if isinstance(model_val, str) and model_val.strip():
+                        rough_captured_model = model_val.strip()
+                    if on_usage is not None:
+                        maybe = on_usage(payload)
+                        if inspect.isawaitable(maybe):
+                            await maybe
+
+                rough_accepted = False
+                with llm_operation(stage="slide_match_topics", work_unit="lecture") as op:
+                    rough_raw = await self._gemini.call(
+                        prompt=rough_prompt,
+                        models=self._slide_match_legacy_pass1_models,
+                        images=slide_bytes,
+                        on_usage=_capture_rough_usage if checkpoints is not None else on_usage,
+                        effort=self._effort_subsplit,
+                    )
+                    rough_actual_model = (
+                        rough_captured_model
+                        or op.current_model
+                        or (
+                            self._slide_match_legacy_pass1_models[0]
+                            if self._slide_match_legacy_pass1_models
+                            else None
+                        )
+                    )
+                    rough_actual_effort = op.effort or self._effort_subsplit
+                    rough_mapping = _parse_json(rough_raw)
+                    if not isinstance(rough_mapping, dict):
+                        op.reject("schema_error")
+                        rough_mapping = {}
+                    else:
+                        op.accept()
+                        rough_accepted = True
+
+                topic_slides = []
+                for i in range(len(topics_data)):
+                    raw_list = rough_mapping.get(str(i), rough_mapping.get(i, []))
+                    if isinstance(raw_list, list):
+                        try:
+                            topic_slides.append([int(x) for x in raw_list])
+                        except (TypeError, ValueError) as exc:
+                            raise LlmOutputError(
+                                f"Некорректный индекс слайда в ответе slide_match_topics: {exc}",
+                                reason="schema_error",
+                            ) from exc
+                    else:
+                        topic_slides.append([])
+
+                if checkpoints is not None and rough_accepted:
+                    await checkpoints.save_legacy_slide_match_topics(
+                        plan_id=plan_id,
+                        fingerprint=rough_fp,
+                        srt_sha256=srt_sha256,
+                        topic_slides=topic_slides,
+                        model=rough_actual_model,
+                        effort=rough_actual_effort,
+                        quality_policy_version=self._quality_policy_version,
+                        stage_progress_pct=40,
+                    )
 
             await _emit_progress(on_progress, 40)
 
             # 3b. Точный match: подтемы → слайды (N вызовов)
-            fine_indices = list(range(len(topics_data)))
+            fine_prompt_file = "slide_match_v1.md"
+            fine_prompt_sha256 = sha256_text(self._read_prompt(fine_prompt_file))
+            pending_fine_items: list[tuple[int, str]] = []
             fine_done = 0
+            total_fine_topics = max(len(topics_data), 1)
 
-            async def _fine_worker(topic_idx: int) -> tuple[int, dict[int, list[int]]]:
-                return await self._match_slides_for_topic(
+            for topic_idx in range(len(topics_data)):
+                t_slide_indices = topic_slides[topic_idx]
+                if not t_slide_indices or not slide_bytes:
+                    topic_slide_mapping[topic_idx] = {}
+                    fine_done += 1
+                    continue
+                fine_fp = ""
+                if checkpoints is not None:
+                    t_slide_hashes = [
+                        slide_images_sha256[idx - 1]
+                        for idx in t_slide_indices
+                        if 1 <= idx <= len(slide_images_sha256)
+                    ]
+                    fine_fp = compute_legacy_slide_match_section_fingerprint(
+                        plan_id=plan_id,
+                        section_plan_fingerprint=section_plan_fp,
+                        srt_sha256=srt_sha256,
+                        topic_index=topic_idx,
+                        sections_data=topics_sections[topic_idx],
+                        slide_indices=t_slide_indices,
+                        slide_images_sha256=t_slide_hashes,
+                        prompt_file=fine_prompt_file,
+                        prompt_sha256=fine_prompt_sha256,
+                        effort=self._effort_subsplit,
+                        models=self._slide_match_legacy_pass2_models,
+                        quality_policy_version=self._quality_policy_version,
+                    )
+                    loaded_fine = await checkpoints.load_legacy_slide_match_section(
+                        plan_id=plan_id,
+                        topic_index=topic_idx,
+                        fingerprint=fine_fp,
+                        srt_sha256=srt_sha256,
+                        allowed_models=self._slide_match_legacy_pass2_models,
+                    )
+                    if loaded_fine is not None:
+                        topic_slide_mapping[topic_idx] = {
+                            k: list(v) for k, v in loaded_fine.mapping.items()
+                        }
+                        fine_done += 1
+                        record_checkpoint_hit(
+                            stage="slide_match_sections",
+                            work_unit=f"topic:{topic_idx}",
+                            model=loaded_fine.ref.model,
+                            effort=loaded_fine.ref.effort,
+                        )
+                        continue
+                pending_fine_items.append((topic_idx, fine_fp))
+
+            async def _fine_worker(
+                item: tuple[int, str],
+            ) -> tuple[int, dict[int, list[int]], str | None, str | None, bool]:
+                topic_idx, _fine_fp = item
+                return await self._match_slides_for_topic_with_meta(
                     topic_index=topic_idx,
                     sections_data=topics_sections[topic_idx],
                     slide_bytes=slide_bytes,
                     slide_indices=topic_slides[topic_idx],
                     on_usage=on_usage,
+                    capture_model_from_usage=checkpoints is not None,
                 )
 
             async def _on_fine_done(
-                _topic_idx: int, result: tuple[int, dict[int, list[int]]]
+                item: tuple[int, str],
+                result: tuple[int, dict[int, list[int]], str | None, str | None, bool],
             ) -> None:
                 nonlocal fine_done
-                idx, mapping = result
+                _topic_idx, fine_fp = item
+                idx, mapping, used_model, used_effort, accepted = result
                 topic_slide_mapping[idx] = mapping
                 fine_done += 1
-                fine_pct = 40 + int((fine_done / max(len(fine_indices), 1)) * 10)
-                await _emit_progress(on_progress, fine_pct)
+                fine_pct = 40 + int((fine_done / total_fine_topics) * 10)
+                if checkpoints is not None and accepted:
+                    await checkpoints.save_legacy_slide_match_section(
+                        plan_id=plan_id,
+                        topic_index=idx,
+                        fingerprint=fine_fp,
+                        srt_sha256=srt_sha256,
+                        mapping=mapping,
+                        model=used_model,
+                        effort=used_effort,
+                        quality_policy_version=self._quality_policy_version,
+                        stage_progress_pct=fine_pct,
+                    )
+                else:
+                    await _emit_progress(on_progress, fine_pct)
 
-            await run_bounded_stage(
-                fine_indices,
-                _fine_worker,
-                concurrency=self._concurrency_subsplit,
-                on_item_done=_on_fine_done,
-            )
+            if pending_fine_items:
+                await run_bounded_stage(
+                    pending_fine_items,
+                    _fine_worker,
+                    concurrency=self._concurrency_subsplit,
+                    on_item_done=_on_fine_done,
+                )
 
         await _emit_progress(on_progress, 50)
 

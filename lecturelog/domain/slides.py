@@ -165,6 +165,8 @@ class SlidePlacement:
 class StructurizeContext:
     source_kind: Literal["audio", "video"]
     local_video_path: Path | None = None
+    # Установленные окна показа страниц колоды (slide_num -> (start_s, end_s)) по ADR-0001.
+    slide_windows: dict[int, tuple[float, float]] | None = None
 
 
 @dataclass(frozen=True)

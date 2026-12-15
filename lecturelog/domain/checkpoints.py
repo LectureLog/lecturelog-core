@@ -36,6 +36,12 @@ TOPIC_SUBSPLIT_PROCESSING_VERSION = "subsplit_v1"
 SECTION_PLAN_PROCESSING_VERSION = "section_plan_v1"
 SECTION_RENDER_PROCESSING_VERSION = "render_v1"
 FINAL_STRUCTURE_PROCESSING_VERSION = "final_structure_v1"
+DECK_PAGES_PROCESSING_VERSION = "deck_render_dpi200_v1"
+SLIDE_CATALOG_PROCESSING_VERSION = "slide_catalog_v1"
+SLIDE_SEMANTIC_VERIFY_PROCESSING_VERSION = "slide_semantic_verify_v1"
+SLIDE_SEMANTIC_RECHECK_PROCESSING_VERSION = "slide_semantic_recheck_v1"
+LEGACY_SLIDE_MATCH_TOPICS_PROCESSING_VERSION = "slide_match_topics_v1"
+LEGACY_SLIDE_MATCH_SECTIONS_PROCESSING_VERSION = "slide_match_sections_v1"
 DEFAULT_QUALITY_POLICY_VERSION = "v1"
 
 _SLIDE_MARKER_RE = re.compile(r"<!--\s*slide:\d+\s*-->")
@@ -81,6 +87,55 @@ def rendered_section_checkpoint_key(
 
 def final_structure_checkpoint_key(task_id: str, sha256: str) -> str:
     return f"{task_checkpoints_prefix(task_id)}final_structure/{sha256}.json"
+
+
+def deck_pages_checkpoint_key(task_id: str, sha256: str) -> str:
+    return f"{task_checkpoints_prefix(task_id)}deck/manifest_{sha256}.json"
+
+
+def deck_page_image_checkpoint_key(task_id: str, filename: str, sha256: str) -> str:
+    safe_name = safe_input_filename(filename, default="slide.png")
+    return f"{task_checkpoints_prefix(task_id)}deck/pages/{sha256[:16]}-{safe_name}"
+
+
+def slide_catalog_batch_checkpoint_key(task_id: str, work_unit: str, sha256: str) -> str:
+    safe_unit = _safe_key_segment(work_unit, default="batch")
+    return f"{task_checkpoints_prefix(task_id)}slide_catalog/{safe_unit}_{sha256[:16]}.json"
+
+
+def slide_semantic_verify_checkpoint_key(
+    task_id: str, plan_id: str, slide_num: int, sha256: str
+) -> str:
+    safe_plan = _safe_key_segment(plan_id or "noplan", default="noplan")
+    return (
+        f"{task_checkpoints_prefix(task_id)}slide_verify/{safe_plan}/"
+        f"slide_{slide_num}_{sha256[:16]}.json"
+    )
+
+
+def slide_semantic_recheck_checkpoint_key(
+    task_id: str, plan_id: str, slide_num: int, sha256: str
+) -> str:
+    safe_plan = _safe_key_segment(plan_id or "noplan", default="noplan")
+    return (
+        f"{task_checkpoints_prefix(task_id)}slide_recheck/{safe_plan}/"
+        f"slide_{slide_num}_{sha256[:16]}.json"
+    )
+
+
+def legacy_slide_match_topics_checkpoint_key(task_id: str, plan_id: str, sha256: str) -> str:
+    safe_plan = _safe_key_segment(plan_id or "noplan", default="noplan")
+    return f"{task_checkpoints_prefix(task_id)}slide_match_topics/{safe_plan}/{sha256[:16]}.json"
+
+
+def legacy_slide_match_section_checkpoint_key(
+    task_id: str, plan_id: str, topic_index: int, sha256: str
+) -> str:
+    safe_plan = _safe_key_segment(plan_id or "noplan", default="noplan")
+    return (
+        f"{task_checkpoints_prefix(task_id)}slide_match_sections/{safe_plan}/"
+        f"topic_{topic_index}_{sha256[:16]}.json"
+    )
 
 
 def _canonical_sha256(payload: dict[str, Any]) -> str:
@@ -337,6 +392,210 @@ def compute_final_structure_fingerprint(
     )
 
 
+def compute_deck_pages_fingerprint(
+    *,
+    deck_sha256: str,
+    deck_suffix: str,
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = DECK_PAGES_PROCESSING_VERSION,
+) -> str:
+    """Отпечаток рендера страниц колоды: зависит только от колоды и версии её обработки."""
+    return _canonical_sha256(
+        {
+            "kind": "deck_pages",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "deck_sha256": deck_sha256,
+            "deck_suffix": deck_suffix.strip().lower(),
+        }
+    )
+
+
+def compute_slide_catalog_batch_fingerprint(
+    *,
+    work_unit: str,
+    pages: Sequence[dict[str, Any]],
+    prompt_file: str,
+    prompt_sha256: str,
+    effort: str | None,
+    models: Sequence[str],
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = SLIDE_CATALOG_PROCESSING_VERSION,
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+) -> str:
+    """Отпечаток группы каталога: зависит только от страниц колоды и обработки каталога."""
+    return _canonical_sha256(
+        {
+            "kind": "slide_catalog_batch",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "quality_policy_version": quality_policy_version,
+            "work_unit": work_unit,
+            "pages": list(pages),
+            "prompt_file": prompt_file,
+            "prompt_sha256": prompt_sha256,
+            "effort": (effort or "").strip().lower(),
+            "allowed_models": canonical_models_set(models),
+        }
+    )
+
+
+def compute_slide_semantic_verify_fingerprint(
+    *,
+    plan_id: str,
+    section_layout_sha256: str,
+    srt_sha256: str,
+    slide_num: int,
+    catalog_entry_sha256: str,
+    candidates_payload_sha256: str,
+    slide_window: tuple[float, float] | None,
+    prompt_file: str,
+    prompt_sha256: str,
+    effort: str | None,
+    models: Sequence[str],
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = SLIDE_SEMANTIC_VERIFY_PROCESSING_VERSION,
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+) -> str:
+    """Отпечаток проверки привязки: зависит от каталога, плана, реплик и окна слайда."""
+    return _canonical_sha256(
+        {
+            "kind": "slide_semantic_verify",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "quality_policy_version": quality_policy_version,
+            "plan_id": plan_id,
+            "section_layout_sha256": section_layout_sha256,
+            "srt_sha256": srt_sha256,
+            "slide_num": int(slide_num),
+            "catalog_entry_sha256": catalog_entry_sha256,
+            "candidates_payload_sha256": candidates_payload_sha256,
+            "slide_window": (
+                [round(float(slide_window[0]), 6), round(float(slide_window[1]), 6)]
+                if slide_window is not None
+                else None
+            ),
+            "prompt_file": prompt_file,
+            "prompt_sha256": prompt_sha256,
+            "effort": (effort or "").strip().lower(),
+            "allowed_models": canonical_models_set(models),
+        }
+    )
+
+
+def compute_slide_semantic_recheck_fingerprint(
+    *,
+    verify_fingerprint: str,
+    first_verdict_section_id: int,
+    first_verdict_tier: str,
+    effort: str | None,
+    models: Sequence[str],
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = SLIDE_SEMANTIC_RECHECK_PROCESSING_VERSION,
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+) -> str:
+    """Отпечаток независимого подтверждения сильного вердикта."""
+    return _canonical_sha256(
+        {
+            "kind": "slide_semantic_recheck",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "quality_policy_version": quality_policy_version,
+            "verify_fingerprint": verify_fingerprint,
+            "first_verdict_section_id": int(first_verdict_section_id),
+            "first_verdict_tier": first_verdict_tier,
+            "effort": (effort or "").strip().lower(),
+            "allowed_models": canonical_models_set(models),
+        }
+    )
+
+
+def compute_legacy_slide_match_topics_fingerprint(
+    *,
+    plan_id: str,
+    plan_fingerprint: str,
+    srt_sha256: str,
+    topics_data: Sequence[dict[str, Any]],
+    slide_images_sha256: Sequence[str],
+    prompt_file: str,
+    prompt_sha256: str,
+    effort: str | None,
+    models: Sequence[str],
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = LEGACY_SLIDE_MATCH_TOPICS_PROCESSING_VERSION,
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+) -> str:
+    return _canonical_sha256(
+        {
+            "kind": "legacy_slide_match_topics",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "quality_policy_version": quality_policy_version,
+            "plan_id": plan_id,
+            "plan_fingerprint": plan_fingerprint,
+            "srt_sha256": srt_sha256,
+            "topics": [
+                {
+                    "title": str(item["title"]),
+                    "start": str(item["start"]),
+                    "end": str(item["end"]),
+                }
+                for item in topics_data
+            ],
+            "slide_images_sha256": list(slide_images_sha256),
+            "prompt_file": prompt_file,
+            "prompt_sha256": prompt_sha256,
+            "effort": (effort or "").strip().lower(),
+            "allowed_models": canonical_models_set(models),
+        }
+    )
+
+
+def compute_legacy_slide_match_section_fingerprint(
+    *,
+    plan_id: str,
+    section_plan_fingerprint: str,
+    srt_sha256: str,
+    topic_index: int,
+    sections_data: Sequence[dict[str, Any]],
+    slide_indices: Sequence[int],
+    slide_images_sha256: Sequence[str],
+    prompt_file: str,
+    prompt_sha256: str,
+    effort: str | None,
+    models: Sequence[str],
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = LEGACY_SLIDE_MATCH_SECTIONS_PROCESSING_VERSION,
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+) -> str:
+    return _canonical_sha256(
+        {
+            "kind": "legacy_slide_match_section",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "quality_policy_version": quality_policy_version,
+            "plan_id": plan_id,
+            "section_plan_fingerprint": section_plan_fingerprint,
+            "srt_sha256": srt_sha256,
+            "topic_index": int(topic_index),
+            "sections": [
+                {
+                    "title": str(item["title"]),
+                    "start": str(item["start"]),
+                    "end": str(item["end"]),
+                }
+                for item in sections_data
+            ],
+            "slide_indices": [int(i) for i in slide_indices],
+            "slide_images_sha256": list(slide_images_sha256),
+            "prompt_file": prompt_file,
+            "prompt_sha256": prompt_sha256,
+            "effort": (effort or "").strip().lower(),
+            "allowed_models": canonical_models_set(models),
+        }
+    )
+
+
 def validate_rendered_section_content(content: Any) -> str:
     """Проверить полноту оформленного раздела: не пустой, не обрывок кода/формулы."""
     if not isinstance(content, str):
@@ -572,6 +831,88 @@ class FinalStructureCheckpointRef(BaseModel):
     created_at: str
 
 
+class DeckPagesCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = DECK_PAGES_PROCESSING_VERSION
+    fingerprint: str
+    deck_sha256: str
+    page_count: int
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class SlideCatalogBatchCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = SLIDE_CATALOG_PROCESSING_VERSION
+    work_unit: str
+    slide_nums: list[int]
+    fingerprint: str
+    model: str | None = None
+    effort: str | None = None
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class SlideSemanticVerifyCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = SLIDE_SEMANTIC_VERIFY_PROCESSING_VERSION
+    plan_id: str
+    slide_num: int
+    decision: str
+    fingerprint: str
+    srt_sha256: str
+    model: str | None = None
+    effort: str | None = None
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class SlideSemanticRecheckCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = SLIDE_SEMANTIC_RECHECK_PROCESSING_VERSION
+    plan_id: str
+    slide_num: int
+    confirmed: bool
+    fingerprint: str
+    verify_fingerprint: str
+    srt_sha256: str
+    model: str | None = None
+    effort: str | None = None
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class LegacySlideMatchTopicsCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = LEGACY_SLIDE_MATCH_TOPICS_PROCESSING_VERSION
+    plan_id: str
+    fingerprint: str
+    srt_sha256: str
+    topic_count: int
+    model: str | None = None
+    effort: str | None = None
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class LegacySlideMatchSectionCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = LEGACY_SLIDE_MATCH_SECTIONS_PROCESSING_VERSION
+    plan_id: str
+    topic_index: int
+    fingerprint: str
+    srt_sha256: str
+    model: str | None = None
+    effort: str | None = None
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION
+    artifact: StoredArtifactRef
+    created_at: str
+
+
 class IndeterminateUnitRef(BaseModel):
     """Запись неопределённого исхода единицы (ответ потерян до фиксации или таймаут)."""
 
@@ -594,6 +935,18 @@ class TaskCheckpoints(BaseModel):
     section_plan: SectionPlanCheckpointRef | None = None
     rendered_sections: dict[str, RenderedSectionCheckpointRef] = Field(default_factory=dict)
     final_structure: FinalStructureCheckpointRef | None = None
+    deck_pages: DeckPagesCheckpointRef | None = None
+    slide_catalog_batches: dict[str, SlideCatalogBatchCheckpointRef] = Field(default_factory=dict)
+    slide_semantic_verifications: dict[str, SlideSemanticVerifyCheckpointRef] = Field(
+        default_factory=dict
+    )
+    slide_semantic_rechecks: dict[str, SlideSemanticRecheckCheckpointRef] = Field(
+        default_factory=dict
+    )
+    legacy_slide_match_topics: LegacySlideMatchTopicsCheckpointRef | None = None
+    legacy_slide_match_sections: dict[str, LegacySlideMatchSectionCheckpointRef] = Field(
+        default_factory=dict
+    )
     indeterminate_units: dict[str, IndeterminateUnitRef] = Field(default_factory=dict)
 
     def diagnostic_dict(self) -> dict[str, object]:
@@ -678,6 +1031,76 @@ class TaskCheckpoints(BaseModel):
                 if self.final_structure is not None
                 else {"present": False}
             ),
+            "deck_pages": (
+                {
+                    "present": True,
+                    "processing_version": self.deck_pages.processing_version,
+                    "page_count": self.deck_pages.page_count,
+                }
+                if self.deck_pages is not None
+                else {"present": False}
+            ),
+            "slide_catalog_batches": {
+                key: {
+                    "processing_version": item.processing_version,
+                    "slide_nums": list(item.slide_nums),
+                    "model": item.model,
+                    "effort": item.effort,
+                    "quality_policy_version": item.quality_policy_version,
+                }
+                for key, item in sorted(self.slide_catalog_batches.items())
+            },
+            "slide_semantic_verifications": {
+                key: {
+                    "plan_id": item.plan_id,
+                    "slide_num": item.slide_num,
+                    "decision": item.decision,
+                    "model": item.model,
+                    "effort": item.effort,
+                    "quality_policy_version": item.quality_policy_version,
+                }
+                for key, item in sorted(
+                    self.slide_semantic_verifications.items(),
+                    key=lambda pair: int(pair[0]) if pair[0].isdigit() else pair[0],
+                )
+            },
+            "slide_semantic_rechecks": {
+                key: {
+                    "plan_id": item.plan_id,
+                    "slide_num": item.slide_num,
+                    "confirmed": item.confirmed,
+                    "model": item.model,
+                    "effort": item.effort,
+                    "quality_policy_version": item.quality_policy_version,
+                }
+                for key, item in sorted(
+                    self.slide_semantic_rechecks.items(),
+                    key=lambda pair: int(pair[0]) if pair[0].isdigit() else pair[0],
+                )
+            },
+            "legacy_slide_match_topics": (
+                {
+                    "present": True,
+                    "plan_id": self.legacy_slide_match_topics.plan_id,
+                    "topic_count": self.legacy_slide_match_topics.topic_count,
+                    "model": self.legacy_slide_match_topics.model,
+                    "effort": self.legacy_slide_match_topics.effort,
+                }
+                if self.legacy_slide_match_topics is not None
+                else {"present": False}
+            ),
+            "legacy_slide_match_sections": {
+                key: {
+                    "plan_id": item.plan_id,
+                    "topic_index": item.topic_index,
+                    "model": item.model,
+                    "effort": item.effort,
+                }
+                for key, item in sorted(
+                    self.legacy_slide_match_sections.items(),
+                    key=lambda pair: int(pair[0]) if pair[0].isdigit() else pair[0],
+                )
+            },
             "indeterminate_units": {
                 key: {
                     "stage": item.stage,

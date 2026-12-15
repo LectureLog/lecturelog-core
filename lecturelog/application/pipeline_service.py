@@ -23,6 +23,7 @@ from lecturelog.application.factories import cutter_factory
 from lecturelog.application.progress_plan import ProgressPlan
 from lecturelog.application.usage_accumulator import UsageAccumulator
 from lecturelog.domain.checkpoints import (
+    compute_deck_pages_fingerprint,
     compute_final_structure_fingerprint,
     compute_transcript_fingerprint,
     sha256_text,
@@ -673,22 +674,71 @@ class PipelineService:
                     progress=plan.stage_start(PipelineStage.SLIDES),
                     lease=lease,
                 )
-                provided_slides = await slide_provider.get_slides(
-                    output_dir=work_dir / "slides",
-                    on_usage=None,
-                )
-                slide_items = [
-                    item
-                    if isinstance(item, SlideAsset)
-                    else SlideAsset(
-                        slide_num=index,
-                        path=item.path,
-                        origin="document",
-                        extracted_text=item.extracted_text or "",
-                        native_text_quality="good" if item.extracted_text else "none",
+                loaded_deck_pages = None
+                deck_fp: str | None = None
+                deck_sha256: str | None = None
+                if checkpoints is not None and isinstance(slide_provider, DocumentSlideProvider):
+                    if manifest is not None and manifest.deck_artifact is not None:
+                        deck_sha256 = manifest.deck_artifact.sha256
+                    elif slide_provider.slides_path.is_file():
+                        deck_sha256, _ = await asyncio.to_thread(
+                            sha256_file, slide_provider.slides_path
+                        )
+                    if deck_sha256 is not None:
+                        deck_fp = compute_deck_pages_fingerprint(
+                            deck_sha256=deck_sha256,
+                            deck_suffix=slide_provider.slides_path.suffix.lower(),
+                        )
+                        loaded_deck_pages = await checkpoints.load_deck_pages(
+                            fingerprint=deck_fp,
+                            deck_sha256=deck_sha256,
+                            output_dir=work_dir / "slides",
+                        )
+                if loaded_deck_pages is not None:
+                    slide_items = loaded_deck_pages.assets
+                    record_checkpoint_hit(
+                        stage="slides",
+                        work_unit="deck",
+                        model=None,
+                        effort=None,
                     )
-                    for index, item in enumerate(provided_slides, start=1)
-                ]
+                    if task.progress_pct < plan.scale(PipelineStage.SLIDES, 100):
+                        await self._set(
+                            task,
+                            stage=task.stage or PipelineStage.SLIDES,
+                            progress=plan.scale(PipelineStage.SLIDES, 100),
+                            lease=lease,
+                        )
+                else:
+                    provided_slides = await slide_provider.get_slides(
+                        output_dir=work_dir / "slides",
+                        on_usage=None,
+                    )
+                    slide_items = [
+                        item
+                        if isinstance(item, SlideAsset)
+                        else SlideAsset(
+                            slide_num=index,
+                            path=item.path,
+                            origin="document",
+                            extracted_text=item.extracted_text or "",
+                            native_text_quality="good" if item.extracted_text else "none",
+                        )
+                        for index, item in enumerate(provided_slides, start=1)
+                    ]
+                    if (
+                        checkpoints is not None
+                        and deck_fp is not None
+                        and deck_sha256 is not None
+                        and slide_items
+                    ):
+                        await checkpoints.save_deck_pages(
+                            fingerprint=deck_fp,
+                            deck_sha256=deck_sha256,
+                            assets=slide_items,
+                            stage=PipelineStage.SLIDES,
+                            stage_progress_pct=100,
+                        )
 
             media_kind = "video" if is_video else "audio"
             slides_origin = (

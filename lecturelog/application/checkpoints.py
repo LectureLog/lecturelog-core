@@ -21,30 +21,49 @@ from lecturelog.application.progress_plan import ProgressPlan
 from lecturelog.application.usage_accumulator import UsageAccumulator
 from lecturelog.domain.checkpoints import (
     CHECKPOINTS_SCHEMA_VERSION,
+    DECK_PAGES_PROCESSING_VERSION,
     DEFAULT_QUALITY_POLICY_VERSION,
     FINAL_STRUCTURE_PROCESSING_VERSION,
+    LEGACY_SLIDE_MATCH_SECTIONS_PROCESSING_VERSION,
+    LEGACY_SLIDE_MATCH_TOPICS_PROCESSING_VERSION,
     SECTION_PLAN_PROCESSING_VERSION,
     SECTION_RENDER_PROCESSING_VERSION,
+    SLIDE_CATALOG_PROCESSING_VERSION,
+    SLIDE_SEMANTIC_RECHECK_PROCESSING_VERSION,
+    SLIDE_SEMANTIC_VERIFY_PROCESSING_VERSION,
     TOPIC_SUBSPLIT_PROCESSING_VERSION,
     TOPICS_PLAN_PROCESSING_VERSION,
     TRANSCRIPT_PROCESSING_VERSION,
+    DeckPagesCheckpointRef,
     FinalStructureCheckpointRef,
     IndeterminateUnitRef,
+    LegacySlideMatchSectionCheckpointRef,
+    LegacySlideMatchTopicsCheckpointRef,
     RenderedSectionCheckpointRef,
     SectionPlanCheckpointRef,
+    SlideCatalogBatchCheckpointRef,
+    SlideSemanticRecheckCheckpointRef,
+    SlideSemanticVerifyCheckpointRef,
     TaskCheckpoints,
     TopicsPlanCheckpointRef,
     TopicSubsplitCheckpointRef,
     TranscriptCheckpointRef,
     compute_plan_id,
+    deck_page_image_checkpoint_key,
+    deck_pages_checkpoint_key,
     final_structure_checkpoint_key,
     is_model_allowed,
     is_valid_checkpoint_key,
+    legacy_slide_match_section_checkpoint_key,
+    legacy_slide_match_topics_checkpoint_key,
     parse_srt_time,
     parse_task_checkpoints,
     rendered_section_checkpoint_key,
     section_plan_checkpoint_key,
     sha256_text,
+    slide_catalog_batch_checkpoint_key,
+    slide_semantic_recheck_checkpoint_key,
+    slide_semantic_verify_checkpoint_key,
     task_checkpoints_prefix,
     topic_subsplit_checkpoint_key,
     topics_plan_checkpoint_key,
@@ -54,12 +73,17 @@ from lecturelog.domain.checkpoints import (
     validate_topic_sections,
     validate_topics_data,
 )
-from lecturelog.domain.durable_inputs import StoredArtifactRef
+from lecturelog.domain.durable_inputs import StoredArtifactRef, safe_input_filename
 from lecturelog.domain.enums import PipelineStage
 from lecturelog.domain.exceptions import TaskOwnershipLost
 from lecturelog.domain.models import Task, TaskLease, Topic
 from lecturelog.domain.ports import Storage, TaskRepository
-from lecturelog.domain.slides import SlidePlacement, TranscriptRepresentationInfo
+from lecturelog.domain.slides import (
+    SlideAsset,
+    SlideCatalogEntry,
+    SlidePlacement,
+    TranscriptRepresentationInfo,
+)
 from lecturelog.infrastructure.srt import parse_ordered_cues
 
 logger = logging.getLogger(__name__)
@@ -130,6 +154,50 @@ class LoadedFinalStructure:
     representation: TranscriptRepresentationInfo | None
     alignment_diagnostic: dict[str, Any] | None
     ref: FinalStructureCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedDeckPages:
+    assets: list[SlideAsset]
+    ref: DeckPagesCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedSlideCatalogBatch:
+    work_unit: str
+    entries: list[SlideCatalogEntry]
+    ref: SlideCatalogBatchCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedSlideSemanticVerify:
+    slide_num: int
+    decision: str
+    raw_response: str
+    first_verdict_section_id: int | None
+    first_verdict_tier: str | None
+    ref: SlideSemanticVerifyCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedSlideSemanticRecheck:
+    slide_num: int
+    confirmed: bool
+    raw_response: str
+    ref: SlideSemanticRecheckCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedLegacySlideMatchTopics:
+    topic_slides: list[list[int]]
+    ref: LegacySlideMatchTopicsCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedLegacySlideMatchSection:
+    topic_index: int
+    mapping: dict[int, list[int]]
+    ref: LegacySlideMatchSectionCheckpointRef
 
 
 class TaskCheckpointSession:
@@ -352,7 +420,7 @@ class TaskCheckpointSession:
         label: str,
         expected_kind: str,
         expected_fingerprint: str,
-        expected_srt_sha256: str,
+        expected_srt_sha256: str | None = None,
         expected_plan_id: str | None = None,
     ) -> dict[str, Any] | None:
         data = await self._download_and_verify_bytes(ref, label=label)
@@ -386,7 +454,7 @@ class TaskCheckpointSession:
             return None
         if payload.get("fingerprint") != expected_fingerprint:
             return None
-        if payload.get("srt_sha256") != expected_srt_sha256:
+        if expected_srt_sha256 is not None and payload.get("srt_sha256") != expected_srt_sha256:
             return None
         if expected_plan_id is not None and payload.get("plan_id") != expected_plan_id:
             return None
@@ -531,6 +599,10 @@ class TaskCheckpointSession:
                 state.section_plan = None
                 state.rendered_sections = {}
                 state.final_structure = None
+                state.slide_semantic_verifications = {}
+                state.slide_semantic_rechecks = {}
+                state.legacy_slide_match_topics = None
+                state.legacy_slide_match_sections = {}
 
         await self._commit_state(
             _mutate,
@@ -660,6 +732,26 @@ class TaskCheckpointSession:
             }
             if state.final_structure is not None and state.final_structure.plan_id != plan_id:
                 state.final_structure = None
+            state.slide_semantic_verifications = {
+                k: item
+                for k, item in state.slide_semantic_verifications.items()
+                if item.plan_id == plan_id
+            }
+            state.slide_semantic_rechecks = {
+                k: item
+                for k, item in state.slide_semantic_rechecks.items()
+                if item.plan_id == plan_id
+            }
+            if (
+                state.legacy_slide_match_topics is not None
+                and state.legacy_slide_match_topics.plan_id != plan_id
+            ):
+                state.legacy_slide_match_topics = None
+            state.legacy_slide_match_sections = {
+                k: item
+                for k, item in state.legacy_slide_match_sections.items()
+                if item.plan_id == plan_id
+            }
 
         await self._commit_state(
             _mutate,
@@ -1315,6 +1407,826 @@ class TaskCheckpointSession:
 
         def _mutate(state: TaskCheckpoints) -> None:
             state.final_structure = ref
+
+        await self._commit_state(
+            _mutate,
+            stage=stage,
+            progress_pct=progress_pct,
+            stage_progress_pct=stage_progress_pct,
+        )
+        return ref
+
+    # ── Deck Rendered Pages (independent of transcript & plan) ────────────
+
+    async def load_deck_pages(
+        self,
+        *,
+        fingerprint: str,
+        deck_sha256: str,
+        output_dir: Path,
+        processing_version: str = DECK_PAGES_PROCESSING_VERSION,
+    ) -> LoadedDeckPages | None:
+        ref = self._state.deck_pages
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.fingerprint != fingerprint
+            or ref.deck_sha256 != deck_sha256
+        ):
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label="deck_pages",
+            expected_kind="deck_pages",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=None,
+            expected_plan_id=None,
+        )
+        if payload is None or payload.get("deck_sha256") != deck_sha256:
+            return None
+        raw_pages = payload.get("pages")
+        if not isinstance(raw_pages, list) or len(raw_pages) != ref.page_count or not raw_pages:
+            return None
+        output_dir.mkdir(parents=True, exist_ok=True)
+        assets: list[SlideAsset] = []
+        for idx, item in enumerate(raw_pages, start=1):
+            if not isinstance(item, dict):
+                return None
+            slide_num = item.get("slide_num")
+            filename = item.get("filename")
+            key = item.get("storage_key")
+            expected_sha = item.get("sha256")
+            expected_size = item.get("size_bytes")
+            extracted_text = item.get("extracted_text")
+            text_quality = item.get("native_text_quality")
+            if (
+                slide_num != idx
+                or not isinstance(filename, str)
+                or safe_input_filename(filename, default="") != filename
+                or not isinstance(key, str)
+                or not is_valid_checkpoint_key(self._task.task_id, key)
+                or not isinstance(expected_sha, str)
+                or not isinstance(expected_size, int)
+                or expected_size <= 0
+                or not isinstance(extracted_text, str)
+                or text_quality not in {"good", "sparse", "none"}
+            ):
+                return None
+            local_path = output_dir / filename
+            local_ok = False
+            if local_path.is_file():
+                existing_bytes = await asyncio.to_thread(local_path.read_bytes)
+                local_ok = (
+                    len(existing_bytes) == expected_size
+                    and hashlib.sha256(existing_bytes).hexdigest() == expected_sha
+                )
+            if not local_ok:
+                img_bytes = await self._download_and_verify_bytes(
+                    StoredArtifactRef(
+                        key=key,
+                        filename=filename,
+                        sha256=expected_sha,
+                        size_bytes=expected_size,
+                    ),
+                    label=f"deck_page[{slide_num}]",
+                )
+                if img_bytes is None:
+                    return None
+                tmp_target = local_path.parent / f".{filename}.{uuid4().hex}.tmp"
+                try:
+                    await asyncio.to_thread(tmp_target.write_bytes, img_bytes)
+                    await asyncio.to_thread(os.replace, tmp_target, local_path)
+                except BaseException:
+                    tmp_target.unlink(missing_ok=True)
+                    raise
+            assets.append(
+                SlideAsset(
+                    slide_num=slide_num,
+                    path=local_path,
+                    origin="document",
+                    extracted_text=extracted_text,
+                    native_text_quality=text_quality,
+                )
+            )
+        return LoadedDeckPages(assets=assets, ref=ref)
+
+    async def save_deck_pages(
+        self,
+        *,
+        fingerprint: str,
+        deck_sha256: str,
+        assets: Sequence[SlideAsset],
+        processing_version: str = DECK_PAGES_PROCESSING_VERSION,
+        stage: PipelineStage | None = PipelineStage.SLIDES,
+        progress_pct: int | None = None,
+        stage_progress_pct: int | None = 100,
+    ) -> DeckPagesCheckpointRef:
+        await self._ensure_lease_active()
+        if not assets:
+            raise ValueError("пустой список страниц колоды не может быть сохранён")
+        pages_manifest: list[dict[str, Any]] = []
+        for idx, asset in enumerate(assets, start=1):
+            if asset.origin != "document" or asset.slide_num != idx:
+                raise ValueError("некорректный порядок или origin страниц колоды")
+            if not asset.path.is_file():
+                raise ValueError(f"файл страницы колоды {asset.slide_num} отсутствует")
+            img_bytes = await asyncio.to_thread(asset.path.read_bytes)
+            if not img_bytes:
+                raise ValueError(f"файл страницы колоды {asset.slide_num} пуст")
+            img_sha = hashlib.sha256(img_bytes).hexdigest()
+            filename = safe_input_filename(asset.path.name, default=f"slide-{idx:02d}.png")
+            img_key = deck_page_image_checkpoint_key(self._task.task_id, filename, img_sha)
+            digest, size = await self._upload_bytes(img_key, img_bytes)
+            pages_manifest.append(
+                {
+                    "slide_num": idx,
+                    "filename": filename,
+                    "storage_key": img_key,
+                    "sha256": digest,
+                    "size_bytes": size,
+                    "extracted_text": asset.extracted_text or "",
+                    "native_text_quality": asset.native_text_quality or "none",
+                }
+            )
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "deck_pages",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "fingerprint": fingerprint,
+            "deck_sha256": deck_sha256,
+            "pages": pages_manifest,
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = deck_pages_checkpoint_key(self._task.task_id, payload_sha)
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = DeckPagesCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            fingerprint=fingerprint,
+            deck_sha256=deck_sha256,
+            page_count=len(pages_manifest),
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"manifest_{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            state.deck_pages = ref
+
+        await self._commit_state(
+            _mutate,
+            stage=stage,
+            progress_pct=progress_pct,
+            stage_progress_pct=stage_progress_pct,
+        )
+        return ref
+
+    # ── Slide Catalog Batch (independent of transcript & plan) ────────────
+
+    @staticmethod
+    def _serialize_catalog_entry(entry: SlideCatalogEntry) -> dict[str, Any]:
+        return {
+            "slide_num": entry.slide_num,
+            "role": entry.role,
+            "title": entry.title,
+            "visible_text": entry.visible_text,
+            "source_concepts": list(entry.source_concepts),
+            "transcript_language_terms": list(entry.transcript_language_terms),
+            "visual_summary": entry.visual_summary,
+            "formulas": list(entry.formulas),
+            "proper_nouns": list(entry.proper_nouns),
+        }
+
+    @staticmethod
+    def _deserialize_catalog_entry(raw: Any) -> SlideCatalogEntry:
+        if not isinstance(raw, dict):
+            raise ValueError("запись каталога должна быть словарём")
+        role = raw.get("role")
+        if role not in {
+            "content",
+            "title",
+            "agenda",
+            "section_divider",
+            "closing",
+            "appendix",
+            "blank",
+        }:
+            raise ValueError(f"недопустимая роль слайда: {role!r}")
+        slide_num = raw.get("slide_num")
+        if not isinstance(slide_num, int) or slide_num < 1:
+            raise ValueError(f"некорректный slide_num: {slide_num!r}")
+        title = raw.get("title")
+        if title is not None and not isinstance(title, str):
+            raise ValueError("некорректный тип title")
+        visible_text = raw.get("visible_text")
+        visual_summary = raw.get("visual_summary", "")
+        if not isinstance(visible_text, str) or not isinstance(visual_summary, str):
+            raise ValueError("visible_text и visual_summary должны быть строками")
+        return SlideCatalogEntry(
+            slide_num=slide_num,
+            role=role,
+            title=title,
+            visible_text=visible_text,
+            source_concepts=tuple(str(v) for v in (raw.get("source_concepts") or [])),
+            transcript_language_terms=tuple(
+                str(v) for v in (raw.get("transcript_language_terms") or [])
+            ),
+            visual_summary=visual_summary,
+            formulas=tuple(str(v) for v in (raw.get("formulas") or [])),
+            proper_nouns=tuple(str(v) for v in (raw.get("proper_nouns") or [])),
+        )
+
+    async def load_slide_catalog_batch(
+        self,
+        *,
+        work_unit: str,
+        expected_slide_nums: Sequence[int],
+        fingerprint: str,
+        allowed_models: Sequence[str],
+        processing_version: str = SLIDE_CATALOG_PROCESSING_VERSION,
+    ) -> LoadedSlideCatalogBatch | None:
+        ref = self._state.slide_catalog_batches.get(work_unit)
+        if ref is None:
+            return None
+        expected_list = [int(n) for n in expected_slide_nums]
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.work_unit != work_unit
+            or ref.slide_nums != expected_list
+            or ref.fingerprint != fingerprint
+            or not is_model_allowed(ref.model, allowed_models)
+        ):
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label=f"slide_catalog[{work_unit}]",
+            expected_kind="slide_catalog_batch",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=None,
+            expected_plan_id=None,
+        )
+        if payload is None:
+            return None
+        if payload.get("work_unit") != work_unit:
+            return None
+        if not is_model_allowed(payload.get("model"), allowed_models):
+            return None
+        raw_entries = payload.get("entries")
+        if not isinstance(raw_entries, list):
+            return None
+        try:
+            entries = [self._deserialize_catalog_entry(item) for item in raw_entries]
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "Невалидный slide_catalog[%s] task=%s (%s), пересобираем",
+                work_unit,
+                self._task.task_id,
+                exc,
+            )
+            return None
+        if [e.slide_num for e in entries] != expected_list:
+            return None
+        return LoadedSlideCatalogBatch(work_unit=work_unit, entries=entries, ref=ref)
+
+    async def save_slide_catalog_batch(
+        self,
+        *,
+        work_unit: str,
+        fingerprint: str,
+        entries: Sequence[SlideCatalogEntry],
+        model: str | None = None,
+        effort: str | None = None,
+        quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+        processing_version: str = SLIDE_CATALOG_PROCESSING_VERSION,
+    ) -> SlideCatalogBatchCheckpointRef:
+        await self._ensure_lease_active()
+        if not entries:
+            raise ValueError("пустая группа каталога не может быть сохранена")
+        slide_nums = [int(entry.slide_num) for entry in entries]
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "slide_catalog_batch",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "work_unit": work_unit,
+            "slide_nums": slide_nums,
+            "fingerprint": fingerprint,
+            "model": model,
+            "effort": effort,
+            "quality_policy_version": quality_policy_version,
+            "entries": [self._serialize_catalog_entry(entry) for entry in entries],
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = slide_catalog_batch_checkpoint_key(self._task.task_id, work_unit, payload_sha)
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = SlideCatalogBatchCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            work_unit=work_unit,
+            slide_nums=slide_nums,
+            fingerprint=fingerprint,
+            model=model,
+            effort=effort,
+            quality_policy_version=quality_policy_version,
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            state.slide_catalog_batches[work_unit] = ref
+
+        await self._commit_state(_mutate)
+        return ref
+
+    # ── Slide Semantic Verify & Independent Strong Recheck ────────────────
+
+    async def load_slide_semantic_verify(
+        self,
+        *,
+        plan_id: str,
+        slide_num: int,
+        fingerprint: str,
+        srt_sha256: str,
+        allowed_models: Sequence[str],
+        processing_version: str = SLIDE_SEMANTIC_VERIFY_PROCESSING_VERSION,
+    ) -> LoadedSlideSemanticVerify | None:
+        ref = self._state.slide_semantic_verifications.get(str(slide_num))
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.plan_id != plan_id
+            or ref.slide_num != slide_num
+            or ref.fingerprint != fingerprint
+            or ref.srt_sha256 != srt_sha256
+            or ref.decision not in {"explicit", "not_strong", "strong_pending_recheck"}
+            or not is_model_allowed(ref.model, allowed_models)
+        ):
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label=f"slide_semantic_verify[{slide_num}]",
+            expected_kind="slide_semantic_verify",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=srt_sha256,
+            expected_plan_id=plan_id,
+        )
+        if payload is None:
+            return None
+        if payload.get("slide_num") != slide_num or payload.get("decision") != ref.decision:
+            return None
+        if not is_model_allowed(payload.get("model"), allowed_models):
+            return None
+        raw_response = payload.get("raw_response")
+        if not isinstance(raw_response, str) or not raw_response.strip():
+            return None
+        raw_sec_id = payload.get("first_verdict_section_id")
+        first_verdict_section_id = int(raw_sec_id) if raw_sec_id is not None else None
+        raw_tier = payload.get("first_verdict_tier")
+        first_verdict_tier = str(raw_tier) if raw_tier is not None else None
+        return LoadedSlideSemanticVerify(
+            slide_num=slide_num,
+            decision=ref.decision,
+            raw_response=raw_response,
+            first_verdict_section_id=first_verdict_section_id,
+            first_verdict_tier=first_verdict_tier,
+            ref=ref,
+        )
+
+    async def save_slide_semantic_verify(
+        self,
+        *,
+        plan_id: str,
+        slide_num: int,
+        decision: str,
+        fingerprint: str,
+        srt_sha256: str,
+        raw_response: str,
+        first_verdict_section_id: int | None = None,
+        first_verdict_tier: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+        processing_version: str = SLIDE_SEMANTIC_VERIFY_PROCESSING_VERSION,
+    ) -> SlideSemanticVerifyCheckpointRef:
+        await self._ensure_lease_active()
+        if decision not in {"explicit", "not_strong", "strong_pending_recheck"}:
+            raise ValueError(f"недопустимое решение slide_semantic_verify: {decision!r}")
+        if not isinstance(raw_response, str) or not raw_response.strip():
+            raise ValueError("пустой raw_response для slide_semantic_verify")
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "slide_semantic_verify",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "plan_id": plan_id,
+            "slide_num": int(slide_num),
+            "decision": decision,
+            "fingerprint": fingerprint,
+            "srt_sha256": srt_sha256,
+            "raw_response": raw_response,
+            "first_verdict_section_id": first_verdict_section_id,
+            "first_verdict_tier": first_verdict_tier,
+            "model": model,
+            "effort": effort,
+            "quality_policy_version": quality_policy_version,
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = slide_semantic_verify_checkpoint_key(
+            self._task.task_id, plan_id, slide_num, payload_sha
+        )
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = SlideSemanticVerifyCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            plan_id=plan_id,
+            slide_num=int(slide_num),
+            decision=decision,
+            fingerprint=fingerprint,
+            srt_sha256=srt_sha256,
+            model=model,
+            effort=effort,
+            quality_policy_version=quality_policy_version,
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"slide_{slide_num}_{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            state.slide_semantic_verifications[str(slide_num)] = ref
+            existing_recheck = state.slide_semantic_rechecks.get(str(slide_num))
+            if existing_recheck is not None and existing_recheck.verify_fingerprint != fingerprint:
+                state.slide_semantic_rechecks.pop(str(slide_num), None)
+
+        await self._commit_state(_mutate)
+        return ref
+
+    async def load_slide_semantic_recheck(
+        self,
+        *,
+        plan_id: str,
+        slide_num: int,
+        fingerprint: str,
+        verify_fingerprint: str,
+        srt_sha256: str,
+        allowed_models: Sequence[str],
+        processing_version: str = SLIDE_SEMANTIC_RECHECK_PROCESSING_VERSION,
+    ) -> LoadedSlideSemanticRecheck | None:
+        ref = self._state.slide_semantic_rechecks.get(str(slide_num))
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.plan_id != plan_id
+            or ref.slide_num != slide_num
+            or ref.fingerprint != fingerprint
+            or ref.verify_fingerprint != verify_fingerprint
+            or ref.srt_sha256 != srt_sha256
+            or not is_model_allowed(ref.model, allowed_models)
+        ):
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label=f"slide_semantic_recheck[{slide_num}]",
+            expected_kind="slide_semantic_recheck",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=srt_sha256,
+            expected_plan_id=plan_id,
+        )
+        if payload is None:
+            return None
+        if (
+            payload.get("slide_num") != slide_num
+            or payload.get("verify_fingerprint") != verify_fingerprint
+            or bool(payload.get("confirmed")) != ref.confirmed
+        ):
+            return None
+        if not is_model_allowed(payload.get("model"), allowed_models):
+            return None
+        raw_response = payload.get("raw_response")
+        if not isinstance(raw_response, str) or not raw_response.strip():
+            return None
+        return LoadedSlideSemanticRecheck(
+            slide_num=slide_num,
+            confirmed=ref.confirmed,
+            raw_response=raw_response,
+            ref=ref,
+        )
+
+    async def save_slide_semantic_recheck(
+        self,
+        *,
+        plan_id: str,
+        slide_num: int,
+        confirmed: bool,
+        fingerprint: str,
+        verify_fingerprint: str,
+        srt_sha256: str,
+        raw_response: str,
+        model: str | None = None,
+        effort: str | None = None,
+        quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+        processing_version: str = SLIDE_SEMANTIC_RECHECK_PROCESSING_VERSION,
+    ) -> SlideSemanticRecheckCheckpointRef:
+        await self._ensure_lease_active()
+        if not isinstance(raw_response, str) or not raw_response.strip():
+            raise ValueError("пустой raw_response для slide_semantic_recheck")
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "slide_semantic_recheck",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "plan_id": plan_id,
+            "slide_num": int(slide_num),
+            "confirmed": bool(confirmed),
+            "fingerprint": fingerprint,
+            "verify_fingerprint": verify_fingerprint,
+            "srt_sha256": srt_sha256,
+            "raw_response": raw_response,
+            "model": model,
+            "effort": effort,
+            "quality_policy_version": quality_policy_version,
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = slide_semantic_recheck_checkpoint_key(
+            self._task.task_id, plan_id, slide_num, payload_sha
+        )
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = SlideSemanticRecheckCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            plan_id=plan_id,
+            slide_num=int(slide_num),
+            confirmed=bool(confirmed),
+            fingerprint=fingerprint,
+            verify_fingerprint=verify_fingerprint,
+            srt_sha256=srt_sha256,
+            model=model,
+            effort=effort,
+            quality_policy_version=quality_policy_version,
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"slide_{slide_num}_{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            state.slide_semantic_rechecks[str(slide_num)] = ref
+
+        await self._commit_state(_mutate)
+        return ref
+
+    # ── Legacy Slide Match (Stage 3a rough & Stage 3b fine) ───────────────
+
+    async def load_legacy_slide_match_topics(
+        self,
+        *,
+        plan_id: str,
+        fingerprint: str,
+        srt_sha256: str,
+        expected_topic_count: int,
+        allowed_models: Sequence[str],
+        processing_version: str = LEGACY_SLIDE_MATCH_TOPICS_PROCESSING_VERSION,
+    ) -> LoadedLegacySlideMatchTopics | None:
+        ref = self._state.legacy_slide_match_topics
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.plan_id != plan_id
+            or ref.fingerprint != fingerprint
+            or ref.srt_sha256 != srt_sha256
+            or ref.topic_count != expected_topic_count
+            or not is_model_allowed(ref.model, allowed_models)
+        ):
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label="legacy_slide_match_topics",
+            expected_kind="legacy_slide_match_topics",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=srt_sha256,
+            expected_plan_id=plan_id,
+        )
+        if payload is None:
+            return None
+        if not is_model_allowed(payload.get("model"), allowed_models):
+            return None
+        raw_slides = payload.get("topic_slides")
+        if not isinstance(raw_slides, list) or len(raw_slides) != expected_topic_count:
+            return None
+        parsed: list[list[int]] = []
+        for item in raw_slides:
+            if not isinstance(item, list):
+                return None
+            try:
+                parsed.append([int(x) for x in item])
+            except (TypeError, ValueError):
+                return None
+        return LoadedLegacySlideMatchTopics(topic_slides=parsed, ref=ref)
+
+    async def save_legacy_slide_match_topics(
+        self,
+        *,
+        plan_id: str,
+        fingerprint: str,
+        srt_sha256: str,
+        topic_slides: Sequence[Sequence[int]],
+        model: str | None = None,
+        effort: str | None = None,
+        quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+        processing_version: str = LEGACY_SLIDE_MATCH_TOPICS_PROCESSING_VERSION,
+        stage: PipelineStage | None = PipelineStage.STRUCTURIZE,
+        progress_pct: int | None = None,
+        stage_progress_pct: int | None = 40,
+    ) -> LegacySlideMatchTopicsCheckpointRef:
+        await self._ensure_lease_active()
+        normalized = [[int(x) for x in item] for item in topic_slides]
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "legacy_slide_match_topics",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "plan_id": plan_id,
+            "fingerprint": fingerprint,
+            "srt_sha256": srt_sha256,
+            "model": model,
+            "effort": effort,
+            "quality_policy_version": quality_policy_version,
+            "topic_slides": normalized,
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = legacy_slide_match_topics_checkpoint_key(self._task.task_id, plan_id, payload_sha)
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = LegacySlideMatchTopicsCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            plan_id=plan_id,
+            fingerprint=fingerprint,
+            srt_sha256=srt_sha256,
+            topic_count=len(normalized),
+            model=model,
+            effort=effort,
+            quality_policy_version=quality_policy_version,
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            state.legacy_slide_match_topics = ref
+            state.final_structure = None
+
+        await self._commit_state(
+            _mutate,
+            stage=stage,
+            progress_pct=progress_pct,
+            stage_progress_pct=stage_progress_pct,
+        )
+        return ref
+
+    async def load_legacy_slide_match_section(
+        self,
+        *,
+        plan_id: str,
+        topic_index: int,
+        fingerprint: str,
+        srt_sha256: str,
+        allowed_models: Sequence[str],
+        processing_version: str = LEGACY_SLIDE_MATCH_SECTIONS_PROCESSING_VERSION,
+    ) -> LoadedLegacySlideMatchSection | None:
+        ref = self._state.legacy_slide_match_sections.get(str(topic_index))
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.plan_id != plan_id
+            or ref.topic_index != topic_index
+            or ref.fingerprint != fingerprint
+            or ref.srt_sha256 != srt_sha256
+            or not is_model_allowed(ref.model, allowed_models)
+        ):
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label=f"legacy_slide_match_section[{topic_index}]",
+            expected_kind="legacy_slide_match_section",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=srt_sha256,
+            expected_plan_id=plan_id,
+        )
+        if payload is None:
+            return None
+        if payload.get("topic_index") != topic_index:
+            return None
+        if not is_model_allowed(payload.get("model"), allowed_models):
+            return None
+        raw_mapping = payload.get("mapping")
+        if not isinstance(raw_mapping, dict):
+            return None
+        mapping: dict[int, list[int]] = {}
+        try:
+            for k, v in raw_mapping.items():
+                if not isinstance(v, list):
+                    return None
+                mapping[int(k)] = [int(x) for x in v]
+        except (TypeError, ValueError):
+            return None
+        return LoadedLegacySlideMatchSection(topic_index=topic_index, mapping=mapping, ref=ref)
+
+    async def save_legacy_slide_match_section(
+        self,
+        *,
+        plan_id: str,
+        topic_index: int,
+        fingerprint: str,
+        srt_sha256: str,
+        mapping: dict[int, list[int]],
+        model: str | None = None,
+        effort: str | None = None,
+        quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+        processing_version: str = LEGACY_SLIDE_MATCH_SECTIONS_PROCESSING_VERSION,
+        stage: PipelineStage | None = PipelineStage.STRUCTURIZE,
+        progress_pct: int | None = None,
+        stage_progress_pct: int | None = None,
+    ) -> LegacySlideMatchSectionCheckpointRef:
+        await self._ensure_lease_active()
+        serialized_mapping = {str(int(k)): [int(x) for x in v] for k, v in sorted(mapping.items())}
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "legacy_slide_match_section",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "plan_id": plan_id,
+            "topic_index": int(topic_index),
+            "fingerprint": fingerprint,
+            "srt_sha256": srt_sha256,
+            "model": model,
+            "effort": effort,
+            "quality_policy_version": quality_policy_version,
+            "mapping": serialized_mapping,
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = legacy_slide_match_section_checkpoint_key(
+            self._task.task_id, plan_id, topic_index, payload_sha
+        )
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = LegacySlideMatchSectionCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            plan_id=plan_id,
+            topic_index=int(topic_index),
+            fingerprint=fingerprint,
+            srt_sha256=srt_sha256,
+            model=model,
+            effort=effort,
+            quality_policy_version=quality_policy_version,
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"topic_{topic_index}_{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            state.legacy_slide_match_sections[str(topic_index)] = ref
+            state.final_structure = None
 
         await self._commit_state(
             _mutate,
