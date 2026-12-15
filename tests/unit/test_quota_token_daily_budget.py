@@ -34,6 +34,7 @@ from lecturelog.infrastructure.llm.telemetry import (
     bind_task_telemetry,
 )
 from lecturelog.infrastructure.slides.alignment.service import DocumentAlignmentService
+from lecturelog.infrastructure.structurize.gemini_structurizer import GeminiStructurizer
 
 _PACIFIC = ZoneInfo("America/Los_Angeles")
 
@@ -561,3 +562,386 @@ async def test_slide_catalog_splits_batch_once_under_tpm(tmp_path: Path):
     assert call_sizes == [2, 2]
     assert verified == {1, 2, 3, 4}
     assert sorted(entries.keys()) == [1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+async def test_qc_frames_split_batch_avoids_dup_group_collision(tmp_path: Path):
+    """При дроблении qc_frames на 2 подгруппы одинаковый dup_group=1 не коллизирует."""
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "frames_qc_v1.md").write_text("QC frames", encoding="utf-8")
+
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    slide_items: list[SlideImage] = []
+    for i in range(4):
+        p = tmp_path / f"dup_f{i}.jpg"
+        cv2.imwrite(str(p), frame)
+        slide_items.append(SlideImage(path=p, timestamp=float(i * 10)))
+
+    part_calls = 0
+
+    class _FakeDupQcLlm:
+        def effective_tpm_for(self, models: list[str]) -> int:
+            return 700  # 4 кадра > 700, 2 кадра <= 700.
+
+        async def call(self, prompt, models, images=None, **kwargs):
+            nonlocal part_calls
+            part_calls += 1
+            return json.dumps(
+                {
+                    "results": [
+                        {
+                            "idx": 1,
+                            "keep": True,
+                            "dup_group": 1,
+                            "caption": f"part{part_calls}-first",
+                        },
+                        {
+                            "idx": 2,
+                            "keep": True,
+                            "dup_group": 1,
+                            "caption": f"part{part_calls}-dup",
+                        },
+                    ]
+                }
+            )
+
+    out_qc = await qc_frames(
+        llm=_FakeDupQcLlm(),
+        models=["google/gemini-3.5-flash-lite"],
+        effort="low",
+        items=slide_items,
+        srt_text_at=lambda _ts: "реплика",
+        tuning=FramesTuning(vlm_batch=4),
+        prompts_dir=prompts_dir,
+    )
+    assert part_calls == 2
+    assert [item.caption for item in out_qc] == ["part1-first", "part2-first"]
+
+
+@pytest.mark.asyncio
+async def test_http_429_rpm_with_previous_errors_per_day_blocks_until_pacific_midnight():
+    """429 RPM с коротким retryDelay + PerDay в previous_errors -> блок RPD до полуночи Pacific."""
+    clock = _ManualClock(start_epoch=datetime(2026, 5, 20, 12, 0, tzinfo=_PACIFIC).timestamp())
+    store = InMemoryQuotaStore(clock=clock.dt)
+    policy = QuotaPacingPolicy(
+        default_project_group="proj-rpm-prev",
+        limits={
+            QuotaScope("proj-rpm-prev", "gemini-3.6-flash"): QuotaGroupLimit(
+                rpm=60.0, tpm=100_000, rpd=100
+            )
+        },
+    )
+    cooldown = ModelCooldown(time_func=clock.wall, sleep_func=clock.sleep)
+    telemetry = RouterTelemetryRegistry()
+    pacer = GlobalQuotaPacer(
+        store=store,
+        policy=policy,
+        cooldown=cooldown,
+        telemetry=telemetry,
+        permit_ttl_s=30.0,
+        heartbeat_interval_s=None,
+        clock=clock.monotonic,
+        wall_clock=clock.wall,
+        sleep=clock.sleep,
+    )
+
+    rpm_raw = json.dumps(
+        {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {
+                                "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                            }
+                        ],
+                    },
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "15s"},
+                ],
+            }
+        }
+    )
+    prev_rpd_raw = json.dumps(
+        {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {
+                                "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                            }
+                        ],
+                    }
+                ],
+            }
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": 429,
+                    "message": "Provider returned error",
+                    "metadata": {
+                        "raw": rpm_raw,
+                        "provider_name": "Google AI Studio",
+                        "previous_errors": [
+                            {
+                                "code": 429,
+                                "provider_name": "Google AI Studio",
+                                "raw": prev_rpd_raw,
+                            }
+                        ],
+                    },
+                }
+            },
+        )
+
+    sdk = openai.AsyncOpenAI(
+        api_key="sk-test",
+        base_url="https://openrouter.ai/api/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        max_retries=0,
+    )
+    llm = LlmClient(
+        sdk,
+        cooldown,
+        operation_deadline_s=60.0,
+        clock=clock.monotonic,
+        sleep=clock.sleep,
+        telemetry=telemetry,
+        pacer=pacer,
+    )
+    try:
+        with bind_task_telemetry("task-rpm-prev-rpd", telemetry), pytest.raises(LlmCallError) as ei:
+            await llm.call("hello", models=["google/gemini-3.6-flash"])
+    finally:
+        await sdk.close()
+
+    assert ei.value.outcome == "quota_blocked"
+    assert ei.value.quota_kind == "rpd"
+
+    expected_midnight = next_pacific_midnight_utc(clock.dt())
+    cd_block = await cooldown.next_available(["google/gemini-3.6-flash"])
+    assert cd_block is not None
+    assert cd_block.kind == "rpd"
+    assert abs(cd_block.blocked_until - expected_midnight.timestamp()) <= 2.0
+
+    budget = await pacer.budget_snapshot(model="google/gemini-3.6-flash")
+    assert budget.daily_provider_exhausted_until is not None
+    assert abs((budget.daily_provider_exhausted_until - expected_midnight).total_seconds()) <= 2.0
+
+
+@pytest.mark.asyncio
+async def test_structurizer_reserves_budget_prioritizes_required_and_releases_on_cancel_and_error(
+    tmp_path: Path,
+):
+    """GeminiStructurizer резервирует RPD до рендера и освобождает резерв в finally."""
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "split_topics_v1.md").write_text("Split topics", encoding="utf-8")
+    (prompts_dir / "split_v1.md").write_text("Subsplit topic", encoding="utf-8")
+    (prompts_dir / "section_v1.md").write_text("Render {title} ({start}-{end})", encoding="utf-8")
+
+    srt_path = tmp_path / "lecture.srt"
+    srt_path.write_text(
+        "1\n00:00:00,000 --> 00:00:10,000\nПервая реплика.\n\n"
+        "2\n00:00:10,000 --> 00:00:20,000\nВторая реплика.\n\n"
+        "3\n00:00:20,000 --> 00:00:30,000\nТретья реплика.\n",
+        encoding="utf-8",
+    )
+
+    clock = _ManualClock()
+    store = InMemoryQuotaStore(clock=clock.dt)
+    policy = QuotaPacingPolicy(
+        default_project_group="proj-struct",
+        global_max_inflight=4,
+        limits={
+            QuotaScope("proj-struct", "gemini-3.6-flash"): QuotaGroupLimit(
+                rpm=600.0,
+                tpm=200_000,
+                rpd=5,
+                production_rpd_reserve=1,
+            )
+        },
+    )
+    cooldown = ModelCooldown(time_func=clock.wall, sleep_func=clock.sleep)
+    telemetry = RouterTelemetryRegistry()
+    pacer = GlobalQuotaPacer(
+        store=store,
+        policy=policy,
+        cooldown=cooldown,
+        telemetry=telemetry,
+        permit_ttl_s=30.0,
+        heartbeat_interval_s=None,
+        clock=clock.monotonic,
+        wall_clock=clock.wall,
+        sleep=clock.sleep,
+    )
+
+    render_entered = asyncio.Event()
+    release_render = asyncio.Event()
+    fail_on_render = False
+    http_calls = 0
+
+    class _FakeSdk:
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs):
+            nonlocal http_calls
+            http_calls += 1
+            messages = kwargs["messages"]
+            prompt = messages[0]["content"]
+            if prompt.startswith("Split topics"):
+                content = json.dumps([{"title": "Тема 1", "start": "00:00:00", "end": "00:00:30"}])
+            elif prompt.startswith("Subsplit topic"):
+                content = json.dumps(
+                    [
+                        {"title": "Раздел 1", "start": "00:00:00", "end": "00:00:10"},
+                        {"title": "Раздел 2", "start": "00:00:10", "end": "00:00:20"},
+                        {"title": "Раздел 3", "start": "00:00:20", "end": "00:00:30"},
+                    ]
+                )
+            else:
+                if fail_on_render:
+                    raise RuntimeError("boom during render")
+                render_entered.set()
+                await release_render.wait()
+                content = "Готовый конспект раздела."
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+                usage=SimpleNamespace(
+                    prompt_tokens=100,
+                    completion_tokens=40,
+                    total_tokens=140,
+                    is_byok=True,
+                    cost=0.0,
+                ),
+            )
+
+    llm = LlmClient(
+        _FakeSdk(),  # type: ignore[arg-type]
+        cooldown,
+        operation_deadline_s=60.0,
+        clock=clock.monotonic,
+        sleep=clock.sleep,
+        telemetry=telemetry,
+        pacer=pacer,
+    )
+    structurizer = GeminiStructurizer(
+        gemini_client=llm,
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=prompts_dir,
+        effort_split="low",
+        effort_subsplit="low",
+        effort_render="low",
+    )
+
+    async def _run_lecture(task_id: str, out_sub: str):
+        with bind_task_telemetry(task_id, telemetry):
+            return await structurizer.structurize(
+                srt_path=srt_path,
+                output_dir=tmp_path / out_sub,
+            )
+
+    # Лекция 1 запускается: split (1) + subsplit (1) + 3 render = 5 RPD.
+    task1 = asyncio.create_task(_run_lecture("lecture-1", "out1"))
+    await asyncio.wait_for(render_entered.wait(), timeout=2.0)
+
+    # Во время первого render: 2 запроса уже выполнены + 1 в полёте + 2 зарезервированы = 5 RPD.
+    snap = await pacer.diagnostics_snapshot_async()
+    scope_forecast = snap.local_budget_by_scope["proj-struct::gemini-3.6-flash"]["local_forecast"]
+    assert scope_forecast["daily_requests_used"] == 3
+    assert scope_forecast["daily_requests_reserved"] == 2
+
+    # Опциональный QC не может забрать бюджет у обязательной задачи и получает quota_scope.
+    qc_res = await pacer.acquire(
+        ["google/gemini-3.6-flash"],
+        task_id="qc-optional",
+        stage="frames_qc",
+        priority="optional",
+        wait_timeout_s=1.0,
+    )
+    assert isinstance(qc_res, QuotaAcquireBlocked)
+    assert qc_res.reason in ("rpd_exhausted", "rpd_reserved_for_required")
+    assert qc_res.quota_scope == "proj-struct::gemini-3.6-flash"
+
+    # Новая задача (lecture-2) отклоняется на резервировании ДО HTTP-вызова с next_available_at.
+    calls_before_lecture2 = http_calls
+    with pytest.raises(LlmCallError) as ei_new:
+        await _run_lecture("lecture-2", "out2")
+    assert http_calls == calls_before_lecture2
+    assert ei_new.value.outcome == "quota_blocked"
+    assert ei_new.value.quota_kind == "rpd_exhausted"
+    assert ei_new.value.next_available_at == pytest.approx(
+        next_pacific_midnight_utc(clock.dt()).timestamp(), abs=1.0
+    )
+
+    # Отмена лекции 1 гарантированно освобождает неиспользованный резерв в finally.
+    task1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+
+    snap_after_cancel = await pacer.diagnostics_snapshot_async()
+    forecast_after_cancel = snap_after_cancel.local_budget_by_scope[
+        "proj-struct::gemini-3.6-flash"
+    ]["local_forecast"]
+    assert forecast_after_cancel["daily_requests_reserved"] == 0
+
+    # Проверка освобождения резерва при ошибке во время render (на новом pacer с RPD=5).
+    store2 = InMemoryQuotaStore(clock=clock.dt)
+    pacer2 = GlobalQuotaPacer(
+        store=store2,
+        policy=policy,
+        cooldown=ModelCooldown(time_func=clock.wall, sleep_func=clock.sleep),
+        telemetry=telemetry,
+        permit_ttl_s=30.0,
+        heartbeat_interval_s=None,
+        clock=clock.monotonic,
+        wall_clock=clock.wall,
+        sleep=clock.sleep,
+    )
+    fail_on_render = True
+    llm2 = LlmClient(
+        _FakeSdk(),  # type: ignore[arg-type]
+        ModelCooldown(time_func=clock.wall, sleep_func=clock.sleep),
+        operation_deadline_s=60.0,
+        clock=clock.monotonic,
+        sleep=clock.sleep,
+        telemetry=telemetry,
+        pacer=pacer2,
+    )
+    structurizer2 = GeminiStructurizer(
+        gemini_client=llm2,
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=prompts_dir,
+        effort_split="low",
+        effort_subsplit="low",
+        effort_render="low",
+    )
+    with bind_task_telemetry("lecture-err", telemetry), pytest.raises(RuntimeError, match="boom"):
+        await structurizer2.structurize(srt_path=srt_path, output_dir=tmp_path / "out_err")
+
+    snap_after_err = await pacer2.diagnostics_snapshot_async()
+    forecast_after_err = snap_after_err.local_budget_by_scope["proj-struct::gemini-3.6-flash"][
+        "local_forecast"
+    ]
+    assert forecast_after_err["daily_requests_reserved"] == 0

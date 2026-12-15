@@ -382,6 +382,7 @@ async def qc_frames(
             merged_idx: dict[int, dict] = {}
             qc_abort = False
             qc_parse_failed = False
+            dup_group_offset = 0
             for sub_idx, idxs in enumerate(sub_groups):
                 sub_work_unit = (
                     work_unit if len(sub_groups) == 1 else f"{work_unit}:part{sub_idx + 1}"
@@ -422,12 +423,25 @@ async def qc_frames(
                         verdicts = _parse_verdicts(raw)
                         if not isinstance(verdicts, list):
                             raise TypeError("verdicts must be a list")
+                        sub_max_group = 0
                         for v in verdicts:
                             if not isinstance(v, dict):
                                 continue
                             local_pos = int(v["idx"])
                             if 1 <= local_pos <= len(idxs):
-                                merged_idx[idxs[local_pos - 1] + 1] = v
+                                entry = dict(v)
+                                group = entry.get("dup_group")
+                                if (
+                                    len(sub_groups) > 1
+                                    and isinstance(group, int)
+                                    and not isinstance(group, bool)
+                                    and group > 0
+                                ):
+                                    if group > sub_max_group:
+                                        sub_max_group = group
+                                    entry["dup_group"] = group + dup_group_offset
+                                merged_idx[idxs[local_pos - 1] + 1] = entry
+                        dup_group_offset += sub_max_group
                         op.accept()
                     except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
                         reason = (

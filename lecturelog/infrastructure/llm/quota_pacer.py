@@ -86,6 +86,7 @@ class QuotaAcquireBlocked:
     daily_requests_used: int = 0
     daily_requests_limit: int | None = None
     quota_source: str = "provider"
+    quota_scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -581,6 +582,11 @@ class GlobalQuotaPacer:
             and not non_block_waits
         ):
             first_block, first_dec = oversized_blocks[0]
+            first_scope = self._policy.resolve_scope(
+                first_block.model,
+                key_id=waiter.key_id,
+                project_group=waiter.project_group,
+            ).key
             wait_ms = round(max(0.0, (now_mono - waiter.enqueued_monotonic) * 1000.0), 3)
             self._remove_waiter_locked(waiter)
             waiter.result = QuotaAcquireBlocked(
@@ -595,6 +601,7 @@ class GlobalQuotaPacer:
                 daily_requests_used=first_dec.daily_requests_used,
                 daily_requests_limit=first_dec.daily_requests_limit,
                 quota_source="local_forecast",
+                quota_scope=first_scope,
             )
             waiter.ready_event.set()
             return "resolved"
@@ -606,6 +613,11 @@ class GlobalQuotaPacer:
             and not non_block_waits
         ):
             soonest, all_unknown_exhausted = await self._pick_soonest_block(blocks)
+            soonest_scope = self._policy.resolve_scope(
+                soonest.model,
+                key_id=waiter.key_id,
+                project_group=waiter.project_group,
+            ).key
             meta_reason, meta_source, meta_dec = block_meta.get(
                 soonest.model, ("blocked", "provider", None)
             )
@@ -628,6 +640,7 @@ class GlobalQuotaPacer:
                         meta_dec.daily_requests_limit if meta_dec is not None else None
                     ),
                     quota_source=meta_source,
+                    quota_scope=soonest_scope,
                 )
                 waiter.ready_event.set()
                 return "resolved"
@@ -651,6 +664,7 @@ class GlobalQuotaPacer:
                             meta_dec.daily_requests_limit if meta_dec is not None else None
                         ),
                         quota_source=meta_source,
+                        quota_scope=soonest_scope,
                     )
                     waiter.ready_event.set()
                     return "resolved"
@@ -879,17 +893,6 @@ class GlobalQuotaPacer:
                     now=self._now_dt(),
                 )
             )
-        except asyncio.CancelledError:
-            asyncio.create_task(
-                self._store.release_permit(
-                    permit_id,
-                    holder_id=self._holder_id,
-                    outcome=outcome,
-                    actual_input_tokens=actual_input_tokens,
-                    now=self._now_dt(),
-                )
-            )
-            raise
         finally:
             self._notify_waiters()
 

@@ -31,6 +31,7 @@ from lecturelog.infrastructure.llm.quota_pacer import (
     GlobalQuotaPacer,
     QuotaAcquireBlocked,
 )
+from lecturelog.infrastructure.llm.quota_store import TaskReservationDecision
 from lecturelog.infrastructure.llm.rate_limit import parse_rate_limit_error
 from lecturelog.infrastructure.llm.telemetry import (
     ActiveOperation,
@@ -278,6 +279,83 @@ class LlmClient:
                 tpms.append(eff)
         return min(tpms) if tpms else None
 
+    async def reserve_task_budget(
+        self,
+        *,
+        task_id: str,
+        models: list[str],
+        required_requests: int,
+        estimated_input_tokens: int = 0,
+    ) -> TaskReservationDecision | None:
+        """Зарезервировать суточный бюджет RPD для обязательных запросов задачи.
+
+        Проверяет уникальные области квоты по списку `models` в порядке приоритета;
+        если ни одна модель не может гарантировать требуемое число запросов,
+        поднимает `LlmCallError(outcome="quota_blocked", quota_kind="rpd_exhausted")`
+        с ближайшим `next_available_at`.
+        """
+        if self._pacer is None or not models or required_requests <= 0:
+            return None
+        safe_models = sanitize_stage_models(models, stage="task_budget")
+        if not safe_models:
+            return None
+        seen_scopes: set[str] = set()
+        earliest_next_at: datetime | None = None
+        for model in safe_models:
+            scope = self._pacer.policy.resolve_scope(
+                model,
+                key_id=self._quota_key_id,
+                project_group=self._quota_project_group,
+            )
+            if scope.key in seen_scopes:
+                continue
+            seen_scopes.add(scope.key)
+            decision = await self._pacer.reserve_task_budget(
+                task_id=task_id,
+                model=model,
+                required_requests=required_requests,
+                estimated_input_tokens=estimated_input_tokens,
+                key_id=self._quota_key_id,
+                project_group=self._quota_project_group,
+            )
+            if decision.granted:
+                return decision
+            if decision.next_available_at is not None and (
+                earliest_next_at is None or decision.next_available_at < earliest_next_at
+            ):
+                earliest_next_at = decision.next_available_at
+        next_at_ts = earliest_next_at.timestamp() if earliest_next_at is not None else None
+        next_iso = _format_utc_iso(next_at_ts) if next_at_ts is not None else "unknown"
+        raise LlmCallError(
+            f"Недостаточно суточного бюджета RPD для задачи {task_id} "
+            f"(требуется {required_requests} обязательных запросов, "
+            f"модели: {', '.join(safe_models)}); следующая возможность: {next_iso}",
+            outcome="quota_blocked",
+            attempts_used=0,
+            indeterminate=False,
+            tried_models=tuple(safe_models),
+            quota_kind="rpd_exhausted",
+            next_available_at=next_at_ts,
+        )
+
+    async def release_task_reservation(
+        self,
+        *,
+        task_id: str,
+        model: str | None = None,
+    ) -> int:
+        """Освободить неиспользованный суточный резерв задачи (защищено от отмены)."""
+        if self._pacer is None:
+            return 0
+        return await asyncio.shield(
+            self._pacer.release_task_reservation(
+                task_id=task_id,
+                model=model,
+                key_id=self._quota_key_id,
+                project_group=self._quota_project_group,
+            )
+        )
+
     async def _wait(self, delay: float) -> None:
         sleep_fn = self._sleep or asyncio.sleep
         await sleep_fn(delay)
@@ -523,6 +601,7 @@ class LlmClient:
                             quota_kind="tpm_oversized",
                             retry_after_s=0.0,
                             outcome="tpm_oversized",
+                            quota_scope=pacer_res.quota_scope,
                             quota_source="local_forecast",
                             estimated_input_tokens=pacer_res.estimated_input_tokens,
                             effective_tpm=pacer_res.effective_tpm,
@@ -545,6 +624,7 @@ class LlmClient:
                             retry_after_s=block.remaining_seconds,
                             next_available_at=block.blocked_until,
                             outcome="unknown_probes_exhausted",
+                            quota_scope=pacer_res.quota_scope,
                             quota_source=pacer_res.quota_source,
                             daily_requests_used=pacer_res.daily_requests_used,
                             daily_requests_limit=pacer_res.daily_requests_limit,
@@ -568,6 +648,7 @@ class LlmClient:
                             if pacer_res.reason in ("rpd_exhausted", "rpd_reserved_for_required")
                             else "all_models_blocked"
                         ),
+                        quota_scope=pacer_res.quota_scope,
                         quota_source=pacer_res.quota_source,
                         daily_requests_used=pacer_res.daily_requests_used,
                         daily_requests_limit=pacer_res.daily_requests_limit,
@@ -792,7 +873,7 @@ class LlmClient:
                         fallback_sink=self._telemetry,
                     )
                     prev_rpd = [p for p in parsed.previous_errors if p.kind == "rpd"]
-                    if prev_rpd and parsed.kind == "unknown":
+                    if prev_rpd and parsed.kind != "rpd":
                         max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
                         rpd_ttl = await self._cooldown.mark_rate_limited(
                             model, max_rpd_ttl, kind="rpd"
@@ -893,6 +974,7 @@ class LlmClient:
                             retry_after_s=effective_ttl,
                             next_available_at=rpd_until,
                             outcome="byok_auth_previous_rpd",
+                            quota_source="provider",
                             fallback_sink=self._telemetry,
                         )
                     last_retry_after_s = effective_ttl

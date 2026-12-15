@@ -283,7 +283,7 @@ def build_pacing_policy_from_env(
         if not isinstance(entry, dict):
             raise ValueError(
                 f"LLM_QUOTA_LIMITS_JSON[{scope_spec!r}]: "
-                "ожидается объект {rpm, max_inflight, scarce}"
+                "ожидается объект {rpm, tpm, rpd, production_rpd_reserve, max_inflight, scarce}"
             )
         if "::" in scope_spec:
             proj, model_part = scope_spec.split("::", 1)

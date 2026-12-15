@@ -8,6 +8,7 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from lecturelog.domain.checkpoints import (
     DEFAULT_QUALITY_POLICY_VERSION,
@@ -39,6 +40,9 @@ from lecturelog.domain.slides import (
 from lecturelog.infrastructure.concurrency import run_bounded_stage
 from lecturelog.infrastructure.llm.llm_client import LlmClient
 from lecturelog.infrastructure.llm.telemetry import (
+    bind_task_telemetry,
+    current_task_id,
+    current_telemetry_sink,
     llm_operation,
     record_checkpoint_hit,
     record_indeterminate_outcome,
@@ -618,6 +622,43 @@ class GeminiStructurizer(Structurizer):
         )
         return (idx, section)
 
+    async def _reserve_required_budget(
+        self,
+        task_id: str,
+        stage_demands: Sequence[tuple[list[str], int]],
+    ) -> None:
+        """Оценить и зарезервировать суточный бюджет RPD для оставшихся обязательных стадий."""
+        pacer = getattr(self._gemini, "pacer", None)
+        if pacer is None or not hasattr(self._gemini, "reserve_task_budget"):
+            return
+        key_id = getattr(self._gemini, "_quota_key_id", None)
+        project_group = getattr(self._gemini, "_quota_project_group", None)
+        grouped_counts: dict[str, int] = {}
+        grouped_models: dict[str, list[str]] = {}
+        for models, count in stage_demands:
+            if not models or count <= 0:
+                continue
+            primary_scope = pacer.policy.resolve_scope(
+                models[0],
+                key_id=key_id,
+                project_group=project_group,
+            ).key
+            grouped_counts[primary_scope] = grouped_counts.get(primary_scope, 0) + count
+            if primary_scope not in grouped_models:
+                grouped_models[primary_scope] = list(models)
+        for scope_key, total_required in grouped_counts.items():
+            await self._gemini.reserve_task_budget(
+                task_id=task_id,
+                models=grouped_models[scope_key],
+                required_requests=total_required,
+            )
+
+    async def release_task_budget(self, task_id: str) -> int:
+        """Освободить неиспользованный суточный резерв задачи в диспетчере квот."""
+        if not hasattr(self._gemini, "release_task_reservation"):
+            return 0
+        return await self._gemini.release_task_reservation(task_id=task_id)
+
     async def structurize(
         self,
         srt_path: Path,
@@ -628,6 +669,55 @@ class GeminiStructurizer(Structurizer):
         on_usage: UsageCallback | None = None,
         slide_images: list[Path] | None = None,
         checkpoints: TaskCheckpointSession | None = None,
+    ) -> StructurizeResult:
+        pacer = getattr(self._gemini, "pacer", None)
+        budget_enabled = (
+            pacer is not None
+            and hasattr(self._gemini, "reserve_task_budget")
+            and hasattr(self._gemini, "release_task_reservation")
+        )
+        existing_task_id = current_task_id()
+        if existing_task_id:
+            budget_task_id = existing_task_id
+            task_ctx: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
+        else:
+            checkpoint_task_id = getattr(checkpoints, "task_id", None) if checkpoints else None
+            budget_task_id = (
+                str(checkpoint_task_id) if checkpoint_task_id else f"structurize:{uuid4().hex[:12]}"
+            )
+            task_ctx = (
+                bind_task_telemetry(budget_task_id, current_telemetry_sink())
+                if budget_enabled
+                else contextlib.nullcontext()
+            )
+        with task_ctx:
+            try:
+                return await self._structurize_impl(
+                    srt_path=srt_path,
+                    output_dir=output_dir,
+                    slide_assets=slide_assets,
+                    context=context,
+                    on_progress=on_progress,
+                    on_usage=on_usage,
+                    slide_images=slide_images,
+                    checkpoints=checkpoints,
+                    budget_task_id=budget_task_id if budget_enabled else None,
+                )
+            finally:
+                if budget_enabled:
+                    await self.release_task_budget(budget_task_id)
+
+    async def _structurize_impl(
+        self,
+        srt_path: Path,
+        output_dir: Path,
+        slide_assets: list[SlideAsset] | None = None,
+        context: StructurizeContext | None = None,
+        on_progress: ProgressCallback | None = None,
+        on_usage: UsageCallback | None = None,
+        slide_images: list[Path] | None = None,
+        checkpoints: TaskCheckpointSession | None = None,
+        budget_task_id: str | None = None,
     ) -> StructurizeResult:
         if slide_assets is None:
             slide_assets = [
@@ -698,6 +788,15 @@ class GeminiStructurizer(Structurizer):
             )
             await _emit_progress(on_progress, 10)
         else:
+            if budget_task_id is not None:
+                await self._reserve_required_budget(
+                    budget_task_id,
+                    [
+                        (self._split_models, 1),
+                        (self._subsplit_models, 1),
+                        (self._render_models, 1),
+                    ],
+                )
             await _emit_progress(on_progress, 2)
             split_topics_input = (
                 format_compact_planning_transcript(ordered_cues)
@@ -911,6 +1010,14 @@ class GeminiStructurizer(Structurizer):
                 await _emit_progress(on_progress, pct)
 
         if pending_subsplit_items:
+            if budget_task_id is not None:
+                await self._reserve_required_budget(
+                    budget_task_id,
+                    [
+                        (self._subsplit_models, len(pending_subsplit_items)),
+                        (self._render_models, max(len(topics_data), 1)),
+                    ],
+                )
             await run_bounded_stage(
                 pending_subsplit_items,
                 _subsplit_worker,
@@ -1293,6 +1400,11 @@ class GeminiStructurizer(Structurizer):
                 await _emit_progress(on_progress, pct)
 
         if pending_render_items:
+            if budget_task_id is not None:
+                await self._reserve_required_budget(
+                    budget_task_id,
+                    [(self._render_models, len(pending_render_items))],
+                )
             await run_bounded_stage(
                 pending_render_items,
                 _render_worker,

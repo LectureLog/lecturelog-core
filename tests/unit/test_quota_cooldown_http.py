@@ -234,20 +234,31 @@ async def test_http_429_real_sdk_tpm_with_object_metadata_and_previous_errors_no
         return httpx.Response(200, json=_ok_body("ok-tpm"))
 
     registry = RouterTelemetryRegistry()
-    sdk, llm, _cd = _make_sdk_llm(handler, clock=clock, telemetry=registry)
+    sdk, llm, cd = _make_sdk_llm(handler, clock=clock, telemetry=registry)
     try:
-        with bind_task_telemetry("task-tpm", registry):
-            out = await llm.call("q", models=["google/gemini-3.6-flash"])
+        with bind_task_telemetry("task-tpm", registry), pytest.raises(LlmCallError) as exc_info:
+            await llm.call("q", models=["google/gemini-3.6-flash"])
     finally:
         await sdk.close()
 
-    assert out == "ok-tpm"
-    # История previous_errors (RPD) не исказила текущий ответ TPM (22s).
-    assert clock.slept == [22.0]
+    # 1) Классификация самого текущего ответа TPM (22s) не искажена историей previous_errors.
     cooldown_events = [
         e for e in registry.events_for("task-tpm") if e.event_type == "quota_cooldown"
     ]
     assert any(e.quota_kind == "tpm" and e.retry_after_s == 22.0 for e in cooldown_events)
+    # 2) При этом PerDay в previous_errors дополнительно фиксирует суточную блокировку RPD
+    # до полуночи Pacific в ModelCooldown и не даёт повторять запрос через 22с.
+    assert calls == 1
+    assert clock.slept == []
+    assert exc_info.value.outcome == "quota_blocked"
+    assert exc_info.value.quota_kind == "rpd"
+    assert any(
+        e.quota_kind == "rpd" and e.outcome == "rate_limit_previous_rpd" for e in cooldown_events
+    )
+    block = await cd.next_available(["google/gemini-3.6-flash"])
+    assert block is not None
+    assert block.kind == "rpd"
+    assert block.remaining_seconds == pytest.approx(cd.seconds_to_midnight(), abs=1.0)
 
 
 @pytest.mark.asyncio
