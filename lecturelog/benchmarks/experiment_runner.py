@@ -46,6 +46,7 @@ from lecturelog.config.model_policy import (
     sanitize_stage_models,
 )
 from lecturelog.config.quota_policy import QuotaPacingPolicy, QuotaScope
+from lecturelog.domain.exceptions import InvalidSlidesDocument
 from lecturelog.domain.models import Section, Topic
 from lecturelog.domain.slides import SlideAsset
 from lecturelog.infrastructure.export.obsidian_exporter import ObsidianExporter
@@ -77,6 +78,7 @@ from lecturelog.infrastructure.llm.telemetry import (
     llm_operation,
     record_checkpoint_hit,
 )
+from lecturelog.infrastructure.slides.document_provider import DocumentSlideProvider
 from lecturelog.infrastructure.srt import (
     build_transcript_representation_info,
     format_compact_planning_transcript,
@@ -96,6 +98,17 @@ CacheMode = Literal["cold", "warm_resume"]
 MeasurementKind = Literal["measured", "mock", "replayed", "estimated"]
 RunStatus = Literal["completed", "paused_budget", "failed", "skipped"]
 SeriesStatus = Literal["in_progress", "completed", "incomplete_budget", "incomplete_failed"]
+InputStatus = Literal["ready", "missing_input", "blocked"]
+
+
+def _default_prompts_dir() -> Path:
+    local = Path("prompts")
+    if local.is_dir():
+        return local
+    repo_prompts = Path(__file__).resolve().parents[2] / "prompts"
+    if repo_prompts.is_dir():
+        return repo_prompts
+    return local
 
 
 class LiveRunBlockedError(RuntimeError):
@@ -129,18 +142,20 @@ class LectureInputSpec(BaseModel):
     lecture_id: str
     split: Literal["development", "validation"] = "development"
     modality: str = "audio_only"
-    srt_path: Path
+    srt_path: Path | None = None
     plan_path: Path | None = None
     topics_path: Path | None = None
     slide_paths: list[Path] = Field(default_factory=list)
     deck_path: Path | None = None
     duration_s: float | None = None
+    input_status: InputStatus = "ready"
+    blocked_reason: str | None = None
 
     @model_validator(mode="after")
     def _validate_safety(self) -> LectureInputSpec:
         fields_to_check = [
             self.lecture_id,
-            str(self.srt_path),
+            str(self.srt_path or ""),
             str(self.plan_path or ""),
             str(self.topics_path or ""),
             str(self.deck_path or ""),
@@ -157,6 +172,14 @@ class LectureInputSpec(BaseModel):
                 raise ValueError(
                     f"Вход лекции {self.lecture_id!r} содержит паттерн секрета или учётных данных."
                 )
+        if self.input_status == "ready" and self.srt_path is None:
+            raise ValueError(
+                f"Вход лекции {self.lecture_id!r} со статусом 'ready' обязан содержать srt_path "
+                "(для неподготовленных входов используйте "
+                "input_status='missing_input' или 'blocked')."
+            )
+        if self.input_status != "ready" and not self.blocked_reason:
+            self.blocked_reason = self.input_status
         return self
 
 
@@ -259,7 +282,7 @@ class ExperimentConfig(BaseModel):
     allow_live: bool = False
     cache_mode: CacheMode = "cold"
     output_dir: Path
-    prompts_dir: Path = Path("prompts")
+    prompts_dir: Path = Field(default_factory=_default_prompts_dir)
     lectures: list[LectureInputSpec]
     variants: list[VariantConfig]
     budget: BudgetLimits = Field(default_factory=BudgetLimits)
@@ -273,6 +296,12 @@ class ExperimentConfig(BaseModel):
             raise ValueError("Список лекций эксперимента не может быть пустым.")
         if not self.variants:
             raise ValueError("Список вариантов эксперимента не может быть пустым.")
+        if self.cache_mode == "warm_resume" and self.stage != "render":
+            raise ValueError(
+                "cache_mode='warm_resume' поддерживается только для stage='render' "
+                f"(для stage={self.stage!r} чекпоинты стенда не подключены; "
+                "используйте cache_mode='cold')."
+            )
         seen_variants: set[str] = set()
         for variant in self.variants:
             if variant.name in seen_variants:
@@ -347,6 +376,9 @@ class ExperimentRunRecord(BaseModel):
     input_checksums: dict[str, str] = Field(default_factory=dict)
     prompt_versions: dict[str, str] = Field(default_factory=dict)
     models: dict[str, list[str]] = Field(default_factory=dict)
+    actual_models: dict[str, list[str]] = Field(default_factory=dict)
+    model_fallback_events: list[str] = Field(default_factory=list)
+    effective_slide_count: int = 0
     efforts: dict[str, str] = Field(default_factory=dict)
     options: dict[str, Any] = Field(default_factory=dict)
     status: RunStatus
@@ -393,6 +425,17 @@ class ExperimentState(BaseModel):
         return cls.model_validate_json(path.read_text(encoding="utf-8"))
 
 
+@dataclasses.dataclass
+class _SharedBudgetState:
+    limits: BudgetLimits
+    lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+    used_requests: int = 0
+    used_input_tokens: int = 0
+    permit_estimates: dict[str, int] = dataclasses.field(default_factory=dict)
+    budget_exhausted: bool = False
+    exhausted_reason: str | None = None
+
+
 class SeriesBudgetQuotaStore:
     """Обёртка над `QuotaPacingStore`, жёстко ограничивающая отправки и входные токены серии.
 
@@ -407,52 +450,63 @@ class SeriesBudgetQuotaStore:
         limits: BudgetLimits,
         initial_used_requests: int = 0,
         initial_used_input_tokens: int = 0,
+        _shared_state: _SharedBudgetState | None = None,
     ) -> None:
         self._inner = inner
-        self._limits = limits
-        self._lock = asyncio.Lock()
-        self._used_requests = max(0, int(initial_used_requests))
-        self._used_input_tokens = max(0, int(initial_used_input_tokens))
-        self._permit_estimates: dict[str, int] = {}
-        self._budget_exhausted = False
-        self._exhausted_reason: str | None = None
+        self._state = (
+            _shared_state
+            if _shared_state is not None
+            else _SharedBudgetState(
+                limits=limits,
+                used_requests=max(0, int(initial_used_requests)),
+                used_input_tokens=max(0, int(initial_used_input_tokens)),
+            )
+        )
+
+    def with_inner(self, inner: QuotaPacingStore) -> SeriesBudgetQuotaStore:
+        """Создать обёртку с изолированным `inner`, но общими счётчиками бюджета серии."""
+        return SeriesBudgetQuotaStore(
+            inner,
+            limits=self._state.limits,
+            _shared_state=self._state,
+        )
 
     @property
     def limits(self) -> BudgetLimits:
-        return self._limits
+        return self._state.limits
 
     @property
     def used_requests(self) -> int:
-        return self._used_requests
+        return self._state.used_requests
 
     @property
     def used_input_tokens(self) -> int:
-        return self._used_input_tokens
+        return self._state.used_input_tokens
 
     @property
     def budget_exhausted(self) -> bool:
-        return self._budget_exhausted
+        return self._state.budget_exhausted
 
     @property
     def exhausted_reason(self) -> str | None:
-        return self._exhausted_reason
+        return self._state.exhausted_reason
 
     def can_start_next(self, *, min_requests: int = 1, min_input_tokens: int = 0) -> bool:
         """Проверить, хватает ли доступного резерва до запуска следующей единицы."""
-        req_cap = self._limits.effective_max_requests
-        if req_cap is not None and self._used_requests + min_requests > req_cap:
-            self._budget_exhausted = True
-            self._exhausted_reason = (
-                f"requests budget reached ({self._used_requests}/{req_cap}, "
-                f"reserve={self._limits.reserve_requests})"
+        req_cap = self._state.limits.effective_max_requests
+        if req_cap is not None and self._state.used_requests + min_requests > req_cap:
+            self._state.budget_exhausted = True
+            self._state.exhausted_reason = (
+                f"requests budget reached ({self._state.used_requests}/{req_cap}, "
+                f"reserve={self._state.limits.reserve_requests})"
             )
             return False
-        tok_cap = self._limits.effective_max_input_tokens
-        if tok_cap is not None and self._used_input_tokens + min_input_tokens > tok_cap:
-            self._budget_exhausted = True
-            self._exhausted_reason = (
-                f"input_tokens budget reached ({self._used_input_tokens}/{tok_cap}, "
-                f"reserve={self._limits.reserve_input_tokens})"
+        tok_cap = self._state.limits.effective_max_input_tokens
+        if tok_cap is not None and self._state.used_input_tokens + min_input_tokens > tok_cap:
+            self._state.budget_exhausted = True
+            self._state.exhausted_reason = (
+                f"input_tokens budget reached ({self._state.used_input_tokens}/{tok_cap}, "
+                f"reserve={self._state.limits.reserve_input_tokens})"
             )
             return False
         return True
@@ -474,13 +528,13 @@ class SeriesBudgetQuotaStore:
     ) -> QuotaDecision:
         current = now or datetime.now(tz=UTC)
         est_tokens = max(0, int(estimated_input_tokens))
-        async with self._lock:
-            req_cap = self._limits.effective_max_requests
-            if req_cap is not None and self._used_requests + 1 > req_cap:
-                self._budget_exhausted = True
-                self._exhausted_reason = (
-                    f"requests budget exhausted ({self._used_requests}/{req_cap}, "
-                    f"reserve={self._limits.reserve_requests})"
+        async with self._state.lock:
+            req_cap = self._state.limits.effective_max_requests
+            if req_cap is not None and self._state.used_requests + 1 > req_cap:
+                self._state.budget_exhausted = True
+                self._state.exhausted_reason = (
+                    f"requests budget exhausted ({self._state.used_requests}/{req_cap}, "
+                    f"reserve={self._state.limits.reserve_requests})"
                 )
                 return QuotaDecision(
                     granted=False,
@@ -489,16 +543,16 @@ class SeriesBudgetQuotaStore:
                     blocked_kind="rpd",
                     blocked_until=current + timedelta(hours=24),
                     estimated_input_tokens=est_tokens,
-                    daily_requests_used=self._used_requests,
+                    daily_requests_used=self._state.used_requests,
                     daily_requests_limit=req_cap,
                 )
 
-            tok_cap = self._limits.effective_max_input_tokens
-            if tok_cap is not None and self._used_input_tokens + est_tokens > tok_cap:
-                self._budget_exhausted = True
-                self._exhausted_reason = (
-                    f"input_tokens budget exhausted ({self._used_input_tokens}+{est_tokens}/"
-                    f"{tok_cap}, reserve={self._limits.reserve_input_tokens})"
+            tok_cap = self._state.limits.effective_max_input_tokens
+            if tok_cap is not None and self._state.used_input_tokens + est_tokens > tok_cap:
+                self._state.budget_exhausted = True
+                self._state.exhausted_reason = (
+                    f"input_tokens budget exhausted ({self._state.used_input_tokens}+{est_tokens}/"
+                    f"{tok_cap}, reserve={self._state.limits.reserve_input_tokens})"
                 )
                 return QuotaDecision(
                     granted=False,
@@ -507,7 +561,7 @@ class SeriesBudgetQuotaStore:
                     blocked_kind="rpd",
                     blocked_until=current + timedelta(hours=24),
                     estimated_input_tokens=est_tokens,
-                    daily_requests_used=self._used_requests,
+                    daily_requests_used=self._state.used_requests,
                     daily_requests_limit=req_cap,
                 )
 
@@ -525,9 +579,9 @@ class SeriesBudgetQuotaStore:
                 now=current,
             )
             if decision.granted and decision.permit is not None:
-                self._used_requests += 1
-                self._used_input_tokens += est_tokens
-                self._permit_estimates[decision.permit.permit_id] = est_tokens
+                self._state.used_requests += 1
+                self._state.used_input_tokens += est_tokens
+                self._state.permit_estimates[decision.permit.permit_id] = est_tokens
             return decision
 
     async def renew_permit(
@@ -549,11 +603,11 @@ class SeriesBudgetQuotaStore:
         actual_input_tokens: int | None = None,
         now: datetime | None = None,
     ) -> bool:
-        async with self._lock:
-            estimated = self._permit_estimates.pop(permit_id, None)
+        async with self._state.lock:
+            estimated = self._state.permit_estimates.pop(permit_id, None)
             if estimated is not None and actual_input_tokens is not None:
                 delta = max(0, int(actual_input_tokens)) - estimated
-                self._used_input_tokens = max(0, self._used_input_tokens + delta)
+                self._state.used_input_tokens = max(0, self._state.used_input_tokens + delta)
         return await self._inner.release_permit(
             permit_id,
             holder_id=holder_id,
@@ -681,23 +735,45 @@ def _extract_prompt_text(payload: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-_TIME_CODE_RE = re.compile(r"\b(\d{2}:\d{2}:\d{2})\b")
+_SRT_ARROW_TC_RE = re.compile(r"\b(\d{2}:\d{2}:\d{2}),\d{3}\s*-->\s*(\d{2}:\d{2}:\d{2}),\d{3}\b")
 _PAIRED_SECTION_ID_RE = re.compile(r"section_id:\s*(sec_\d+)")
+_SLIDE_CATALOG_NUMS_RE = re.compile(r"slide_num в порядке изображений:\s*(\[[0-9,\s]+\])")
 
 
-def _is_paired_render_payload(body: dict[str, Any]) -> bool:
+def _response_schema_name(body: dict[str, Any]) -> str | None:
     rf = body.get("response_format")
     if isinstance(rf, dict) and rf.get("type") == "json_schema":
         js = rf.get("json_schema")
-        if isinstance(js, dict) and js.get("name") == "paired_section_render":
-            return True
-    return False
+        if isinstance(js, dict) and js.get("name"):
+            return str(js["name"])
+    return None
+
+
+def _is_paired_render_payload(body: dict[str, Any]) -> bool:
+    return _response_schema_name(body) == "paired_section_render"
+
+
+def _timecode_to_seconds(tc: str) -> int:
+    parts = tc.split(":")
+    if len(parts) != 3:
+        return 0
+    return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+
+
+def _midpoint_timecode(t_start: str, t_end: str) -> str:
+    s0 = _timecode_to_seconds(t_start)
+    s1 = _timecode_to_seconds(t_end)
+    mid = (s0 + s1) // 2 if s1 > s0 else s0 + 60
+    h, rem = divmod(mid, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 def build_default_mock_transport(
     *,
     srt_start: str = "00:00:00",
     srt_end: str = "00:04:30",
+    srt_mid: str | None = None,
     cue_count: int = 1,
     recorded_requests: list[dict[str, Any]] | None = None,
 ) -> httpx.MockTransport:
@@ -723,13 +799,21 @@ def build_default_mock_transport(
 
         # Определяем стадию по содержимому реального промпта ядра.
         lower = prompt_text.lower()
-        times = _TIME_CODE_RE.findall(prompt_text)
-        t_start = times[0] if times else srt_start
-        t_end = times[-1] if len(times) >= 2 else srt_end
+        schema_name = _response_schema_name(body)
+        arrow_times = _SRT_ARROW_TC_RE.findall(prompt_text)
+        if arrow_times:
+            t_start = arrow_times[0][0]
+            t_end = arrow_times[-1][1]
+        else:
+            t_start = srt_start
+            t_end = srt_end
         if t_end <= t_start:
             t_end = srt_end if srt_end > t_start else "00:05:00"
+        t_mid = (
+            srt_mid if srt_mid and t_start < srt_mid < t_end else _midpoint_timecode(t_start, t_end)
+        )
 
-        if _is_paired_render_payload(body):
+        if schema_name == "paired_section_render":
             section_ids = _PAIRED_SECTION_ID_RE.findall(prompt_text)
             templates = (
                 "В первом блоке вводятся исходные определения, базовые термины и постановка "
@@ -749,6 +833,47 @@ def build_default_mock_transport(
                 },
                 ensure_ascii=False,
             )
+        elif schema_name == "slide_catalog":
+            m_nums = _SLIDE_CATALOG_NUMS_RE.search(prompt_text)
+            nums = json.loads(m_nums.group(1)) if m_nums else [1]
+            content = json.dumps(
+                {
+                    "slides": [
+                        {
+                            "slide_num": int(n),
+                            "role": "content",
+                            "title": f"Слайд {n}: основные положения",
+                            "visible_text": f"основные положения и примеры слайда {n}",
+                            "source_concepts": ["основные положения"],
+                            "transcript_language_terms": ["основные положения"],
+                            "visual_summary": f"Схема к слайду {n}",
+                            "formulas": [],
+                            "proper_nouns": [],
+                        }
+                        for n in nums
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        elif schema_name == "slide_semantic_match":
+            snum = 1
+            jpos = prompt_text.rfind("\n{")
+            if jpos != -1:
+                try:
+                    parsed = json.loads(prompt_text[jpos:].strip())
+                    snum = int((parsed.get("slide") or {}).get("slide_num", 1))
+                except Exception:  # noqa: BLE001
+                    snum = 1
+            content = json.dumps(
+                {
+                    "slide_num": snum,
+                    "global_section_id": 0,
+                    "evidence_block_ids": [1],
+                    "evidence_quote": "основные положения",
+                    "semantic_tier": "strong",
+                },
+                ensure_ascii=False,
+            )
         elif "start_cue" in lower:
             sections_spec: list[dict[str, Any]] = [
                 {"title": "Введение и постановка задачи", "start_cue": 1},
@@ -763,18 +888,31 @@ def build_default_mock_transport(
                 [{"title": "Основные положения лекции", "sections": sections_spec}],
                 ensure_ascii=False,
             )
-        elif "разбей транскрипт лекции на" in lower or "крупные темы" in lower:
+        elif (
+            "разбей транскрипт лекции на" in lower
+            or "крупные темы" in lower
+            or "крупные смысловые темы" in lower
+        ):
             content = json.dumps(
                 [{"title": "Основные положения лекции", "start": t_start, "end": t_end}],
                 ensure_ascii=False,
             )
-        elif "разбей фрагмент" in lower or "логические разделы" in lower or "подтемы" in lower:
-            content = json.dumps(
-                [
+        elif (
+            "разбей фрагмент" in lower
+            or "логические разделы" in lower
+            or "смысловые разделы" in lower
+            or "подтемы" in lower
+        ):
+            if cue_count >= 2:
+                sub_sections = [
+                    {"title": "Введение и постановка задачи", "start": t_start, "end": t_mid},
+                    {"title": "Основные механизмы и примеры", "start": t_mid, "end": t_end},
+                ]
+            else:
+                sub_sections = [
                     {"title": "Введение и постановка задачи", "start": t_start, "end": t_end},
-                ],
-                ensure_ascii=False,
-            )
+                ]
+            content = json.dumps(sub_sections, ensure_ascii=False)
         elif "сопоставь слайды" in lower or "slide_num" in lower:
             content = json.dumps({}, ensure_ascii=False)
         else:
@@ -862,16 +1000,25 @@ def build_replay_transport(replay_path: Path) -> httpx.MockTransport:
     return httpx.MockTransport(_handler)
 
 
+def _natural_slide_sort_key(path: Path) -> tuple[tuple[int, int | str], ...]:
+    parts = re.split(r"(\d+)", path.name.lower())
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
+
+
 def _compute_input_checksums(lecture: LectureInputSpec) -> dict[str, str]:
-    checksums: dict[str, str] = {"transcript_srt": sha256_file(lecture.srt_path)}
-    if lecture.plan_path is not None:
+    checksums: dict[str, str] = {}
+    if lecture.srt_path is not None and lecture.srt_path.is_file():
+        checksums["transcript_srt"] = sha256_file(lecture.srt_path)
+    if lecture.plan_path is not None and lecture.plan_path.is_file():
         checksums["plan_json"] = sha256_file(lecture.plan_path)
-    if lecture.topics_path is not None:
+    if lecture.topics_path is not None and lecture.topics_path.is_file():
         checksums["topics_json"] = sha256_file(lecture.topics_path)
-    if lecture.deck_path is not None:
+    if lecture.deck_path is not None and lecture.deck_path.is_file():
         checksums["deck"] = sha256_file(lecture.deck_path)
-    for idx, slide_path in enumerate(lecture.slide_paths, start=1):
-        checksums[f"slide_{idx:02d}"] = sha256_file(slide_path)
+    ordered_slides = sorted(lecture.slide_paths, key=_natural_slide_sort_key)
+    for idx, slide_path in enumerate(ordered_slides, start=1):
+        if slide_path.is_file():
+            checksums[f"slide_{idx:02d}"] = sha256_file(slide_path)
     return checksums
 
 
@@ -933,8 +1080,19 @@ def _build_queue(cfg: ExperimentConfig) -> list[tuple[LectureInputSpec, VariantC
     return queue
 
 
+def _modality_requires_slides(modality: str) -> bool:
+    lower = modality.lower()
+    return any(token in lower for token in ("document", "deck", "slide"))
+
+
 def _load_slide_assets(lecture: LectureInputSpec) -> list[SlideAsset]:
     origin: Literal["document", "video"] = "video" if lecture.modality == "video" else "document"
+    ordered_paths = sorted(lecture.slide_paths, key=_natural_slide_sort_key)
+    for path in ordered_paths:
+        if not path.is_file():
+            raise InvalidSlidesDocument(
+                f"Файл слайда лекции {lecture.lecture_id!r} не найден на диске: {path}"
+            )
     return [
         SlideAsset(
             slide_num=idx,
@@ -945,8 +1103,45 @@ def _load_slide_assets(lecture: LectureInputSpec) -> list[SlideAsset]:
             extracted_text="" if origin == "document" else None,
             native_text_quality="none" if origin == "document" else None,
         )
-        for idx, path in enumerate(lecture.slide_paths, start=1)
+        for idx, path in enumerate(ordered_paths, start=1)
     ]
+
+
+async def _prepare_slide_assets(
+    lecture: LectureInputSpec,
+    run_dir: Path,
+    *,
+    stage: ExperimentStage,
+) -> list[SlideAsset]:
+    """Подготовить слайды из PNG или отрендерить колоду PDF/PPTX через DocumentSlideProvider.
+
+    Fail-closed: если передан `deck_path` или модальность требует слайдов, но
+    подготовить изображения невозможно (битый PDF, отсутствует `soffice` для PPTX,
+    пустой набор слайдов), поднимает `InvalidSlidesDocument`.
+    """
+    if lecture.slide_paths:
+        return _load_slide_assets(lecture)
+
+    if lecture.deck_path is not None:
+        if not lecture.deck_path.is_file():
+            raise InvalidSlidesDocument(
+                f"Файл колоды лекции {lecture.lecture_id!r} не найден: {lecture.deck_path}"
+            )
+        provider = DocumentSlideProvider(lecture.deck_path)
+        rendered = await provider.get_slides(output_dir=run_dir / "deck_slides")
+        if not rendered:
+            raise InvalidSlidesDocument(
+                f"Колода {lecture.deck_path} лекции {lecture.lecture_id!r} "
+                "не дала ни одного слайда."
+            )
+        return rendered
+
+    if stage in {"full", "render"} and _modality_requires_slides(lecture.modality):
+        raise InvalidSlidesDocument(
+            f"Лекция {lecture.lecture_id!r} имеет модальность {lecture.modality!r}, "
+            "но не переданы ни slide_paths, ни deck_path."
+        )
+    return []
 
 
 async def _execute_stage_plan(
@@ -954,6 +1149,8 @@ async def _execute_stage_plan(
     lecture: LectureInputSpec,
     run_dir: Path,
 ) -> dict[str, str]:
+    if lecture.srt_path is None:
+        raise ValueError(f"Для стадии 'plan' лекции {lecture.lecture_id!r} обязателен srt_path.")
     srt_content = lecture.srt_path.read_text(encoding="utf-8")
     ordered_cues = parse_ordered_cues(srt_content)
     fp_prompts = structurizer.structurize_fingerprint_inputs()["prompts"]
@@ -1073,6 +1270,10 @@ async def _execute_stage_subsplit(
         raise ValueError(
             f"Для стадии 'subsplit' лекции {lecture.lecture_id!r} обязателен topics_path."
         )
+    if lecture.srt_path is None:
+        raise ValueError(
+            f"Для стадии 'subsplit' лекции {lecture.lecture_id!r} обязателен srt_path."
+        )
     srt_content = lecture.srt_path.read_text(encoding="utf-8")
     ordered_cues = parse_ordered_cues(srt_content)
     fp_prompts = structurizer.structurize_fingerprint_inputs()["prompts"]
@@ -1136,17 +1337,114 @@ async def _execute_stage_subsplit(
     return {"plan_json": str(plan_path)}
 
 
+def compute_render_section_cache_key(
+    *,
+    lecture_id: str,
+    input_checksums: dict[str, str],
+    section_index: int,
+    section_spec: dict[str, Any],
+    models: dict[str, list[str]],
+    efforts: dict[str, str],
+    options: dict[str, Any],
+    prompt_versions: dict[str, str],
+) -> str:
+    """Вычислить детерминированный SHA-256 ключ кеша секции `stage='render'`."""
+    payload = {
+        "schema": "render_section_cache_v1",
+        "lecture_id": lecture_id,
+        "input_checksums": dict(sorted(input_checksums.items())),
+        "section_index": section_index,
+        "section": {
+            "title": str(section_spec.get("title", "")),
+            "start": str(section_spec.get("start", "")),
+            "end": str(section_spec.get("end", "")),
+            "slide_indices": [int(i) for i in section_spec.get("slide_indices", [])],
+        },
+        "models": {
+            "render": list(models.get("render", [])),
+            "render_lite": list(models.get("render_lite", [])),
+        },
+        "efforts": {
+            "render": str(efforts.get("render", "")),
+            "render_lite": str(efforts.get("render_lite", "")),
+        },
+        "options": {
+            "compact_transcript": bool(options.get("compact_transcript", False)),
+            "paired_render": bool(options.get("paired_render", False)),
+            "render_profile": str(options.get("render_profile", "flash")),
+        },
+        "prompt_versions": dict(sorted(prompt_versions.items())),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _load_matching_cached_section(
+    *,
+    section_cache_dir: Path,
+    warm_cache_dir: Path | None,
+    cache_namespace: str,
+    global_idx: int,
+    expected_cache_key: str,
+) -> Section | None:
+    """Загрузить закешированную секцию только при точном совпадении `cache_key`."""
+    candidates: list[Path] = [
+        section_cache_dir / f"section_{global_idx}_{expected_cache_key[:16]}.json",
+        section_cache_dir / f"section_{global_idx}.json",
+    ]
+    if warm_cache_dir is not None and warm_cache_dir.is_dir():
+        key_prefix = expected_cache_key[:16]
+        candidates.extend(
+            [
+                warm_cache_dir / cache_namespace / f"section_{global_idx}_{key_prefix}.json",
+                warm_cache_dir / cache_namespace / f"section_{global_idx}.json",
+                warm_cache_dir / f"section_{global_idx}_{key_prefix}.json",
+                warm_cache_dir / f"section_{global_idx}.json",
+            ]
+        )
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen or not candidate.is_file():
+            continue
+        seen.add(candidate)
+        try:
+            cached = json.loads(candidate.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(cached, dict):
+            continue
+        if cached.get("cache_key") != expected_cache_key:
+            continue
+        return Section(
+            title=str(cached["title"]),
+            start=str(cached["start"]),
+            end=str(cached["end"]),
+            content=str(cached["content"]),
+            slide_indices=[int(n) for n in cached.get("slide_indices", [])],
+        )
+    return None
+
+
 async def _execute_stage_render(
     structurizer: GeminiStructurizer,
     lecture: LectureInputSpec,
     run_dir: Path,
     run_id: str,
     *,
+    variant: VariantConfig,
+    stage_models: dict[str, list[str]],
+    efforts: dict[str, str],
+    options: dict[str, Any],
+    input_checksums: dict[str, str],
+    prompt_versions: dict[str, str],
+    cache_namespace: str,
     cache_mode: CacheMode = "cold",
     warm_cache_dir: Path | None = None,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], int]:
     if lecture.plan_path is None:
         raise ValueError(f"Для стадии 'render' лекции {lecture.lecture_id!r} обязателен plan_path.")
+    if lecture.srt_path is None:
+        raise ValueError(f"Для стадии 'render' лекции {lecture.lecture_id!r} обязателен srt_path.")
     srt_content = lecture.srt_path.read_text(encoding="utf-8")
     ordered_cues = parse_ordered_cues(srt_content)
     fp_prompts = structurizer.structurize_fingerprint_inputs()["prompts"]
@@ -1161,7 +1459,7 @@ async def _execute_stage_render(
 
     render_file = structurizer._resolve_prompt_filename("section_v1.md", "section_compact_v1.md")
     section_prompt_template = structurizer._read_prompt(render_file)
-    slide_assets = _load_slide_assets(lecture)
+    slide_assets = await _prepare_slide_assets(lecture, run_dir, stage="render")
     slide_bytes_by_num = {asset.slide_num: asset.path.read_bytes() for asset in slide_assets}
 
     section_cache_dir = run_dir / "section_cache"
@@ -1169,40 +1467,51 @@ async def _execute_stage_render(
     if cache_mode == "cold":
         for existing in section_cache_dir.glob("section_*.json"):
             existing.unlink()
-    elif warm_cache_dir is not None and warm_cache_dir.is_dir():
-        for seed_file in warm_cache_dir.glob("section_*.json"):
-            target = section_cache_dir / seed_file.name
-            if not target.exists():
-                target.write_bytes(seed_file.read_bytes())
 
     topics_sections: list[list[dict[str, Any]]] = [
         list(topic_data.get("sections", [])) for topic_data in topics_raw
     ]
+    section_cache_keys: dict[int, str] = {}
     pre_rendered: dict[int, Section] = {}
     global_idx = 0
     for topic_secs in topics_sections:
-        for _sec_data in topic_secs:
-            cache_file = section_cache_dir / f"section_{global_idx}.json"
-            if cache_mode == "warm_resume" and cache_file.is_file():
-                cached = json.loads(cache_file.read_text(encoding="utf-8"))
-                pre_rendered[global_idx] = Section(
-                    title=str(cached["title"]),
-                    start=str(cached["start"]),
-                    end=str(cached["end"]),
-                    content=str(cached["content"]),
-                    slide_indices=[int(n) for n in cached.get("slide_indices", [])],
+        for sec_data in topic_secs:
+            expected_key = compute_render_section_cache_key(
+                lecture_id=lecture.lecture_id,
+                input_checksums=input_checksums,
+                section_index=global_idx,
+                section_spec=sec_data,
+                models=stage_models,
+                efforts=efforts,
+                options=options,
+                prompt_versions=prompt_versions,
+            )
+            section_cache_keys[global_idx] = expected_key
+            if cache_mode == "warm_resume":
+                matched = _load_matching_cached_section(
+                    section_cache_dir=section_cache_dir,
+                    warm_cache_dir=warm_cache_dir,
+                    cache_namespace=cache_namespace,
+                    global_idx=global_idx,
+                    expected_cache_key=expected_key,
                 )
-                record_checkpoint_hit(
-                    stage="render",
-                    work_unit=f"section:{global_idx}",
-                )
+                if matched is not None:
+                    pre_rendered[global_idx] = matched
+                    record_checkpoint_hit(
+                        stage="render",
+                        work_unit=f"section:{global_idx}",
+                    )
             global_idx += 1
 
     def _cache_rendered_section(gidx: int, section: Section) -> None:
-        cache_file = section_cache_dir / f"section_{gidx}.json"
+        cache_key = section_cache_keys[gidx]
+        cache_file = section_cache_dir / f"section_{gidx}_{cache_key[:16]}.json"
         cache_file.write_text(
             json.dumps(
                 {
+                    "cache_key": cache_key,
+                    "lecture_id": lecture.lecture_id,
+                    "variant_name": variant.name,
                     "title": section.title,
                     "start": section.start,
                     "end": section.end,
@@ -1273,10 +1582,13 @@ async def _execute_stage_render(
         encoding="utf-8",
     )
     note_path = run_dir / "output" / "конспект.md"
-    return {
-        "note_md": str(note_path),
-        "structure_json": str(structure_path),
-    }
+    return (
+        {
+            "note_md": str(note_path),
+            "structure_json": str(structure_path),
+        },
+        len(slide_assets),
+    )
 
 
 async def _execute_stage_full(
@@ -1284,8 +1596,10 @@ async def _execute_stage_full(
     lecture: LectureInputSpec,
     run_dir: Path,
     run_id: str,
-) -> dict[str, str]:
-    slide_assets = _load_slide_assets(lecture)
+) -> tuple[dict[str, str], int]:
+    if lecture.srt_path is None:
+        raise ValueError(f"Для стадии 'full' лекции {lecture.lecture_id!r} обязателен srt_path.")
+    slide_assets = await _prepare_slide_assets(lecture, run_dir, stage="full")
     result = await structurizer.structurize(
         srt_path=lecture.srt_path,
         output_dir=run_dir,
@@ -1322,7 +1636,7 @@ async def _execute_stage_full(
     diag_path = run_dir / "document-slide-alignment.json"
     if diag_path.is_file():
         artifacts["alignment_diagnostics_json"] = str(diag_path)
-    return artifacts
+    return artifacts, len(slide_assets)
 
 
 def _build_cache_namespace(
@@ -1456,6 +1770,56 @@ def _validate_resume_state_compatibility(state: ExperimentState, cfg: Experiment
         )
 
 
+def _expected_primary_models_for_stage(
+    stage_name: str,
+    stage_models: dict[str, list[str]],
+    variant: VariantConfig,
+) -> set[str]:
+    if stage_name in {"split", "split_topics", "unified_plan"}:
+        return {stage_models["split"][0]} if stage_models.get("split") else set()
+    if stage_name == "subsplit":
+        return {stage_models["subsplit"][0]} if stage_models.get("subsplit") else set()
+    if stage_name == "render":
+        if variant.render_profile == "lite":
+            return {stage_models["render_lite"][0]} if stage_models.get("render_lite") else set()
+        if variant.render_profile == "complexity":
+            primaries: set[str] = set()
+            if stage_models.get("render"):
+                primaries.add(stage_models["render"][0])
+            if stage_models.get("render_lite"):
+                primaries.add(stage_models["render_lite"][0])
+            return primaries
+        return {stage_models["render"][0]} if stage_models.get("render") else set()
+    if stage_name in stage_models and stage_models[stage_name]:
+        return {stage_models[stage_name][0]}
+    return set()
+
+
+def _extract_actual_models_and_fallbacks(
+    summary: TaskAttemptSummary,
+    stage_models: dict[str, list[str]],
+    variant: VariantConfig,
+) -> tuple[dict[str, list[str]], list[str]]:
+    actual_models: dict[str, list[str]] = {}
+    fallback_events: list[str] = []
+    for stage_name, st in sorted(summary.by_stage.items()):
+        seen_ordered: list[str] = []
+        for model_name, _effort in st.models_and_efforts:
+            if model_name and model_name not in seen_ordered:
+                seen_ordered.append(model_name)
+        if seen_ordered:
+            actual_models[stage_name] = seen_ordered
+            expected_primaries = _expected_primary_models_for_stage(
+                stage_name, stage_models, variant
+            )
+            if expected_primaries:
+                for used_model in seen_ordered:
+                    if used_model not in expected_primaries:
+                        expected_str = ",".join(sorted(expected_primaries))
+                        fallback_events.append(f"{stage_name}:{used_model}!=primary:{expected_str}")
+    return actual_models, fallback_events
+
+
 async def run_experiment(
     cfg: ExperimentConfig,
     *,
@@ -1474,6 +1838,13 @@ async def run_experiment(
     resolved_api_key = "sk-or-offline-test"
     resolved_base_url = "https://openrouter.ai/api/v1"
     live_llm_cfg: Any = None
+
+    if cfg.cache_mode == "warm_resume" and cfg.stage != "render":
+        raise ValueError(
+            "cache_mode='warm_resume' поддерживается только для stage='render' "
+            f"(для stage={cfg.stage!r} чекпоинты стенда не подключены; "
+            "используйте cache_mode='cold')."
+        )
 
     if cfg.execution_mode == "live":
         if not cfg.allow_live:
@@ -1648,6 +2019,65 @@ async def run_experiment(
             )
             run_dir = cfg.output_dir / "runs" / cache_namespace
             run_dir.mkdir(parents=True, exist_ok=True)
+            stage_models = variant.resolved_stage_models()
+            efforts_dict = {
+                "split": variant.effort_split,
+                "subsplit": variant.effort_subsplit,
+                "render": variant.effort_render,
+                "render_lite": variant.effort_render_lite or variant.effort_render,
+                "slide_match": variant.effort_slide_match,
+            }
+            options_dict = {
+                "compact_transcript": variant.compact_transcript,
+                "unified_plan": variant.unified_plan,
+                "paired_render": variant.paired_render,
+                "render_profile": variant.render_profile,
+                "document_alignment_mode": variant.document_alignment_mode,
+                "lite_subsplit": variant.lite_subsplit,
+                "lite_slide_catalog": variant.lite_slide_catalog,
+                "lite_slide_verify": variant.lite_slide_verify,
+            }
+            input_checksums = _compute_input_checksums(lec)
+
+            # Неподготовленные входы (например, отсутствие SRT в манифесте) не пропускаются молча:
+            # фиксируем явный статус skipped с причиной без HTTP-отправок.
+            if lec.input_status != "ready" or lec.srt_path is None:
+                now_iso = _utcnow_iso()
+                reason_text = lec.blocked_reason or lec.input_status
+                record = ExperimentRunRecord(
+                    run_id=run_id,
+                    experiment_id=cfg.experiment_id,
+                    lecture_id=lec.lecture_id,
+                    split=lec.split,
+                    modality=lec.modality,
+                    variant_name=variant.name,
+                    role=variant.role,
+                    stage=cfg.stage,
+                    execution_mode=cfg.execution_mode,
+                    measurement_kind=measurement_kind,
+                    cache_mode=cfg.cache_mode,
+                    cache_namespace=cache_namespace,
+                    git_revision=revision,
+                    input_checksums=input_checksums,
+                    prompt_versions={},
+                    models=stage_models,
+                    actual_models={},
+                    model_fallback_events=[],
+                    effective_slide_count=len(lec.slide_paths),
+                    efforts=efforts_dict,
+                    options=options_dict,
+                    status="skipped",
+                    skip_reasons=[f"{lec.input_status}:{reason_text}"],
+                    error=reason_text,
+                    started_at=now_iso,
+                    finished_at=now_iso,
+                    metrics=RunMetrics(),
+                    artifact_paths={},
+                )
+                state.runs = [r for r in state.runs if r.item_key != item_key]
+                state.runs.append(record)
+                state.save(state_path)
+                continue
 
             # Определяем транспорт: offline mock/replay по умолчанию, live — только через pacer.
             transport: httpx.AsyncBaseTransport | None
@@ -1665,10 +2095,33 @@ async def run_experiment(
                     format_srt_seconds(cues[0].start_s).split(",")[0] if cues else "00:00:00"
                 )
                 srt_end = format_srt_seconds(cues[-1].end_s).split(",")[0] if cues else "00:04:30"
+                srt_mid: str | None = None
+                if len(cues) >= 2:
+                    second_idx = max(1, len(cues) // 2)
+                    srt_mid = format_srt_seconds(cues[second_idx].start_s).split(",")[0]
                 transport = build_default_mock_transport(
                     srt_start=srt_start,
                     srt_end=srt_end,
+                    srt_mid=srt_mid,
                     cue_count=len(cues),
+                )
+
+            # В mock/replay изолируем cooldown и локальные блокировки квот между прогонами,
+            # сохраняя общий счётчик бюджета серии; в live сохраняем общую защиту квоты.
+            if cfg.execution_mode == "live":
+                run_cooldown = series_cooldown
+                run_pacer = series_pacer
+            else:
+                run_cooldown = ModelCooldown()
+                run_pacer = GlobalQuotaPacer(
+                    store=budget_store.with_inner(InMemoryQuotaStore()),
+                    policy=resolved_policy,
+                    cooldown=run_cooldown,
+                    telemetry=series_telemetry,
+                    holder_id=f"exp:{cfg.experiment_id}:{run_id}",
+                    heartbeat_interval_s=None,
+                    permit_ttl_s=30.0,
+                    sleep=_fast_sleep,
                 )
 
             http_client = build_openrouter_http_client(
@@ -1683,15 +2136,14 @@ async def run_experiment(
             )
             llm_client = LlmClient(
                 sdk_client,
-                series_cooldown,
+                run_cooldown,
                 max_attempts_required=variant.max_attempts_required,
                 max_attempts_optional=variant.max_attempts_optional,
                 sleep=_fast_sleep if cfg.execution_mode != "live" else None,
                 telemetry=series_telemetry,
-                pacer=series_pacer,
+                pacer=run_pacer,
             )
 
-            stage_models = variant.resolved_stage_models()
             structurizer = GeminiStructurizer(
                 gemini_client=llm_client,
                 split_models=stage_models["split"],
@@ -1722,7 +2174,6 @@ async def run_experiment(
                 stage_k: f"{fname}:{digest}"
                 for stage_k, (fname, digest) in fp_inputs["prompts"].items()
             }
-            input_checksums = _compute_input_checksums(lec)
             started_at = _utcnow_iso()
             t0 = time.monotonic()
 
@@ -1730,6 +2181,7 @@ async def run_experiment(
             error_msg: str | None = None
             artifacts: dict[str, str] = {}
             skip_reasons: list[str] = []
+            effective_slide_count = 0
 
             try:
                 with bind_task_telemetry(run_id, series_telemetry):
@@ -1738,16 +2190,25 @@ async def run_experiment(
                     elif cfg.stage == "subsplit":
                         artifacts = await _execute_stage_subsplit(structurizer, lec, run_dir)
                     elif cfg.stage == "render":
-                        artifacts = await _execute_stage_render(
+                        artifacts, effective_slide_count = await _execute_stage_render(
                             structurizer,
                             lec,
                             run_dir,
                             run_id,
+                            variant=variant,
+                            stage_models=stage_models,
+                            efforts=efforts_dict,
+                            options=options_dict,
+                            input_checksums=input_checksums,
+                            prompt_versions=prompt_versions,
+                            cache_namespace=cache_namespace,
                             cache_mode=cfg.cache_mode,
                             warm_cache_dir=warm_cache_seed_dir,
                         )
                     else:
-                        artifacts = await _execute_stage_full(structurizer, lec, run_dir, run_id)
+                        artifacts, effective_slide_count = await _execute_stage_full(
+                            structurizer, lec, run_dir, run_id
+                        )
                 # Если опциональная операция перехватила исчерпание бюджета и пропустила шаг,
                 # прогон всё равно нельзя считать завершённым.
                 if budget_store.budget_exhausted:
@@ -1772,6 +2233,9 @@ async def run_experiment(
             finished_at = _utcnow_iso()
             summary = series_telemetry.summary_for(run_id)
             run_metrics = _metrics_from_summary(summary, wall_duration_ms=wall_ms)
+            actual_models, model_fallback_events = _extract_actual_models_and_fallbacks(
+                summary, stage_models, variant
+            )
             for st_snap in run_metrics.by_stage.values():
                 skip_reasons.extend(st_snap.skipped_reasons)
 
@@ -1792,23 +2256,11 @@ async def run_experiment(
                 input_checksums=input_checksums,
                 prompt_versions=prompt_versions,
                 models=stage_models,
-                efforts={
-                    "split": variant.effort_split,
-                    "subsplit": variant.effort_subsplit,
-                    "render": variant.effort_render,
-                    "render_lite": variant.effort_render_lite or variant.effort_render,
-                    "slide_match": variant.effort_slide_match,
-                },
-                options={
-                    "compact_transcript": variant.compact_transcript,
-                    "unified_plan": variant.unified_plan,
-                    "paired_render": variant.paired_render,
-                    "render_profile": variant.render_profile,
-                    "document_alignment_mode": variant.document_alignment_mode,
-                    "lite_subsplit": variant.lite_subsplit,
-                    "lite_slide_catalog": variant.lite_slide_catalog,
-                    "lite_slide_verify": variant.lite_slide_verify,
-                },
+                actual_models=actual_models,
+                model_fallback_events=model_fallback_events,
+                effective_slide_count=effective_slide_count,
+                efforts=efforts_dict,
+                options=options_dict,
                 status=status,
                 skip_reasons=skip_reasons,
                 error=error_msg,
@@ -1864,6 +2316,9 @@ class VariantSummary(BaseModel):
     failed_runs: int
     paused_budget_runs: int
     skipped_runs: int
+    degraded_runs: int = 0
+    total_skipped_operations: int = 0
+    skip_reasons: list[str] = Field(default_factory=list)
     completion_rate: float
     total_router_http_attempts: int
     total_responses_with_usage: int
@@ -1893,22 +2348,42 @@ class PairComparisonRow(BaseModel):
     stage: ExperimentStage
     cache_mode: CacheMode
     measurement_kind: MeasurementKind
+    is_comparable: bool = False
+    incomparable_reasons: list[str] = Field(default_factory=list)
     control_variant: str | None = None
     control_status: str = "missing"
     control_attempts: int | None = None
+    control_last_attempt_attempts: int | None = None
+    control_prior_failed_runs: int = 0
+    control_prior_failed_attempts: int = 0
     control_prompt_tokens: int | None = None
+    control_last_attempt_prompt_tokens: int | None = None
     control_output_tokens: int | None = None
     control_generation_ms: float | None = None
+    control_last_attempt_generation_ms: float | None = None
     control_wait_ms: float | None = None
     control_wall_ms: float | None = None
+    control_skipped_operations: int = 0
+    control_skip_reasons: list[str] = Field(default_factory=list)
+    control_model_fallback: bool = False
+    control_actual_models: dict[str, list[str]] = Field(default_factory=dict)
     experiment_variant: str | None = None
     experiment_status: str = "missing"
     experiment_attempts: int | None = None
+    experiment_last_attempt_attempts: int | None = None
+    experiment_prior_failed_runs: int = 0
+    experiment_prior_failed_attempts: int = 0
     experiment_prompt_tokens: int | None = None
+    experiment_last_attempt_prompt_tokens: int | None = None
     experiment_output_tokens: int | None = None
     experiment_generation_ms: float | None = None
+    experiment_last_attempt_generation_ms: float | None = None
     experiment_wait_ms: float | None = None
     experiment_wall_ms: float | None = None
+    experiment_skipped_operations: int = 0
+    experiment_skip_reasons: list[str] = Field(default_factory=list)
+    experiment_model_fallback: bool = False
+    experiment_actual_models: dict[str, list[str]] = Field(default_factory=dict)
     delta_attempts: int | None = None
     delta_prompt_tokens: int | None = None
     delta_generation_ms: float | None = None
@@ -1925,6 +2400,8 @@ class ComparisonReport(BaseModel):
     series_status: SeriesStatus
     verification_passed: bool
     incomplete_reason: str | None = None
+    comparable_pairs_count: int = 0
+    total_pairs_count: int = 0
     budget_limits: BudgetLimits
     budget_used_requests: int
     budget_used_input_tokens: int
@@ -1942,6 +2419,58 @@ def _median(values: list[float]) -> float | None:
     return round((ordered[mid - 1] + ordered[mid]) / 2.0, 2)
 
 
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _aggregate_item_history(
+    current: ExperimentRunRecord | None,
+    prior_runs: list[ExperimentRunRecord],
+) -> dict[str, Any]:
+    if current is None:
+        return {
+            "total_attempts": None,
+            "last_attempts": None,
+            "prior_failed_runs": 0,
+            "prior_failed_attempts": 0,
+            "total_prompt_tokens": None,
+            "last_prompt_tokens": None,
+            "total_output_tokens": None,
+            "total_generation_ms": None,
+            "last_generation_ms": None,
+            "total_wait_ms": None,
+            "total_wall_ms": None,
+            "skipped_operations": 0,
+            "skip_reasons": [],
+            "model_fallback": False,
+            "actual_models": {},
+        }
+    all_runs = [*prior_runs, current]
+    return {
+        "total_attempts": sum(r.metrics.router_http_attempts for r in all_runs),
+        "last_attempts": current.metrics.router_http_attempts,
+        "prior_failed_runs": len(prior_runs),
+        "prior_failed_attempts": sum(r.metrics.router_http_attempts for r in prior_runs),
+        "total_prompt_tokens": sum(r.metrics.prompt_tokens for r in all_runs),
+        "last_prompt_tokens": current.metrics.prompt_tokens,
+        "total_output_tokens": sum(r.metrics.output_tokens for r in all_runs),
+        "total_generation_ms": round(sum(r.metrics.generation_duration_ms for r in all_runs), 2),
+        "last_generation_ms": current.metrics.generation_duration_ms,
+        "total_wait_ms": round(sum(r.metrics.pacing_wait_ms for r in all_runs), 2),
+        "total_wall_ms": round(sum(r.metrics.wall_duration_ms for r in all_runs), 2),
+        "skipped_operations": current.metrics.skipped_operations,
+        "skip_reasons": _dedupe_preserve_order(list(current.skip_reasons)),
+        "model_fallback": bool(current.model_fallback_events),
+        "actual_models": dict(current.actual_models),
+    }
+
+
 def build_comparison_report(state: ExperimentState) -> ComparisonReport:
     """Построить сводный отчёт сравнения по состоянию серии `ExperimentState`."""
     measurement_kind = _measurement_kind_for(state.execution_mode)
@@ -1952,8 +2481,10 @@ def build_comparison_report(state: ExperimentState) -> ComparisonReport:
     for run in state.runs:
         grouped.setdefault((run.cache_mode, run.variant_name), []).append(run)
     prior_grouped: dict[tuple[CacheMode, str], list[ExperimentRunRecord]] = {}
+    prior_by_item_key: dict[tuple[str, str, str, str], list[ExperimentRunRecord]] = {}
     for prev in state.prior_failed_runs:
         prior_grouped.setdefault((prev.cache_mode, prev.variant_name), []).append(prev)
+        prior_by_item_key.setdefault(prev.item_key, []).append(prev)
 
     summaries: list[VariantSummary] = []
     for (cache_mode, variant_name), runs in sorted(grouped.items()):
@@ -1964,6 +2495,11 @@ def build_comparison_report(state: ExperimentState) -> ComparisonReport:
         failed = [r for r in all_attempts_runs if r.status == "failed"]
         paused = [r for r in all_attempts_runs if r.status == "paused_budget"]
         skipped = [r for r in runs if r.status == "skipped"]
+        degraded = [r for r in completed if r.metrics.skipped_operations > 0]
+        total_skipped_ops = sum(r.metrics.skipped_operations for r in runs)
+        all_skip_reasons = _dedupe_preserve_order(
+            [reason for r in runs for reason in r.skip_reasons]
+        )
 
         total_attempts = sum(r.metrics.router_http_attempts for r in all_attempts_runs)
         total_usage_resp = sum(r.metrics.responses_with_usage for r in all_attempts_runs)
@@ -1990,6 +2526,9 @@ def build_comparison_report(state: ExperimentState) -> ComparisonReport:
                 failed_runs=len(failed),
                 paused_budget_runs=len(paused),
                 skipped_runs=len(skipped),
+                degraded_runs=len(degraded),
+                total_skipped_operations=total_skipped_ops,
+                skip_reasons=all_skip_reasons,
                 completion_rate=round(completed_count / total, 4) if total else 0.0,
                 total_router_http_attempts=total_attempts,
                 total_responses_with_usage=total_usage_resp,
@@ -2032,19 +2571,45 @@ def build_comparison_report(state: ExperimentState) -> ComparisonReport:
             sample = ctrl or exp
             if sample is None:
                 continue
+            ctrl_prior = prior_by_item_key.get(ctrl.item_key, []) if ctrl is not None else []
+            exp_prior = prior_by_item_key.get(exp.item_key, []) if exp is not None else []
+            ctrl_agg = _aggregate_item_history(ctrl, ctrl_prior)
+            exp_agg = _aggregate_item_history(exp, exp_prior)
+
+            incomparable_reasons: list[str] = []
+            if ctrl is None:
+                incomparable_reasons.append("control_missing")
+            elif ctrl.status != "completed":
+                incomparable_reasons.append(f"control_status:{ctrl.status}")
+            if exp is None:
+                incomparable_reasons.append("experiment_missing")
+            elif exp.status != "completed":
+                incomparable_reasons.append(f"experiment_status:{exp.status}")
+            if ctrl_agg["skipped_operations"] > 0:
+                incomparable_reasons.append(
+                    f"control_skipped_operations:{ctrl_agg['skipped_operations']}"
+                )
+            if exp_agg["skipped_operations"] > 0:
+                incomparable_reasons.append(
+                    f"experiment_skipped_operations:{exp_agg['skipped_operations']}"
+                )
+            if ctrl_agg["model_fallback"]:
+                incomparable_reasons.append("control_model_fallback_drift")
+            if exp_agg["model_fallback"]:
+                incomparable_reasons.append("experiment_model_fallback_drift")
+
+            is_comparable = len(incomparable_reasons) == 0
             delta_att = (
-                (exp.metrics.router_http_attempts - ctrl.metrics.router_http_attempts)
-                if ctrl is not None and exp is not None
-                else None
+                (exp_agg["total_attempts"] - ctrl_agg["total_attempts"]) if is_comparable else None
             )
             delta_tok = (
-                (exp.metrics.prompt_tokens - ctrl.metrics.prompt_tokens)
-                if ctrl is not None and exp is not None
+                (exp_agg["total_prompt_tokens"] - ctrl_agg["total_prompt_tokens"])
+                if is_comparable
                 else None
             )
             delta_gen = (
-                round(exp.metrics.generation_duration_ms - ctrl.metrics.generation_duration_ms, 2)
-                if ctrl is not None and exp is not None
+                round(exp_agg["total_generation_ms"] - ctrl_agg["total_generation_ms"], 2)
+                if is_comparable
                 else None
             )
             pairs.append(
@@ -2055,28 +2620,49 @@ def build_comparison_report(state: ExperimentState) -> ComparisonReport:
                     stage=stage,
                     cache_mode=cache_mode,
                     measurement_kind=measurement_kind,
+                    is_comparable=is_comparable,
+                    incomparable_reasons=incomparable_reasons,
                     control_variant=ctrl.variant_name if ctrl else None,
                     control_status=ctrl.status if ctrl else "missing",
-                    control_attempts=ctrl.metrics.router_http_attempts if ctrl else None,
-                    control_prompt_tokens=ctrl.metrics.prompt_tokens if ctrl else None,
-                    control_output_tokens=ctrl.metrics.output_tokens if ctrl else None,
-                    control_generation_ms=ctrl.metrics.generation_duration_ms if ctrl else None,
-                    control_wait_ms=ctrl.metrics.pacing_wait_ms if ctrl else None,
-                    control_wall_ms=ctrl.metrics.wall_duration_ms if ctrl else None,
+                    control_attempts=ctrl_agg["total_attempts"],
+                    control_last_attempt_attempts=ctrl_agg["last_attempts"],
+                    control_prior_failed_runs=ctrl_agg["prior_failed_runs"],
+                    control_prior_failed_attempts=ctrl_agg["prior_failed_attempts"],
+                    control_prompt_tokens=ctrl_agg["total_prompt_tokens"],
+                    control_last_attempt_prompt_tokens=ctrl_agg["last_prompt_tokens"],
+                    control_output_tokens=ctrl_agg["total_output_tokens"],
+                    control_generation_ms=ctrl_agg["total_generation_ms"],
+                    control_last_attempt_generation_ms=ctrl_agg["last_generation_ms"],
+                    control_wait_ms=ctrl_agg["total_wait_ms"],
+                    control_wall_ms=ctrl_agg["total_wall_ms"],
+                    control_skipped_operations=ctrl_agg["skipped_operations"],
+                    control_skip_reasons=ctrl_agg["skip_reasons"],
+                    control_model_fallback=ctrl_agg["model_fallback"],
+                    control_actual_models=ctrl_agg["actual_models"],
                     experiment_variant=exp.variant_name if exp else None,
                     experiment_status=exp.status if exp else "missing",
-                    experiment_attempts=exp.metrics.router_http_attempts if exp else None,
-                    experiment_prompt_tokens=exp.metrics.prompt_tokens if exp else None,
-                    experiment_output_tokens=exp.metrics.output_tokens if exp else None,
-                    experiment_generation_ms=exp.metrics.generation_duration_ms if exp else None,
-                    experiment_wait_ms=exp.metrics.pacing_wait_ms if exp else None,
-                    experiment_wall_ms=exp.metrics.wall_duration_ms if exp else None,
+                    experiment_attempts=exp_agg["total_attempts"],
+                    experiment_last_attempt_attempts=exp_agg["last_attempts"],
+                    experiment_prior_failed_runs=exp_agg["prior_failed_runs"],
+                    experiment_prior_failed_attempts=exp_agg["prior_failed_attempts"],
+                    experiment_prompt_tokens=exp_agg["total_prompt_tokens"],
+                    experiment_last_attempt_prompt_tokens=exp_agg["last_prompt_tokens"],
+                    experiment_output_tokens=exp_agg["total_output_tokens"],
+                    experiment_generation_ms=exp_agg["total_generation_ms"],
+                    experiment_last_attempt_generation_ms=exp_agg["last_generation_ms"],
+                    experiment_wait_ms=exp_agg["total_wait_ms"],
+                    experiment_wall_ms=exp_agg["total_wall_ms"],
+                    experiment_skipped_operations=exp_agg["skipped_operations"],
+                    experiment_skip_reasons=exp_agg["skip_reasons"],
+                    experiment_model_fallback=exp_agg["model_fallback"],
+                    experiment_actual_models=exp_agg["actual_models"],
                     delta_attempts=delta_att,
                     delta_prompt_tokens=delta_tok,
                     delta_generation_ms=delta_gen,
                 )
             )
 
+    comparable_count = sum(1 for p in pairs if p.is_comparable)
     return ComparisonReport(
         experiment_id=state.experiment_id,
         stage=state.stage,
@@ -2086,6 +2672,8 @@ def build_comparison_report(state: ExperimentState) -> ComparisonReport:
         series_status=state.series_status,
         verification_passed=verification_passed,
         incomplete_reason=state.incomplete_reason,
+        comparable_pairs_count=comparable_count,
+        total_pairs_count=len(pairs),
         budget_limits=state.budget_limits,
         budget_used_requests=state.budget_used_requests,
         budget_used_input_tokens=state.budget_used_input_tokens,
@@ -2119,6 +2707,37 @@ def render_comparison_report_markdown(report: ComparisonReport) -> str:
             ]
         )
 
+    degraded_variants = [
+        s for s in report.variant_summaries if s.total_skipped_operations > 0 or s.degraded_runs > 0
+    ]
+    if degraded_variants:
+        reasons_summary = "; ".join(
+            f"`{s.variant_name}`: пропущено опц. операций={s.total_skipped_operations} "
+            f"({', '.join(s.skip_reasons) or 'без причины'})"
+            for s in degraded_variants
+        )
+        lines.extend(
+            [
+                "> **ПРЕДУПРЕЖДЕНИЕ (пропущенные/деградировавшие опциональные операции):** "
+                f"{reasons_summary}. Сокращение запросов из-за пропусков/ошибок НЕ засчитывается "
+                "как экономия при сопоставимом качестве.",
+                "",
+            ]
+        )
+
+    fallback_pairs = [
+        p for p in report.pairs if p.control_model_fallback or p.experiment_model_fallback
+    ]
+    if fallback_pairs:
+        lines.extend(
+            [
+                "> **ПРЕДУПРЕЖДЕНИЕ (смена фактической модели / fallback):** "
+                f"зафиксирован переход на резервную модель в {len(fallback_pairs)} парах; "
+                "такие пары помечены как несопоставимые.",
+                "",
+            ]
+        )
+
     lines.extend(
         [
             "## 1. Паспорт серии",
@@ -2128,6 +2747,8 @@ def render_comparison_report_markdown(report: ComparisonReport) -> str:
             f"(тип данных: `{report.measurement_kind}`)",
             f"- Статус серии: `{report.series_status}` "
             f"(проверка пройдена: `{'да' if report.verification_passed else 'нет'}`)",
+            f"- Сопоставимых полных пар: "
+            f"`{report.comparable_pairs_count}/{report.total_pairs_count}`",
             f"- Израсходовано бюджета серии: `{report.budget_used_requests}` отправок "
             f"(лимит={report.budget_limits.max_requests}, "
             f"резерв={report.budget_limits.reserve_requests}), "
@@ -2137,10 +2758,11 @@ def render_comparison_report_markdown(report: ComparisonReport) -> str:
             "",
             "## 2. Сводка по вариантам (холодная генерация и возобновление разделены)",
             "",
-            "| Режим кеша | Вариант | Роль | Завершено | Доля | Попытки (HTTP) | Вход (ток.) | "
+            "| Режим кеша | Вариант | Роль | Завершено | Доля | Пропущено опц. | "
+            "Попытки (HTTP) | Вход (ток.) | "
             "Выход (ток.) | Оценка входа (est.) | Генерация мед. (мс) | Ожидание (мс) | "
             "Запросов / завершение | Вход. ток. / завершение |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
 
@@ -2156,12 +2778,17 @@ def render_comparison_report_markdown(report: ComparisonReport) -> str:
             else f"n/a (0 заверш., всего {s.total_prompt_tokens})"
         )
         med_gen = f"{s.median_generation_ms:.1f}" if s.median_generation_ms is not None else "n/a"
+        skip_col = (
+            f"{s.total_skipped_operations} (дегр. {s.degraded_runs})"
+            if s.total_skipped_operations > 0
+            else "0"
+        )
         lines.append(
             f"| `{s.cache_mode}` | `{s.variant_name}` | `{s.role}` | "
             f"{s.completed_runs}/{s.total_runs} | {s.completion_rate * 100:.1f}% | "
-            f"{s.total_router_http_attempts} | {s.total_prompt_tokens} | {s.total_output_tokens} | "
-            f"{s.total_estimated_input_tokens} | {med_gen} | {s.total_pacing_wait_ms:.1f} | "
-            f"{req_per} | {tok_per} |"
+            f"{skip_col} | {s.total_router_http_attempts} | {s.total_prompt_tokens} | "
+            f"{s.total_output_tokens} | {s.total_estimated_input_tokens} | {med_gen} | "
+            f"{s.total_pacing_wait_ms:.1f} | {req_per} | {tok_per} |"
         )
 
     lines.extend(
@@ -2172,29 +2799,47 @@ def render_comparison_report_markdown(report: ComparisonReport) -> str:
             "| Лекция | Сплит | Режим | Кеш | "
             "Контроль (статус / попытки / вход / ген. мс / ожид. мс) | "
             "Опыт (статус / попытки / вход / ген. мс / ожид. мс) | "
-            "Δ попытки | Δ вход | Δ ген. мс |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            "Сопоставимость | Δ попытки | Δ вход | Δ ген. мс |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
     for p in report.pairs:
+        ctrl_extra = ""
+        if p.control_prior_failed_attempts > 0:
+            ctrl_extra += (
+                f" [посл.: {p.control_last_attempt_attempts}, "
+                f"пред. сбои: {p.control_prior_failed_attempts}]"
+            )
+        if p.control_skipped_operations > 0:
+            ctrl_extra += f" [пропущено: {p.control_skipped_operations}]"
         ctrl_str = (
-            f"`{p.control_variant}`: {p.control_status} / {p.control_attempts} / "
+            f"`{p.control_variant}`: {p.control_status} / {p.control_attempts}{ctrl_extra} / "
             f"{p.control_prompt_tokens} / {p.control_generation_ms} / {p.control_wait_ms}"
             if p.control_variant
             else "—"
         )
+        exp_extra = ""
+        if p.experiment_prior_failed_attempts > 0:
+            exp_extra += (
+                f" [посл.: {p.experiment_last_attempt_attempts}, "
+                f"пред. сбои: {p.experiment_prior_failed_attempts}]"
+            )
+        if p.experiment_skipped_operations > 0:
+            exp_extra += f" [пропущено: {p.experiment_skipped_operations}]"
         exp_str = (
-            f"`{p.experiment_variant}`: {p.experiment_status} / {p.experiment_attempts} / "
+            f"`{p.experiment_variant}`: {p.experiment_status} / "
+            f"{p.experiment_attempts}{exp_extra} / "
             f"{p.experiment_prompt_tokens} / {p.experiment_generation_ms} / {p.experiment_wait_ms}"
             if p.experiment_variant
             else "—"
         )
+        comp_str = "да" if p.is_comparable else f"нет ({', '.join(p.incomparable_reasons)})"
         d_att = p.delta_attempts if p.delta_attempts is not None else "—"
         d_tok = p.delta_prompt_tokens if p.delta_prompt_tokens is not None else "—"
         d_gen = p.delta_generation_ms if p.delta_generation_ms is not None else "—"
         lines.append(
             f"| `{p.lecture_id}` | `{p.split}` | `{p.modality}` | `{p.cache_mode}` | "
-            f"{ctrl_str} | {exp_str} | {d_att} | {d_tok} | {d_gen} |"
+            f"{ctrl_str} | {exp_str} | {comp_str} | {d_att} | {d_tok} | {d_gen} |"
         )
 
     lines.append("")
@@ -2262,6 +2907,8 @@ def export_blind_judge_bundles(
         if ctrl is None or not exps:
             continue
         lec = lectures_by_id[lecture_id]
+        if lec.srt_path is None:
+            continue
         srt_text = lec.srt_path.read_text(encoding="utf-8")
         multi_for_lecture = lecture_group_counts.get(lecture_id, 0) > 1 or len(exps) > 1
 
@@ -2322,6 +2969,41 @@ def export_blind_judge_bundles(
     return bundles
 
 
+_SRT_MANIFEST_ROLES = ("transcript_srt", "subtitles_srt")
+_DECK_MANIFEST_ROLES = ("deck_pdf", "slides_pdf", "deck_pptx", "slides_pptx")
+_SLIDE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _is_slide_image_artifact(role: str, relative_path: str) -> bool:
+    if role.startswith("slide_png_"):
+        return True
+    if role.startswith("slide_") and not role.startswith("slides_"):
+        return Path(relative_path).suffix.lower() in _SLIDE_IMAGE_SUFFIXES
+    return False
+
+
+def _collect_manifest_slide_paths(
+    manifest_slide_paths: list[Path],
+) -> list[Path]:
+    """Собрать все слайды из каталога(ов) манифеста в естественном числовом порядке."""
+    if not manifest_slide_paths:
+        return []
+    collected: set[Path] = set(manifest_slide_paths)
+    parent_dirs = {p.parent for p in manifest_slide_paths if p.parent.is_dir()}
+    for parent in parent_dirs:
+        dir_manifest_files = [p for p in manifest_slide_paths if p.parent == parent]
+        all_start_with_slide = all(p.name.lower().startswith("slide") for p in dir_manifest_files)
+        for candidate in parent.iterdir():
+            if not candidate.is_file():
+                continue
+            if candidate.suffix.lower() not in _SLIDE_IMAGE_SUFFIXES:
+                continue
+            if all_start_with_slide and not candidate.name.lower().startswith("slide"):
+                continue
+            collected.add(candidate)
+    return sorted(collected, key=_natural_slide_sort_key)
+
+
 def load_lectures_from_manifest(
     manifest_path: Path,
     dataset_root: Path,
@@ -2329,38 +3011,85 @@ def load_lectures_from_manifest(
     splits: tuple[str, ...] = ("development",),
     lecture_ids: set[str] | None = None,
 ) -> list[LectureInputSpec]:
-    """Загрузить зафиксированные входы лекций из manifest.json (тикет 02) с валидацией."""
+    """Загрузить зафиксированные входы лекций из manifest.json (тикет 02) с валидацией.
+
+    Не пропускает записи открытых сплитов молча: для лекций без SRT возвращает
+    `LectureInputSpec` со статусом `input_status='missing_input'` и явной причиной.
+    """
+    forbidden_splits = [
+        sp for sp in splits if sp.lower() == "holdout" or _contains_holdout_marker(sp) is not None
+    ]
+    if forbidden_splits:
+        raise ValueError(
+            f"Запрещённый сплит holdout в load_lectures_from_manifest: {forbidden_splits}."
+        )
+
     manifest = BaselineManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
     errors = validate_manifest(manifest, dataset_root=dataset_root)
     if errors:
         raise ValueError(f"Манифест {manifest_path} не прошёл валидацию: {errors}")
 
     result: list[LectureInputSpec] = []
+    seen_ids: set[str] = set()
     for entry in manifest.lectures:
         if entry.split not in splits:
             continue
         if lecture_ids is not None and entry.lecture_id not in lecture_ids:
             continue
-        srt_artifact = next((a for a in entry.inputs if a.role == "transcript_srt"), None)
-        if srt_artifact is None:
-            continue
-        slide_paths = sorted(
+        seen_ids.add(entry.lecture_id)
+
+        srt_artifact = None
+        for role in _SRT_MANIFEST_ROLES:
+            srt_artifact = next((a for a in entry.inputs if a.role == role), None)
+            if srt_artifact is not None:
+                break
+
+        explicit_slides = [
             dataset_root / a.relative_path
             for a in entry.inputs
-            if a.role.startswith("slide_png_") or a.role.startswith("slide_")
-        )
-        deck_artifact = next((a for a in entry.inputs if a.role in {"deck_pdf", "deck_pptx"}), None)
+            if _is_slide_image_artifact(a.role, a.relative_path)
+        ]
+        slide_paths = _collect_manifest_slide_paths(explicit_slides)
+
+        deck_artifact = None
+        for role in _DECK_MANIFEST_ROLES:
+            deck_artifact = next((a for a in entry.inputs if a.role == role), None)
+            if deck_artifact is not None:
+                break
+
+        srt_path = (dataset_root / srt_artifact.relative_path) if srt_artifact is not None else None
+        input_status: InputStatus = "ready"
+        blocked_reason: str | None = None
+        if srt_path is None:
+            input_status = "missing_input"
+            blocked_reason = (
+                f"Отсутствует транскрипт ({'/'.join(_SRT_MANIFEST_ROLES)}) "
+                f"в манифесте для {entry.lecture_id}"
+            )
+        elif not srt_path.is_file():
+            input_status = "missing_input"
+            blocked_reason = f"Файл транскрипта не найден на диске: {srt_path}"
+
         result.append(
             LectureInputSpec(
                 lecture_id=entry.lecture_id,
                 split=entry.split,
                 modality=entry.modality,
-                srt_path=dataset_root / srt_artifact.relative_path,
+                srt_path=srt_path,
                 slide_paths=slide_paths,
                 deck_path=(dataset_root / deck_artifact.relative_path) if deck_artifact else None,
                 duration_s=(
                     float(entry.duration_s) if isinstance(entry.duration_s, (int, float)) else None
                 ),
+                input_status=input_status,
+                blocked_reason=blocked_reason,
             )
         )
+
+    if lecture_ids is not None:
+        missing_requested = sorted(lecture_ids - seen_ids)
+        if missing_requested:
+            raise ValueError(
+                f"Запрошенные lecture_ids не найдены в сплитах {list(splits)}: {missing_requested}."
+            )
     return result

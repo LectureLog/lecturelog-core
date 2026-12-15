@@ -16,6 +16,7 @@ from lecturelog.benchmarks.experiment_runner import (
     SeriesBudgetQuotaStore,
     VariantConfig,
     build_comparison_report,
+    compute_render_section_cache_key,
     export_blind_judge_bundles,
     render_comparison_report_markdown,
     run_experiment,
@@ -588,12 +589,29 @@ async def test_replay_mode_and_warm_resume_vs_cold_separation(tmp_path: Path):
             "output_dir": tmp_path / "warm_out",
         }
     )
-    # Предзаполняем 1-ю секцию в изолированном каталоге warm_resume-кеша через warm_seed_dir.
+    # Предзаполняем 1-ю секцию в изолированном каталоге warm_resume-кеша с валидным cache_key.
     warm_seed = tmp_path / "warm_seed"
     warm_seed.mkdir()
+    sec0_spec = {
+        "title": "Быстрая сортировка",
+        "start": "00:00:00",
+        "end": "00:03:00",
+        "slide_indices": [],
+    }
+    sec0_cache_key = compute_render_section_cache_key(
+        lecture_id=cold_run.lecture_id,
+        input_checksums=cold_run.input_checksums,
+        section_index=0,
+        section_spec=sec0_spec,
+        models=cold_run.models,
+        efforts=cold_run.efforts,
+        options=cold_run.options,
+        prompt_versions=cold_run.prompt_versions,
+    )
     (warm_seed / "section_0.json").write_text(
         json.dumps(
             {
+                "cache_key": sec0_cache_key,
                 "title": "Быстрая сортировка",
                 "start": "00:00:00",
                 "end": "00:03:00",
@@ -629,8 +647,8 @@ async def test_comparison_report_includes_cost_per_completion_pairs_and_provenan
             VariantConfig(name="exp_compact", role="experiment", compact_transcript=True),
         ],
         budget=BudgetLimits(
-            max_requests=4, reserve_requests=0
-        ),  # 1-й прогон = 3 запроса, 2-й упрётся
+            max_requests=5, reserve_requests=0
+        ),  # 1-й прогон = 4 запроса (split + subsplit + 2 render), 2-й упрётся
     )
     state = await run_experiment(cfg)
     assert state.series_status == "incomplete_budget"
@@ -642,6 +660,8 @@ async def test_comparison_report_includes_cost_per_completion_pairs_and_provenan
     assert report.measurement_kind == "mock"
     assert len(report.pairs) == 1
     assert report.pairs[0].lecture_id == "dev-sort"
+    assert report.pairs[0].is_comparable is False
+    assert report.pairs[0].delta_attempts is None
 
     # У exp_compact 0 завершений, но попытки были -> cost_per_completed=None, виден абс. расход.
     by_var = {s.variant_name: s for s in report.variant_summaries}
@@ -1069,9 +1089,9 @@ async def test_variant_config_supports_unified_plan_and_paired_render_with_safe_
     assert by_var["exp_unified_paired"].options["unified_plan"] is True
     assert by_var["exp_unified_paired"].options["paired_render"] is True
     # Единый план (1 вызов) + парное оформление 2 разделов (1 вызов) = 2 HTTP-отправки
-    # против контроля (split + subsplit + render = 3 HTTP-отправки).
+    # против контроля (split + subsplit + 2 render = 4 HTTP-отправки при одинаковых 2 разделах).
     assert by_var["exp_unified_paired"].metrics.router_http_attempts == 2
-    assert by_var["control"].metrics.router_http_attempts == 3
+    assert by_var["control"].metrics.router_http_attempts == 4
     assert "unified_plan" in by_var["exp_unified_paired"].prompt_versions
 
     cfg_plan = ExperimentConfig(
@@ -1153,3 +1173,682 @@ async def test_stage_render_with_paired_render_sends_paired_requests_and_sanitiz
     # Контроль делает 2 одиночных вызова рендера; paired_render=True — 1 парный вызов!
     assert by_var["control_single"].metrics.router_http_attempts == 2
     assert by_var["exp_paired"].metrics.router_http_attempts == 1
+
+
+def _make_tiny_png(seed: int = 1) -> bytes:
+    import struct
+    import zlib
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    w, h = 32, 32
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        raw.extend(bytes([(seed * 31 + x + y) % 256 for x in range(w * 3)]))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(raw), level=1))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _make_multi_cue_srt(cues: int = 12) -> str:
+    blocks = []
+    for i in range(1, cues + 1):
+        s = (i - 1) * 20
+        e = i * 20
+        h1, r1 = divmod(s, 3600)
+        m1, s1 = divmod(r1, 60)
+        h2, r2 = divmod(e, 3600)
+        m2, s2 = divmod(r2, 60)
+        blocks.append(
+            f"{i}\n{h1:02d}:{m1:02d}:{s1:02d},000 --> {h2:02d}:{m2:02d}:{s2:02d},000\n"
+            f"Реплика {i}: рассмотрим основное определение сортировки слиянием и порядок обхода."
+        )
+    return "\n\n".join(blocks) + "\n"
+
+
+@pytest.mark.asyncio
+async def test_er02_mock_transport_equal_sections_for_raw_compact_and_unified_plan(tmp_path: Path):
+    srt = tmp_path / "lec12.srt"
+    srt.write_text(_make_multi_cue_srt(12), encoding="utf-8")
+
+    cfg = ExperimentConfig(
+        experiment_id="exp-er02-sections",
+        stage="full",
+        execution_mode="mock",
+        cache_mode="cold",
+        output_dir=tmp_path / "out_er02",
+        alternate_order=False,
+        lectures=[LectureInputSpec(lecture_id="dev-er02", srt_path=srt)],
+        variants=[
+            VariantConfig(
+                name="ctrl_raw", role="control", compact_transcript=False, unified_plan=False
+            ),
+            VariantConfig(
+                name="exp_compact", role="experiment", compact_transcript=True, unified_plan=False
+            ),
+            VariantConfig(
+                name="exp_unified", role="experiment", compact_transcript=True, unified_plan=True
+            ),
+        ],
+    )
+    state = await run_experiment(cfg)
+    assert state.series_status == "completed"
+
+    by_var = {r.variant_name: r for r in state.runs}
+    section_counts = {}
+    for name, run in by_var.items():
+        struct_data = json.loads(Path(run.artifact_paths["structure_json"]).read_text("utf-8"))
+        section_counts[name] = sum(len(t["subtopics"]) for t in struct_data["sections"])
+
+    assert section_counts == {"ctrl_raw": 2, "exp_compact": 2, "exp_unified": 2}
+    assert by_var["ctrl_raw"].metrics.router_http_attempts == 4
+    assert by_var["exp_compact"].metrics.router_http_attempts == 4
+    assert by_var["exp_unified"].metrics.router_http_attempts == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["full", "plan", "subsplit"])
+async def test_er03_warm_resume_rejected_for_non_render_stages(tmp_path: Path, stage: str):
+    srt = tmp_path / "lec.srt"
+    srt.write_text(_SAMPLE_SRT, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="warm_resume"):
+        ExperimentConfig(
+            experiment_id=f"exp-er03-{stage}",
+            stage=stage,  # type: ignore[arg-type]
+            execution_mode="mock",
+            cache_mode="warm_resume",
+            output_dir=tmp_path / f"out_{stage}",
+            lectures=[LectureInputSpec(lecture_id="dev-er03", srt_path=srt)],
+            variants=[VariantConfig(name="ctrl", role="control")],
+        )
+
+    # Даже при обходе валидатора модели сам run_experiment обязан отклонить warm_resume fail-closed.
+    cfg_bypass = ExperimentConfig.model_construct(
+        experiment_id=f"exp-er03-bypass-{stage}",
+        stage=stage,
+        execution_mode="mock",
+        allow_live=False,
+        cache_mode="warm_resume",
+        output_dir=tmp_path / f"out_bypass_{stage}",
+        prompts_dir=Path("prompts"),
+        lectures=[LectureInputSpec(lecture_id="dev-er03", srt_path=srt)],
+        variants=[VariantConfig(name="ctrl", role="control")],
+        budget=BudgetLimits(),
+        alternate_order=False,
+        replay_file=None,
+    )
+    with pytest.raises(ValueError, match="warm_resume"):
+        await run_experiment(cfg_bypass)
+
+
+@pytest.mark.asyncio
+async def test_er04_render_warm_cache_rejects_unsigned_and_isolates_lectures_and_variants(
+    tmp_path: Path,
+):
+    srt1 = tmp_path / "lec1.srt"
+    srt1.write_text(_make_multi_cue_srt(6), encoding="utf-8")
+    srt2 = tmp_path / "lec2.srt"
+    srt2.write_text(
+        _make_multi_cue_srt(6).replace("сортировки слиянием", "хеш-таблиц"), encoding="utf-8"
+    )
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(
+        json.dumps(
+            {
+                "topics": [
+                    {
+                        "title": "Тема 1",
+                        "start": "00:00:00",
+                        "end": "00:02:00",
+                        "sections": [
+                            {
+                                "title": "Раздел 1",
+                                "start": "00:00:00",
+                                "end": "00:01:00",
+                                "slide_indices": [],
+                            },
+                            {
+                                "title": "Раздел 2",
+                                "start": "00:01:00",
+                                "end": "00:02:00",
+                                "slide_indices": [],
+                            },
+                        ],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Неподписанный section_0.json не должен подхватываться ни одной парой (лекция, вариант).
+    unsigned_seed = tmp_path / "unsigned_seed"
+    unsigned_seed.mkdir()
+    (unsigned_seed / "section_0.json").write_text(
+        json.dumps(
+            {
+                "title": "Раздел 1",
+                "start": "00:00:00",
+                "end": "00:01:00",
+                "content": "FOREIGN_UNSIGNED_MARKER",
+                "slide_indices": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = ExperimentConfig(
+        experiment_id="exp-er04-unsigned",
+        stage="render",
+        execution_mode="mock",
+        cache_mode="warm_resume",
+        output_dir=tmp_path / "out_er04_unsigned",
+        alternate_order=False,
+        lectures=[
+            LectureInputSpec(lecture_id="lec-1", srt_path=srt1, plan_path=plan_path),
+            LectureInputSpec(lecture_id="lec-2", srt_path=srt2, plan_path=plan_path),
+        ],
+        variants=[
+            VariantConfig(name="ctrl_flash", role="control", compact_transcript=False),
+            VariantConfig(name="exp_compact", role="experiment", compact_transcript=True),
+        ],
+    )
+    st_unsigned = await run_experiment(cfg, warm_cache_seed_dir=unsigned_seed)
+    assert st_unsigned.series_status == "completed"
+    for run in st_unsigned.runs:
+        assert run.metrics.checkpoint_hits == 0
+        assert run.metrics.router_http_attempts == 2
+        assert "FOREIGN_UNSIGNED_MARKER" not in Path(run.artifact_paths["note_md"]).read_text(
+            "utf-8"
+        )
+
+    # 2. Подписанный section_0.json от (lec-1, ctrl_flash) попадает ТОЛЬКО в (lec-1, ctrl_flash).
+    target_run = next(
+        r for r in st_unsigned.runs if r.lecture_id == "lec-1" and r.variant_name == "ctrl_flash"
+    )
+    valid_key = compute_render_section_cache_key(
+        lecture_id=target_run.lecture_id,
+        input_checksums=target_run.input_checksums,
+        section_index=0,
+        section_spec={
+            "title": "Раздел 1",
+            "start": "00:00:00",
+            "end": "00:01:00",
+            "slide_indices": [],
+        },
+        models=target_run.models,
+        efforts=target_run.efforts,
+        options=target_run.options,
+        prompt_versions=target_run.prompt_versions,
+    )
+    signed_seed = tmp_path / "signed_seed"
+    signed_seed.mkdir()
+    (signed_seed / "section_0.json").write_text(
+        json.dumps(
+            {
+                "cache_key": valid_key,
+                "title": "Раздел 1",
+                "start": "00:00:00",
+                "end": "00:01:00",
+                "content": "SIGNED_ONLY_FOR_LEC1_CTRL",
+                "slide_indices": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    cfg_signed = cfg.model_copy(
+        update={"experiment_id": "exp-er04-signed", "output_dir": tmp_path / "out_er04_signed"}
+    )
+    st_signed = await run_experiment(cfg_signed, warm_cache_seed_dir=signed_seed)
+    for run in st_signed.runs:
+        note = Path(run.artifact_paths["note_md"]).read_text("utf-8")
+        if run.lecture_id == "lec-1" and run.variant_name == "ctrl_flash":
+            assert run.metrics.checkpoint_hits == 1
+            assert run.metrics.router_http_attempts == 1
+            assert "SIGNED_ONLY_FOR_LEC1_CTRL" in note
+        else:
+            assert run.metrics.checkpoint_hits == 0
+            assert run.metrics.router_http_attempts == 2
+            assert "SIGNED_ONLY_FOR_LEC1_CTRL" not in note
+
+
+@pytest.mark.asyncio
+async def test_er05_and_er06b_failed_delta_null_and_prior_failed_runs_in_pairs(tmp_path: Path):
+    import httpx
+
+    from lecturelog.benchmarks.experiment_runner import build_default_mock_transport
+
+    srt = tmp_path / "lec.srt"
+    srt.write_text(_make_multi_cue_srt(6), encoding="utf-8")
+    out_dir = tmp_path / "out_er05_06b"
+
+    def _fail_exp_factory(lec: LectureInputSpec, var: VariantConfig) -> httpx.AsyncBaseTransport:
+        if var.role == "control":
+            return build_default_mock_transport(
+                srt_start="00:00:00", srt_end="00:02:00", cue_count=6
+            )
+
+        def _bad(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, json={"error": {"message": "synthetic bad request"}})
+
+        return httpx.MockTransport(_bad)
+
+    cfg = ExperimentConfig(
+        experiment_id="exp-er05-06b",
+        stage="full",
+        execution_mode="mock",
+        cache_mode="cold",
+        output_dir=out_dir,
+        alternate_order=False,
+        lectures=[LectureInputSpec(lecture_id="dev-er05", srt_path=srt)],
+        variants=[
+            VariantConfig(name="ctrl", role="control"),
+            VariantConfig(name="exp", role="experiment"),
+        ],
+    )
+    # ER-05: при падении эксперимента дельты строго None, фактические попытки сохранены.
+    st_failed = await run_experiment(cfg, transport_factory=_fail_exp_factory)
+    rep_failed = build_comparison_report(st_failed)
+    pair_failed = rep_failed.pairs[0]
+    assert pair_failed.control_status == "completed"
+    assert pair_failed.experiment_status == "failed"
+    assert pair_failed.experiment_attempts == 1
+    assert pair_failed.is_comparable is False
+    assert "experiment_status:failed" in pair_failed.incomparable_reasons
+    assert pair_failed.delta_attempts is None
+    assert pair_failed.delta_prompt_tokens is None
+    assert pair_failed.delta_generation_ms is None
+    assert rep_failed.comparable_pairs_count == 0
+
+    # ER-06b: при возобновлении после сбоя PairComparisonRow учитывает prior_failed_runs.
+    st_resumed = await run_experiment(cfg)
+    assert st_resumed.series_status == "completed"
+    assert len(st_resumed.prior_failed_runs) == 1
+    rep_resumed = build_comparison_report(st_resumed)
+    exp_vs = next(s for s in rep_resumed.variant_summaries if s.variant_name == "exp")
+    pair_res = rep_resumed.pairs[0]
+
+    assert pair_res.is_comparable is True
+    assert pair_res.experiment_prior_failed_runs == 1
+    assert pair_res.experiment_prior_failed_attempts == 1
+    assert pair_res.experiment_last_attempt_attempts == 4
+    assert pair_res.experiment_attempts == exp_vs.total_router_http_attempts == 5
+    assert pair_res.delta_attempts == 1
+    md = render_comparison_report_markdown(rep_resumed)
+    assert "пред. сбои: 1" in md
+
+
+@pytest.mark.asyncio
+async def test_er07_skipped_optional_operations_reported_and_mark_pair_incomparable(tmp_path: Path):
+    import httpx
+
+    from lecturelog.benchmarks.experiment_runner import build_default_mock_transport
+
+    srt = tmp_path / "lec.srt"
+    srt.write_text(_make_multi_cue_srt(6), encoding="utf-8")
+    slides = []
+    for idx in range(1, 7):
+        sp = tmp_path / f"slide_{idx}.png"
+        sp.write_bytes(_make_tiny_png(idx))
+        slides.append(sp)
+
+    def _skip_catalog_factory(
+        _lec: LectureInputSpec, var: VariantConfig
+    ) -> httpx.AsyncBaseTransport:
+        inner = build_default_mock_transport(srt_start="00:00:00", srt_end="00:02:00", cue_count=6)
+
+        def _h(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            rf = body.get("response_format") or {}
+            sname = (rf.get("json_schema") or {}).get("name") if isinstance(rf, dict) else ""
+            if sname == "slide_catalog" and var.role == "experiment":
+                return httpx.Response(503, json={"error": {"message": "catalog overload"}})
+            return inner.handle_request(request)
+
+        return httpx.MockTransport(_h)
+
+    cfg = ExperimentConfig(
+        experiment_id="exp-er07-skipped",
+        stage="full",
+        execution_mode="mock",
+        cache_mode="cold",
+        output_dir=tmp_path / "out_er07",
+        alternate_order=False,
+        lectures=[
+            LectureInputSpec(
+                lecture_id="dev-deck-skip",
+                modality="document_pdf",
+                srt_path=srt,
+                slide_paths=slides,
+            )
+        ],
+        variants=[
+            VariantConfig(name="ctrl_v2", role="control", document_alignment_mode="v2"),
+            VariantConfig(name="exp_v2_degraded", role="experiment", document_alignment_mode="v2"),
+        ],
+    )
+    state = await run_experiment(cfg, transport_factory=_skip_catalog_factory)
+    report = build_comparison_report(state)
+    exp_vs = next(s for s in report.variant_summaries if s.variant_name == "exp_v2_degraded")
+    pair = report.pairs[0]
+
+    assert exp_vs.total_skipped_operations > 0
+    assert exp_vs.degraded_runs == 1
+    assert exp_vs.skip_reasons
+    assert pair.is_comparable is False
+    assert pair.experiment_skipped_operations == exp_vs.total_skipped_operations
+    assert pair.delta_attempts is None
+    assert pair.delta_prompt_tokens is None
+    assert pair.delta_generation_ms is None
+
+    md = render_comparison_report_markdown(report)
+    assert "ПРЕДУПРЕЖДЕНИЕ (пропущенные/деградировавшие опциональные операции)" in md
+    assert "Пропущено опц." in md
+
+
+@pytest.mark.asyncio
+async def test_er08_mock_isolates_cooldown_across_runs_and_records_fallback_drift(tmp_path: Path):
+    import httpx
+
+    from lecturelog.benchmarks.experiment_runner import build_default_mock_transport
+
+    srt = tmp_path / "lec.srt"
+    srt.write_text(_make_multi_cue_srt(6), encoding="utf-8")
+    sent_models: dict[str, list[str]] = {"ctrl_429": [], "exp_clean": []}
+
+    def _cooldown_factory(_lec: LectureInputSpec, var: VariantConfig) -> httpx.AsyncBaseTransport:
+        inner = build_default_mock_transport(srt_start="00:00:00", srt_end="00:02:00", cue_count=6)
+
+        def _h(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            model = str(body.get("model"))
+            sent_models[var.name].append(model)
+            if var.name == "ctrl_429" and model == "google/gemini-3.6-flash":
+                return httpx.Response(
+                    429,
+                    json={
+                        "error": {
+                            "code": 429,
+                            "message": (
+                                "Quota exceeded for metric: generate_requests_per_model_per_day"
+                            ),
+                        }
+                    },
+                )
+            return inner.handle_request(request)
+
+        return httpx.MockTransport(_h)
+
+    cfg = ExperimentConfig(
+        experiment_id="exp-er08-cooldown",
+        stage="full",
+        execution_mode="mock",
+        cache_mode="cold",
+        output_dir=tmp_path / "out_er08",
+        alternate_order=False,
+        lectures=[LectureInputSpec(lecture_id="dev-er08", srt_path=srt)],
+        variants=[
+            VariantConfig(name="ctrl_429", role="control"),
+            VariantConfig(name="exp_clean", role="experiment"),
+        ],
+    )
+    state = await run_experiment(cfg, transport_factory=_cooldown_factory)
+    assert state.series_status == "completed"
+
+    # В mock-серии блокировка 3.6-flash в ctrl_429 не должна утекать в exp_clean.
+    assert "google/gemini-3.8-flash" in sent_models["ctrl_429"]
+    assert all(m == "google/gemini-3.6-flash" for m in sent_models["exp_clean"])
+
+    by_var = {r.variant_name: r for r in state.runs}
+    assert by_var["ctrl_429"].model_fallback_events
+    assert not by_var["exp_clean"].model_fallback_events
+    assert by_var["exp_clean"].actual_models
+
+    report = build_comparison_report(state)
+    pair = report.pairs[0]
+    assert pair.control_model_fallback is True
+    assert pair.experiment_model_fallback is False
+    assert pair.is_comparable is False
+    assert "control_model_fallback_drift" in pair.incomparable_reasons
+    assert pair.delta_attempts is None
+
+    md = render_comparison_report_markdown(report)
+    assert "смена фактической модели / fallback" in md
+
+
+@pytest.mark.asyncio
+async def test_er09_deck_path_renders_valid_pdf_and_fails_closed_on_corrupt_or_missing_slides(
+    tmp_path: Path,
+):
+    import fitz
+
+    srt = tmp_path / "lec.srt"
+    srt.write_text(_make_multi_cue_srt(6), encoding="utf-8")
+
+    # 1. Валидный PDF через deck_path (без slide_paths) рендерится в реальные слайды.
+    valid_pdf = tmp_path / "deck_valid.pdf"
+    doc = fitz.open()
+    for page_num in (1, 2):
+        page = doc.new_page()
+        page.insert_text((72, 72), f"Slide {page_num}: Merge Sort")
+    doc.save(valid_pdf)
+    doc.close()
+
+    cfg_valid = ExperimentConfig(
+        experiment_id="exp-er09-valid-pdf",
+        stage="full",
+        execution_mode="mock",
+        cache_mode="cold",
+        output_dir=tmp_path / "out_er09_valid",
+        lectures=[
+            LectureInputSpec(
+                lecture_id="dev-pdf-ok",
+                modality="document_pdf",
+                srt_path=srt,
+                deck_path=valid_pdf,
+                slide_paths=[],
+            )
+        ],
+        variants=[VariantConfig(name="ctrl_v2", role="control", document_alignment_mode="v2")],
+    )
+    st_valid = await run_experiment(cfg_valid)
+    assert st_valid.series_status == "completed"
+    rec_valid = st_valid.runs[0]
+    assert rec_valid.status == "completed"
+    assert rec_valid.effective_slide_count == 2
+    assert "slide_catalog" in rec_valid.metrics.by_stage
+
+    # 2. Битый PDF в deck_path обязан падать fail-closed, а не прогоняться как audio_only.
+    corrupt_pdf = tmp_path / "deck_corrupt.pdf"
+    corrupt_pdf.write_bytes(b"%PDF-1.4\n%corrupt\n")
+    cfg_corrupt = ExperimentConfig(
+        experiment_id="exp-er09-corrupt-pdf",
+        stage="full",
+        execution_mode="mock",
+        cache_mode="cold",
+        output_dir=tmp_path / "out_er09_corrupt",
+        lectures=[
+            LectureInputSpec(
+                lecture_id="dev-pdf-bad",
+                modality="document_pdf",
+                srt_path=srt,
+                deck_path=corrupt_pdf,
+                slide_paths=[],
+            )
+        ],
+        variants=[VariantConfig(name="ctrl_v2", role="control", document_alignment_mode="v2")],
+    )
+    st_corrupt = await run_experiment(cfg_corrupt)
+    assert st_corrupt.series_status == "incomplete_failed"
+    assert st_corrupt.runs[0].status == "failed"
+    assert st_corrupt.runs[0].effective_slide_count == 0
+    assert st_corrupt.runs[0].metrics.router_http_attempts == 0
+
+    # 3. Документная модальность без slide_paths и без deck_path также падает fail-closed.
+    cfg_missing = ExperimentConfig(
+        experiment_id="exp-er09-no-slides",
+        stage="full",
+        execution_mode="mock",
+        cache_mode="cold",
+        output_dir=tmp_path / "out_er09_missing",
+        lectures=[
+            LectureInputSpec(
+                lecture_id="dev-pdf-empty",
+                modality="document_pdf",
+                srt_path=srt,
+                deck_path=None,
+                slide_paths=[],
+            )
+        ],
+        variants=[VariantConfig(name="ctrl_v2", role="control", document_alignment_mode="v2")],
+    )
+    st_missing = await run_experiment(cfg_missing)
+    assert st_missing.series_status == "incomplete_failed"
+    assert st_missing.runs[0].status == "failed"
+    assert st_missing.runs[0].metrics.router_http_attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_er11_manifest_loader_roles_natural_slide_order_missing_srt_and_holdout_guard(
+    tmp_path: Path,
+):
+    from lecturelog.benchmarks.experiment_runner import load_lectures_from_manifest
+    from lecturelog.benchmarks.quality_baseline import (
+        BaselineManifest,
+        InputArtifact,
+        LectureEntry,
+        sha256_file,
+    )
+
+    dataset_root = tmp_path / "dataset"
+    # Лекция 1: subtitles_srt + 12 PNG слайдов, из которых в манифесте явно указаны только 2.
+    lec1_dir = dataset_root / "development" / "dev-01"
+    slides_dir = lec1_dir / "slides"
+    slides_dir.mkdir(parents=True)
+    srt1 = lec1_dir / "subtitles.srt"
+    srt1.write_text(_SAMPLE_SRT, encoding="utf-8")
+    for idx in range(1, 13):
+        (slides_dir / f"slide_{idx}.png").write_bytes(_make_tiny_png(idx))
+
+    # Лекция 2: transcript_srt + slides_pdf.
+    lec2_dir = dataset_root / "development" / "dev-02"
+    lec2_dir.mkdir(parents=True)
+    srt2 = lec2_dir / "transcript.srt"
+    srt2.write_text(_SAMPLE_SRT, encoding="utf-8")
+    pdf2 = lec2_dir / "slides.pdf"
+    pdf2.write_bytes(b"%PDF-1.4\n%stub\n")
+
+    # Лекция 3: нет SRT (только deck_pdf) -> не должна молча исчезать!
+    lec3_dir = dataset_root / "validation" / "val-03-nosrt"
+    lec3_dir.mkdir(parents=True)
+    pdf3 = lec3_dir / "deck.pdf"
+    pdf3.write_bytes(b"%PDF-1.4\n%stub3\n")
+
+    def _artifact(role: str, path: Path) -> InputArtifact:
+        return InputArtifact(
+            role=role,
+            relative_path=str(path.relative_to(dataset_root)),
+            sha256=sha256_file(path),
+            size_bytes=path.stat().st_size,
+        )
+
+    manifest = BaselineManifest(
+        created_at="2026-12-15T00:00:00Z",
+        dataset_root_note="synthetic test dataset",
+        holdout_policy="holdout excluded",
+        lectures=[
+            LectureEntry(
+                lecture_id="dev-01",
+                split="development",
+                title="Лекция 1",
+                lecturer="Лектор А",
+                source_origin="synthetic",
+                language="ru",
+                modality="video",
+                inputs=[
+                    _artifact("subtitles_srt", srt1),
+                    _artifact("slide_01", slides_dir / "slide_1.png"),
+                    _artifact("slide_10", slides_dir / "slide_10.png"),
+                ],
+            ),
+            LectureEntry(
+                lecture_id="dev-02",
+                split="development",
+                title="Лекция 2",
+                lecturer="Лектор Б",
+                source_origin="synthetic",
+                language="ru",
+                modality="document_pdf",
+                inputs=[
+                    _artifact("transcript_srt", srt2),
+                    _artifact("slides_pdf", pdf2),
+                ],
+            ),
+            LectureEntry(
+                lecture_id="val-03-nosrt",
+                split="validation",
+                title="Лекция 3 без SRT",
+                lecturer="Лектор В",
+                source_origin="synthetic",
+                language="ru",
+                modality="document_pdf",
+                inputs=[_artifact("deck_pdf", pdf3)],
+            ),
+        ],
+    )
+    manifest_path = dataset_root / "manifest.json"
+    manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+
+    # Запрещённый сплит holdout и несуществующие lecture_ids отклоняются явно.
+    with pytest.raises(ValueError, match="holdout"):
+        load_lectures_from_manifest(manifest_path, dataset_root, splits=("holdout",))
+    with pytest.raises(ValueError, match="не найдены"):
+        load_lectures_from_manifest(
+            manifest_path, dataset_root, splits=("development",), lecture_ids={"missing-id"}
+        )
+
+    loaded = load_lectures_from_manifest(
+        manifest_path, dataset_root, splits=("development", "validation")
+    )
+    assert [lec.lecture_id for lec in loaded] == ["dev-01", "dev-02", "val-03-nosrt"]
+    by_id = {lec.lecture_id: lec for lec in loaded}
+
+    # Все 12 слайдов собраны в естественном числовом порядке (slide_2 раньше slide_10).
+    assert by_id["dev-01"].input_status == "ready"
+    assert by_id["dev-01"].srt_path == srt1
+    assert [p.name for p in by_id["dev-01"].slide_paths] == [f"slide_{i}.png" for i in range(1, 13)]
+
+    # Роль slides_pdf распознаётся как deck_path.
+    assert by_id["dev-02"].input_status == "ready"
+    assert by_id["dev-02"].deck_path == pdf2
+
+    # Лекция без SRT сохранена с input_status="missing_input" и при прогоне даёт status="skipped".
+    missing_lec = by_id["val-03-nosrt"]
+    assert missing_lec.input_status == "missing_input"
+    assert missing_lec.srt_path is None
+    assert missing_lec.blocked_reason
+
+    cfg_skip = ExperimentConfig(
+        experiment_id="exp-er11-missing-srt",
+        stage="plan",
+        execution_mode="mock",
+        output_dir=tmp_path / "out_er11_skip",
+        lectures=[missing_lec],
+        variants=[VariantConfig(name="ctrl", role="control")],
+    )
+    st_skip = await run_experiment(cfg_skip)
+    assert len(st_skip.runs) == 1
+    assert st_skip.runs[0].status == "skipped"
+    assert st_skip.runs[0].metrics.router_http_attempts == 0
+    assert st_skip.runs[0].skip_reasons
