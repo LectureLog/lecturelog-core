@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,8 @@ from lecturelog.domain.slides import (
     SlidePlacement,
     StructurizeContext,
     StructurizeResult,
+    TranscriptBlock,
+    TranscriptRepresentationInfo,
 )
 from lecturelog.infrastructure.concurrency import run_bounded_stage
 from lecturelog.infrastructure.llm.llm_client import LlmClient
@@ -31,10 +34,16 @@ from lecturelog.infrastructure.slides.alignment.service import (
     DocumentAlignmentService,
 )
 from lecturelog.infrastructure.srt import (
+    build_transcript_representation_info,
+    extract_compact_planning_fragment,
+    extract_compact_render_fragment,
     extract_srt_cue_range,
     extract_srt_fragment,
+    format_compact_planning_transcript,
+    format_compact_render_transcript,
     format_srt_seconds,
     format_time,
+    parse_ordered_cues,
     parse_srt_blocks,
     parse_srt_time,
     snap_sections_to_cues,
@@ -194,6 +203,7 @@ class GeminiStructurizer(Structurizer):
         slide_verify_models: list[str] | None = None,
         document_alignment_mode: str = "legacy",
         document_alignment_tuning: AlignmentTuning = AlignmentTuning(),
+        compact_transcript: bool = False,
     ) -> None:
         self._gemini = gemini_client
         self._split_models = split_models
@@ -207,6 +217,7 @@ class GeminiStructurizer(Structurizer):
         self._effort_render = effort_render
         self._effort_slide_match = effort_slide_match
         self._document_alignment_mode = document_alignment_mode
+        self._compact_transcript = compact_transcript
         shared_slide_models = slide_match_models or subsplit_models
         self._slide_match_legacy_pass1_models = (
             slide_match_legacy_pass1_models or shared_slide_models
@@ -229,6 +240,11 @@ class GeminiStructurizer(Structurizer):
     def _read_prompt(self, filename: str) -> str:
         return (self._prompts_dir / filename).read_text(encoding="utf-8")
 
+    def _resolve_prompt_filename(self, raw_filename: str, compact_filename: str) -> str:
+        if self._compact_transcript and (self._prompts_dir / compact_filename).is_file():
+            return compact_filename
+        return raw_filename
+
     async def _split_topic_into_sections(
         self,
         topic_index: int,
@@ -236,13 +252,23 @@ class GeminiStructurizer(Structurizer):
         srt_content: str,
         split_prompt_template: str,
         on_usage: UsageCallback | None = None,
+        ordered_cues: Sequence[TranscriptBlock] | None = None,
+        representation: TranscriptRepresentationInfo | None = None,
     ) -> tuple[int, list[dict[str, Any]]]:
         """Разбивает одну тему на подтемы по 3-5 минут."""
         start = str(topic_data["start"])
         end = str(topic_data["end"])
-        fragment = extract_srt_fragment(srt_content, start, end)
+        if self._compact_transcript and ordered_cues is not None:
+            fragment = extract_compact_planning_fragment(ordered_cues, start, end)
+        else:
+            fragment = extract_srt_fragment(srt_content, start, end)
 
-        with llm_operation(stage="subsplit", work_unit=f"topic:{topic_index}") as op:
+        with llm_operation(
+            stage="subsplit",
+            work_unit=f"topic:{topic_index}",
+            transcript_representation=representation.version if representation else None,
+            representation_fingerprint=(representation.fingerprint if representation else None),
+        ) as op:
             raw = await self._gemini.call(
                 prompt=f"{split_prompt_template}\n{fragment}",
                 models=self._subsplit_models,
@@ -343,19 +369,26 @@ class GeminiStructurizer(Structurizer):
         slide_context: str = "",
         on_usage: UsageCallback | None = None,
         cue_range: tuple[int, int] | None = None,
+        ordered_cues: Sequence[TranscriptBlock] | None = None,
+        representation: TranscriptRepresentationInfo | None = None,
     ) -> tuple[int, Section]:
         title = str(section_data["title"])
         start = str(section_data["start"])
         end = str(section_data["end"])
 
-        if cue_range is not None:
+        if self._compact_transcript and ordered_cues is not None:
+            if cue_range is not None:
+                fragment = format_compact_render_transcript(ordered_cues, cue_range=cue_range)
+            else:
+                fragment = extract_compact_render_fragment(ordered_cues, start, end)
+        elif cue_range is not None:
             fragment = extract_srt_cue_range(srt_content, *cue_range)
         else:
             fragment = extract_srt_fragment(srt_content, start, end)
         prompt = section_prompt_template.format(title=title, start=start, end=end)
         prompt = f"{prompt}\n{fragment}"
-        # Справочник идёт после SRT: шаблон кончается заголовком транскрипта, и
-        # блок между ним и репликами модель прочла бы как речь лектора.
+        # Справочник идёт после фрагмента речи: шаблон кончается заголовком транскрипта,
+        # и блок между ним и репликами модель прочла бы как речь лектора.
         if slide_context:
             prompt = f"{prompt}\n{slide_context}"
 
@@ -363,7 +396,12 @@ class GeminiStructurizer(Structurizer):
             slide_bytes[idx - 1] for idx in slide_indices if 1 <= idx <= len(slide_bytes)
         ]
 
-        with llm_operation(stage="render", work_unit=f"section:{global_index}") as op:
+        with llm_operation(
+            stage="render",
+            work_unit=f"section:{global_index}",
+            transcript_representation=representation.version if representation else None,
+            representation_fingerprint=representation.fingerprint if representation else None,
+        ) as op:
             content = await self._gemini.call(
                 prompt=prompt,
                 models=self._render_models,
@@ -409,12 +447,38 @@ class GeminiStructurizer(Structurizer):
         context = context or StructurizeContext(source_kind="audio")
         output_dir.mkdir(parents=True, exist_ok=True)
         srt_content = srt_path.read_text(encoding="utf-8")
+        ordered_cues = parse_ordered_cues(srt_content)
+        split_topics_prompt_file = self._resolve_prompt_filename(
+            "split_topics_v1.md", "split_topics_compact_v1.md"
+        )
+        subsplit_prompt_file = self._resolve_prompt_filename("split_v1.md", "split_compact_v1.md")
+        render_prompt_file = self._resolve_prompt_filename("section_v1.md", "section_compact_v1.md")
+        representation = build_transcript_representation_info(
+            compact_enabled=self._compact_transcript,
+            prompt_versions={
+                "split_topics": split_topics_prompt_file,
+                "subsplit": subsplit_prompt_file,
+                "render": render_prompt_file,
+            },
+            srt_content=srt_content,
+            cue_count=len(ordered_cues),
+        )
         slide_bytes = [asset.path.read_bytes() for asset in slide_assets]
 
         # ── Этап 1: Topic split (0% → 10%) ─────────────────────────
         await _emit_progress(on_progress, 2)
-        split_topics_prompt = f"{self._read_prompt('split_topics_v1.md')}\n{srt_content}"
-        with llm_operation(stage="split_topics", work_unit="lecture") as op:
+        split_topics_input = (
+            format_compact_planning_transcript(ordered_cues)
+            if self._compact_transcript
+            else srt_content
+        )
+        split_topics_prompt = f"{self._read_prompt(split_topics_prompt_file)}\n{split_topics_input}"
+        with llm_operation(
+            stage="split_topics",
+            work_unit="lecture",
+            transcript_representation=representation.version,
+            representation_fingerprint=representation.fingerprint,
+        ) as op:
             split_raw = await self._gemini.call(
                 prompt=split_topics_prompt,
                 models=self._split_models,
@@ -434,7 +498,7 @@ class GeminiStructurizer(Structurizer):
         await _emit_progress(on_progress, 10)
 
         # ── Этап 2: Subsplit (10% → 30%) ───────────────────────────
-        split_section_prompt = self._read_prompt("split_v1.md")
+        split_section_prompt = self._read_prompt(subsplit_prompt_file)
         subsplit_items = list(enumerate(topics_data))
         subsplit_done = 0
 
@@ -448,6 +512,8 @@ class GeminiStructurizer(Structurizer):
                 srt_content=srt_content,
                 split_prompt_template=split_section_prompt,
                 on_usage=on_usage,
+                ordered_cues=ordered_cues,
+                representation=representation,
             )
 
         async def _on_subsplit_done(
@@ -591,7 +657,7 @@ class GeminiStructurizer(Structurizer):
                         global_id += 1
 
         # ── Этап 4: Render (50% → 100%) ────────────────────────────
-        section_prompt_template = self._read_prompt("section_v1.md")
+        section_prompt_template = self._read_prompt(render_prompt_file)
 
         section_spelling_slides = _section_spelling_slides(v2_assignments, v2_catalog)
 
@@ -627,6 +693,8 @@ class GeminiStructurizer(Structurizer):
                 ),
                 on_usage=on_usage,
                 cue_range=cue_ranges[gidx] if cue_ranges else None,
+                ordered_cues=ordered_cues,
+                representation=representation,
             )
 
         async def _on_render_done(
@@ -747,11 +815,21 @@ class GeminiStructurizer(Structurizer):
                     mode=self._document_alignment_mode,
                     assignments=v2_assignments,
                     placements=tuple(placements),
-                    prompt_versions={"catalog": "native-text-v1", "alignment": "dp-v1"},
+                    prompt_versions={
+                        "catalog": "native-text-v1",
+                        "alignment": "dp-v1",
+                        "transcript_representation": representation.version,
+                        "representation_fingerprint": representation.fingerprint,
+                    },
                 )
             except Exception as error:  # noqa: BLE001 - diagnostics must never fail processing
                 logger.warning("document alignment diagnostics write failed: %s", error)
-            return StructurizeResult(result, v2_assignments, tuple(placements))
+            return StructurizeResult(
+                result,
+                v2_assignments,
+                tuple(placements),
+                representation=representation,
+            )
 
         assignments: list[SlideAssignment] = []
         placements: list[SlidePlacement] = []
@@ -817,8 +895,18 @@ class GeminiStructurizer(Structurizer):
                     mode=self._document_alignment_mode,
                     assignments=v2_assignments,
                     placements=tuple(placements),
-                    prompt_versions={"catalog": "native-text-v1", "alignment": "dp-v1"},
+                    prompt_versions={
+                        "catalog": "native-text-v1",
+                        "alignment": "dp-v1",
+                        "transcript_representation": representation.version,
+                        "representation_fingerprint": representation.fingerprint,
+                    },
                 )
             except Exception as error:  # noqa: BLE001 - diagnostics must never fail processing
                 logger.warning("document alignment diagnostics write failed: %s", error)
-        return StructurizeResult(result, tuple(assignments), tuple(placements))
+        return StructurizeResult(
+            result,
+            tuple(assignments),
+            tuple(placements),
+            representation=representation,
+        )

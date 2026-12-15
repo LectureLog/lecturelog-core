@@ -304,7 +304,11 @@ class LlmClient:
             deadline_s=resolved_deadline_s,
             clock=self._clock,
         )
-
+        op.set_request_metadata(
+            prompt_chars=len(prompt),
+            prompt_bytes=len(prompt.encode("utf-8")),
+            effort=effort,
+        )
         messages = _build_messages(prompt, images)
         extra_body: dict[str, Any] = {"provider": dict(BYOK_PROVIDER)}
         if effort is not None:

@@ -84,6 +84,11 @@ class RouterAttemptEvent:
     route_change_reason: str | None = None
     prompt_tokens: int | None = None
     output_tokens: int | None = None
+    prompt_chars: int | None = None
+    prompt_bytes: int | None = None
+    effort: str | None = None
+    transcript_representation: str | None = None
+    representation_fingerprint: str | None = None
     has_usage: bool = False
     result_accepted: bool | None = None
     indeterminate: bool = False
@@ -105,6 +110,11 @@ class RouterAttemptEvent:
             "route_change_reason": self.route_change_reason,
             "prompt_tokens": self.prompt_tokens,
             "output_tokens": self.output_tokens,
+            "prompt_chars": self.prompt_chars,
+            "prompt_bytes": self.prompt_bytes,
+            "effort": self.effort,
+            "transcript_representation": self.transcript_representation,
+            "representation_fingerprint": self.representation_fingerprint,
             "has_usage": self.has_usage,
             "result_accepted": self.result_accepted,
             "indeterminate": self.indeterminate,
@@ -121,6 +131,11 @@ class StageAttemptSummary:
     indeterminate_attempts: int = 0
     prompt_tokens: int = 0
     output_tokens: int = 0
+    sent_prompt_chars: int = 0
+    sent_prompt_bytes: int = 0
+    transcript_representations: tuple[str, ...] = ()
+    representation_fingerprints: tuple[str, ...] = ()
+    models_and_efforts: tuple[tuple[str, str | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -134,6 +149,11 @@ class TaskAttemptSummary:
     indeterminate_attempts: int = 0
     prompt_tokens: int = 0
     output_tokens: int = 0
+    sent_prompt_chars: int = 0
+    sent_prompt_bytes: int = 0
+    transcript_representations: tuple[str, ...] = ()
+    representation_fingerprints: tuple[str, ...] = ()
+    models_and_efforts: tuple[tuple[str, str | None], ...] = ()
     by_stage: dict[str, StageAttemptSummary] = field(default_factory=dict)
 
 
@@ -211,9 +231,9 @@ class RouterTelemetryRegistry:
 
     def summary_for(self, task_id: str) -> TaskAttemptSummary:
         events = self._events_by_task.get(task_id, ())
-        stage_acc: dict[str, dict[str, int]] = {}
+        stage_acc: dict[str, dict[str, Any]] = {}
 
-        def _stage(stage_name: str) -> dict[str, int]:
+        def _stage(stage_name: str) -> dict[str, Any]:
             return stage_acc.setdefault(
                 stage_name,
                 {
@@ -225,15 +245,28 @@ class RouterTelemetryRegistry:
                     "indeterminate_attempts": 0,
                     "prompt_tokens": 0,
                     "output_tokens": 0,
+                    "sent_prompt_chars": 0,
+                    "sent_prompt_bytes": 0,
+                    "transcript_representations": set(),
+                    "representation_fingerprints": set(),
+                    "models_and_efforts": set(),
                 },
             )
 
         for ev in events:
             st = _stage(ev.stage)
+            if ev.transcript_representation:
+                st["transcript_representations"].add(ev.transcript_representation)
+            if ev.representation_fingerprint:
+                st["representation_fingerprints"].add(ev.representation_fingerprint)
             if ev.event_type == "operation_started":
                 st["logical_operations"] += 1
             elif ev.event_type == "router_http_attempt":
                 st["router_http_attempts"] += 1
+                st["sent_prompt_chars"] += int(ev.prompt_chars or 0)
+                st["sent_prompt_bytes"] += int(ev.prompt_bytes or 0)
+                if ev.model:
+                    st["models_and_efforts"].add((ev.model, ev.effort))
             elif ev.event_type == "response_with_usage":
                 st["responses_with_usage"] += 1
                 st["prompt_tokens"] += int(ev.prompt_tokens or 0)
@@ -245,7 +278,32 @@ class RouterTelemetryRegistry:
             elif ev.event_type == "attempt_indeterminate":
                 st["indeterminate_attempts"] += 1
 
-        by_stage = {name: StageAttemptSummary(**vals) for name, vals in stage_acc.items()}
+        by_stage = {
+            name: StageAttemptSummary(
+                logical_operations=vals["logical_operations"],
+                router_http_attempts=vals["router_http_attempts"],
+                responses_with_usage=vals["responses_with_usage"],
+                accepted_results=vals["accepted_results"],
+                rejected_results=vals["rejected_results"],
+                indeterminate_attempts=vals["indeterminate_attempts"],
+                prompt_tokens=vals["prompt_tokens"],
+                output_tokens=vals["output_tokens"],
+                sent_prompt_chars=vals["sent_prompt_chars"],
+                sent_prompt_bytes=vals["sent_prompt_bytes"],
+                transcript_representations=tuple(sorted(vals["transcript_representations"])),
+                representation_fingerprints=tuple(sorted(vals["representation_fingerprints"])),
+                models_and_efforts=tuple(
+                    sorted(vals["models_and_efforts"], key=lambda item: (item[0], item[1] or ""))
+                ),
+            )
+            for name, vals in stage_acc.items()
+        }
+        all_reps = sorted({rep for s in by_stage.values() for rep in s.transcript_representations})
+        all_fps = sorted({fp for s in by_stage.values() for fp in s.representation_fingerprints})
+        all_me = sorted(
+            {pair for s in by_stage.values() for pair in s.models_and_efforts},
+            key=lambda item: (item[0], item[1] or ""),
+        )
         return TaskAttemptSummary(
             task_id=task_id,
             logical_operations=sum(s.logical_operations for s in by_stage.values()),
@@ -256,6 +314,11 @@ class RouterTelemetryRegistry:
             indeterminate_attempts=sum(s.indeterminate_attempts for s in by_stage.values()),
             prompt_tokens=sum(s.prompt_tokens for s in by_stage.values()),
             output_tokens=sum(s.output_tokens for s in by_stage.values()),
+            sent_prompt_chars=sum(s.sent_prompt_chars for s in by_stage.values()),
+            sent_prompt_bytes=sum(s.sent_prompt_bytes for s in by_stage.values()),
+            transcript_representations=tuple(all_reps),
+            representation_fingerprints=tuple(all_fps),
+            models_and_efforts=tuple(all_me),
             by_stage=by_stage,
         )
 
@@ -368,12 +431,23 @@ class ActiveOperation:
         wall_clock: Callable[[], float] | None = None,
         operation_id: str | None = None,
         optional: bool = False,
+        transcript_representation: str | None = None,
+        representation_fingerprint: str | None = None,
     ) -> None:
         self.operation_id = operation_id or uuid4().hex[:16]
         self.task_id = task_id if task_id is not None else _current_task_id.get()
         self.stage = _safe_token(stage)
         self.work_unit = _safe_token(work_unit)
         self.optional = optional
+        self.transcript_representation = (
+            _safe_token(transcript_representation) if transcript_representation else None
+        )
+        self.representation_fingerprint = (
+            _safe_token(representation_fingerprint) if representation_fingerprint else None
+        )
+        self.prompt_chars: int | None = None
+        self.prompt_bytes: int | None = None
+        self.effort: str | None = None
         self._sink = sink
         self._clock = clock or time.monotonic
         self._wall_clock = wall_clock or time.time
@@ -443,6 +517,20 @@ class ActiveOperation:
 
     def consume_schema_repair(self) -> None:
         self.schema_repairs_used += 1
+
+    def set_request_metadata(
+        self,
+        *,
+        prompt_chars: int | None = None,
+        prompt_bytes: int | None = None,
+        effort: str | None = None,
+    ) -> None:
+        if prompt_chars is not None:
+            self.prompt_chars = int(prompt_chars)
+        if prompt_bytes is not None:
+            self.prompt_bytes = int(prompt_bytes)
+        if effort is not None:
+            self.effort = _safe_token(effort)
 
     def resolve_sink(
         self, fallback: RouterTelemetrySink | None = None
@@ -514,6 +602,11 @@ class ActiveOperation:
                 duration_ms=duration_ms,
                 outcome=self.last_outcome,
                 route_change_reason=reason,
+                prompt_chars=self.prompt_chars,
+                prompt_bytes=self.prompt_bytes,
+                effort=self.effort,
+                transcript_representation=self.transcript_representation,
+                representation_fingerprint=self.representation_fingerprint,
                 indeterminate=indeterminate,
             ),
             fallback_sink=fallback_sink,
@@ -535,6 +628,11 @@ class ActiveOperation:
                     duration_ms=duration_ms,
                     outcome=self.last_outcome,
                     route_change_reason=reason,
+                    prompt_chars=self.prompt_chars,
+                    prompt_bytes=self.prompt_bytes,
+                    effort=self.effort,
+                    transcript_representation=self.transcript_representation,
+                    representation_fingerprint=self.representation_fingerprint,
                     indeterminate=True,
                 ),
                 fallback_sink=fallback_sink,
@@ -599,6 +697,9 @@ class ActiveOperation:
                 outcome="ok",
                 prompt_tokens=int(prompt_tokens),
                 output_tokens=int(output_tokens),
+                effort=self.effort,
+                transcript_representation=self.transcript_representation,
+                representation_fingerprint=self.representation_fingerprint,
                 has_usage=True,
             ),
             fallback_sink=fallback_sink,
@@ -678,6 +779,8 @@ def llm_operation(
     clock: Callable[[], float] | None = None,
     wall_clock: Callable[[], float] | None = None,
     optional: bool = False,
+    transcript_representation: str | None = None,
+    representation_fingerprint: str | None = None,
 ) -> Iterator[ActiveOperation]:
     """Контекст одной логической LLM-операции (собирает попытки, usage и исход)."""
     op = ActiveOperation(
@@ -687,6 +790,8 @@ def llm_operation(
         clock=clock,
         wall_clock=wall_clock,
         optional=optional,
+        transcript_representation=transcript_representation,
+        representation_fingerprint=representation_fingerprint,
     )
     token = _current_operation.set(op)
     op.emit(
@@ -698,6 +803,8 @@ def llm_operation(
             work_unit=op.work_unit,
             timestamp=op._wall_clock(),
             outcome="started",
+            transcript_representation=op.transcript_representation,
+            representation_fingerprint=op.representation_fingerprint,
         )
     )
     failed = False
@@ -742,6 +849,11 @@ def llm_operation(
                 http_attempt=op.http_attempt,
                 duration_ms=duration_ms,
                 outcome=final_outcome,
+                prompt_chars=op.prompt_chars,
+                prompt_bytes=op.prompt_bytes,
+                effort=op.effort,
+                transcript_representation=op.transcript_representation,
+                representation_fingerprint=op.representation_fingerprint,
                 has_usage=op.has_response_with_usage,
                 result_accepted=True if op.accepted else (False if op.rejected else None),
             )
@@ -946,3 +1058,166 @@ def build_openrouter_http_client(
                 wall_clock=wall_clock,
             )
     return client
+
+
+@dataclass(frozen=True)
+class SentTextComparison:
+    """Сравнение фактически отправленного объёма текста (символы и UTF-8 байты)."""
+
+    baseline_chars: int
+    candidate_chars: int
+    saved_chars: int
+    saved_chars_pct: float
+    baseline_bytes: int
+    candidate_bytes: int
+    saved_bytes: int
+    saved_bytes_pct: float
+
+
+@dataclass(frozen=True)
+class TokenUsageComparison:
+    """Сравнение измеренных входных токенов из usage (отдельно от объёма текста)."""
+
+    baseline_tokens: int
+    candidate_tokens: int
+    saved_tokens: int
+    saved_tokens_pct: float
+    is_live_measurement: bool
+
+
+@dataclass(frozen=True)
+class StageRepresentationComparison:
+    stage: str
+    same_model_and_effort: bool
+    sent_text: SentTextComparison
+    measured_prompt_tokens: TokenUsageComparison | None
+
+
+@dataclass(frozen=True)
+class RepresentationComparison:
+    """Сравнение исходного и компактного прогона при одной модели и effort."""
+
+    baseline_task_id: str
+    candidate_task_id: str
+    baseline_representations: tuple[str, ...]
+    candidate_representations: tuple[str, ...]
+    baseline_fingerprints: tuple[str, ...]
+    candidate_fingerprints: tuple[str, ...]
+    same_model_and_effort: bool
+    sent_text: SentTextComparison
+    measured_prompt_tokens: TokenUsageComparison | None
+    real_token_savings_verified: bool
+    by_stage: dict[str, StageRepresentationComparison]
+
+
+def _pct_saved(baseline: int, candidate: int) -> float:
+    if baseline <= 0:
+        return 0.0
+    return round(((baseline - candidate) / baseline) * 100.0, 2)
+
+
+def _compare_sent_text(
+    base_chars: int,
+    cand_chars: int,
+    base_bytes: int,
+    cand_bytes: int,
+) -> SentTextComparison:
+    return SentTextComparison(
+        baseline_chars=base_chars,
+        candidate_chars=cand_chars,
+        saved_chars=base_chars - cand_chars,
+        saved_chars_pct=_pct_saved(base_chars, cand_chars),
+        baseline_bytes=base_bytes,
+        candidate_bytes=cand_bytes,
+        saved_bytes=base_bytes - cand_bytes,
+        saved_bytes_pct=_pct_saved(base_bytes, cand_bytes),
+    )
+
+
+def _compare_tokens(
+    base_responses: int,
+    cand_responses: int,
+    base_tokens: int,
+    cand_tokens: int,
+    *,
+    is_live_measurement: bool,
+) -> TokenUsageComparison | None:
+    if base_responses <= 0 or cand_responses <= 0:
+        return None
+    return TokenUsageComparison(
+        baseline_tokens=base_tokens,
+        candidate_tokens=cand_tokens,
+        saved_tokens=base_tokens - cand_tokens,
+        saved_tokens_pct=_pct_saved(base_tokens, cand_tokens),
+        is_live_measurement=is_live_measurement,
+    )
+
+
+def compare_representation_runs(
+    baseline: TaskAttemptSummary,
+    candidate: TaskAttemptSummary,
+    *,
+    is_live_measurement: bool = False,
+) -> RepresentationComparison:
+    """Сравнить исходный и компактный прогон раздельно по тексту и измеренным токенам.
+
+    По умолчанию `is_live_measurement=False`: синтетические/тестовые ответы с mock-usage
+    никогда не засчитываются как подтверждённая реальная экономия токенов.
+    """
+    same_model_and_effort = bool(baseline.models_and_efforts) and (
+        baseline.models_and_efforts == candidate.models_and_efforts
+    )
+    sent_text = _compare_sent_text(
+        baseline.sent_prompt_chars,
+        candidate.sent_prompt_chars,
+        baseline.sent_prompt_bytes,
+        candidate.sent_prompt_bytes,
+    )
+    measured_tokens = _compare_tokens(
+        baseline.responses_with_usage,
+        candidate.responses_with_usage,
+        baseline.prompt_tokens,
+        candidate.prompt_tokens,
+        is_live_measurement=is_live_measurement,
+    )
+    all_stages = sorted(set(baseline.by_stage) | set(candidate.by_stage))
+    by_stage: dict[str, StageRepresentationComparison] = {}
+    for stage_name in all_stages:
+        base_st = baseline.by_stage.get(stage_name, StageAttemptSummary())
+        cand_st = candidate.by_stage.get(stage_name, StageAttemptSummary())
+        by_stage[stage_name] = StageRepresentationComparison(
+            stage=stage_name,
+            same_model_and_effort=bool(base_st.models_and_efforts)
+            and (base_st.models_and_efforts == cand_st.models_and_efforts),
+            sent_text=_compare_sent_text(
+                base_st.sent_prompt_chars,
+                cand_st.sent_prompt_chars,
+                base_st.sent_prompt_bytes,
+                cand_st.sent_prompt_bytes,
+            ),
+            measured_prompt_tokens=_compare_tokens(
+                base_st.responses_with_usage,
+                cand_st.responses_with_usage,
+                base_st.prompt_tokens,
+                cand_st.prompt_tokens,
+                is_live_measurement=is_live_measurement,
+            ),
+        )
+    real_verified = (
+        measured_tokens is not None
+        and measured_tokens.is_live_measurement
+        and same_model_and_effort
+    )
+    return RepresentationComparison(
+        baseline_task_id=baseline.task_id,
+        candidate_task_id=candidate.task_id,
+        baseline_representations=baseline.transcript_representations,
+        candidate_representations=candidate.transcript_representations,
+        baseline_fingerprints=baseline.representation_fingerprints,
+        candidate_fingerprints=candidate.representation_fingerprints,
+        same_model_and_effort=same_model_and_effort,
+        sent_text=sent_text,
+        measured_prompt_tokens=measured_tokens,
+        real_token_savings_verified=real_verified,
+        by_stage=by_stage,
+    )

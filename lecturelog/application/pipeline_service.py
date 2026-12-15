@@ -521,6 +521,11 @@ class PipelineService:
             # structure.json — нейтральное дерево с РЕАЛЬНЫМИ ключами MinIO.
             # Кладём в output_root, чтобы он попал и в пофайловую заливку, и в
             # автономный локальный zip.
+            structure_metadata = (
+                {"transcript_representation": structurize_result.representation.to_dict()}
+                if structurize_result.representation is not None
+                else None
+            )
             structure = build_structure(
                 topics=topics,
                 media_targets=export_result.media_targets,
@@ -528,6 +533,7 @@ class PipelineService:
                 output_root=output_root,
                 task_id=task.task_id,
                 media_kind=media_kind,
+                metadata=structure_metadata,
             )
             (output_root / "structure.json").write_text(
                 json.dumps(structure, ensure_ascii=False, indent=2), encoding="utf-8"

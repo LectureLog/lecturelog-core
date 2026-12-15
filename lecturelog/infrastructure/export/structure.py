@@ -31,6 +31,7 @@ def build_structure(
     output_root: Path,
     task_id: str,
     media_kind: str,
+    metadata: dict[str, object] | None = None,
 ) -> dict:
     """Сериализовать домен Topic/Section в нейтральное дерево structure.json.
 
@@ -93,7 +94,10 @@ def build_structure(
 
         sections_tree.append({"title": topic.title, "subtopics": subtopics})
 
-    return {
+    result: dict = {
         "source": {"title": None, "kind": media_kind, "duration": duration},
         "sections": sections_tree,
     }
+    if metadata is not None:
+        result["metadata"] = metadata
+    return result
