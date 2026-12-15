@@ -61,11 +61,25 @@ class TaskRow(Base):
     )
     attempt_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Поля ожидания сброса дневной квоты RPD (добавочная миграция 0012).
+    defer_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    deferred_quota_scope: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    defer_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    first_deferred_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    wait_deadline_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
-    __table_args__ = (Index("ix_tasks_status_lease_expires_at", "status", "lease_expires_at"),)
+    __table_args__ = (
+        Index("ix_tasks_status_lease_expires_at", "status", "lease_expires_at"),
+        Index("ix_tasks_status_next_retry_at", "status", "next_retry_at"),
+    )
 
 
 class YoutubeCookieRow(Base):
@@ -198,6 +212,12 @@ def task_to_row(task: Task) -> TaskRow:
         lease_expires_at=_as_utc(task.lease_expires_at),
         attempt_count=task.attempt_count,
         deadline_at=_as_utc(task.deadline_at),
+        defer_reason=task.defer_reason,
+        deferred_quota_scope=task.deferred_quota_scope,
+        next_retry_at=_as_utc(task.next_retry_at),
+        defer_count=task.defer_count,
+        first_deferred_at=_as_utc(task.first_deferred_at),
+        wait_deadline_at=_as_utc(task.wait_deadline_at),
         deleted_at=_as_utc(task.deleted_at),
         created_at=_as_utc(task.created_at) or datetime.now(tz=UTC),
         updated_at=_as_utc(task.updated_at) or datetime.now(tz=UTC),
@@ -223,6 +243,12 @@ def row_to_task(row: TaskRow) -> Task:
         lease_expires_at=_as_utc(row.lease_expires_at),
         attempt_count=row.attempt_count or 0,
         deadline_at=_as_utc(row.deadline_at),
+        defer_reason=row.defer_reason,
+        deferred_quota_scope=row.deferred_quota_scope,
+        next_retry_at=_as_utc(row.next_retry_at),
+        defer_count=row.defer_count or 0,
+        first_deferred_at=_as_utc(row.first_deferred_at),
+        wait_deadline_at=_as_utc(row.wait_deadline_at),
         deleted_at=_as_utc(row.deleted_at),
         created_at=_as_utc(row.created_at) or datetime.now(tz=UTC),
         updated_at=_as_utc(row.updated_at) or datetime.now(tz=UTC),

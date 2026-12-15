@@ -51,6 +51,7 @@ class ParsedRateLimit:
     provider_name: str | None = None
     is_byok: bool | None = None
     previous_errors: tuple[PreviousErrorSignal, ...] = ()
+    is_zero_limit: bool = False
 
 
 def _maybe_parse_json(value: Any) -> Any:
@@ -323,6 +324,11 @@ def parse_rate_limit_error(
                 )
             )
 
+    rpd_viols = [v for v in violations if v.kind == "rpd"]
+    is_zero_limit = bool(rpd_viols) and all(
+        v.quota_value is not None and v.quota_value.strip() == "0" for v in rpd_viols
+    )
+
     return ParsedRateLimit(
         kind=kind,
         ttl_seconds=ttl,
@@ -332,4 +338,5 @@ def parse_rate_limit_error(
         provider_name=provider_name,
         is_byok=is_byok,
         previous_errors=tuple(previous_signals),
+        is_zero_limit=is_zero_limit,
     )

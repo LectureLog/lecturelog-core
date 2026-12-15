@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 from lecturelog.domain.enums import ErrorCode, PipelineStage, TaskStatus
 from lecturelog.domain.models import Task
 from lecturelog.infrastructure.persistence.orm import row_to_task, task_to_row
@@ -69,3 +71,30 @@ def test_round_trip_preserves_error_code():
 def test_round_trip_error_code_none():
     restored = row_to_task(task_to_row(Task(task_id="n", source_kind="audio")))
     assert restored.error_code is None
+
+
+def test_round_trip_preserves_quota_defer_fields():
+    t0 = datetime(2026, 12, 15, 14, 0, tzinfo=UTC)
+    retry_at = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
+    deadline_at = datetime(2026, 12, 17, 14, 0, tzinfo=UTC)
+    task = Task(
+        task_id="wq",
+        source_kind="audio",
+        status=TaskStatus.WAITING_QUOTA,
+        stage=PipelineStage.STRUCTURIZE,
+        progress_pct=55,
+        defer_reason="rpd_exhausted",
+        deferred_quota_scope="default::gemini-3.6-flash",
+        next_retry_at=retry_at,
+        defer_count=2,
+        first_deferred_at=t0,
+        wait_deadline_at=deadline_at,
+    )
+    restored = row_to_task(task_to_row(task))
+    assert restored.status is TaskStatus.WAITING_QUOTA
+    assert restored.defer_reason == "rpd_exhausted"
+    assert restored.deferred_quota_scope == "default::gemini-3.6-flash"
+    assert restored.next_retry_at == retry_at
+    assert restored.defer_count == 2
+    assert restored.first_deferred_at == t0
+    assert restored.wait_deadline_at == deadline_at

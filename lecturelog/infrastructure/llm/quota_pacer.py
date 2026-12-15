@@ -408,6 +408,7 @@ class GlobalQuotaPacer:
         blocks: list[CooldownBlock] = []
         block_meta: dict[str, tuple[str, str, QuotaDecision | None]] = {}
         oversized_blocks: list[tuple[CooldownBlock, QuotaDecision]] = []
+        zero_limit_blocks: list[tuple[CooldownBlock, QuotaDecision | None]] = []
         probe_events: list[asyncio.Event] = []
         non_block_waits: list[tuple[str, float]] = []
         saw_global_full = False
@@ -421,6 +422,20 @@ class GlobalQuotaPacer:
                 project_group=waiter.project_group,
             )
             self._diagnose_unconfigured_scope(scope, model=model, waiter=waiter)
+
+            if self._policy.effective_rpd(scope) == 0:
+                zero_limit_blocks.append(
+                    (
+                        CooldownBlock(
+                            model=model,
+                            kind="rpd_zero_limit",
+                            blocked_until=now_dt.timestamp(),
+                            remaining_seconds=0.0,
+                        ),
+                        None,
+                    )
+                )
+                continue
 
             if type(self._cooldown).acquire is not ModelCooldown.acquire:
                 picked_model, is_probe = await self._cooldown.acquire([model]), False
@@ -531,6 +546,20 @@ class GlobalQuotaPacer:
             if is_probe:
                 self._cooldown.release_probe_nowait(picked_model)
 
+            if decision.reason == "rpd_zero_limit":
+                zero_limit_blocks.append(
+                    (
+                        CooldownBlock(
+                            model=picked_model,
+                            kind="rpd_zero_limit",
+                            blocked_until=now_dt.timestamp(),
+                            remaining_seconds=0.0,
+                        ),
+                        decision,
+                    )
+                )
+                continue
+
             if decision.reason == "tpm_oversized":
                 oversized_blocks.append(
                     (
@@ -607,7 +636,39 @@ class GlobalQuotaPacer:
             return "resolved"
 
         if (
-            len(blocks) + len(oversized_blocks) == len(ordered)
+            len(zero_limit_blocks) + len(oversized_blocks) == len(ordered)
+            and zero_limit_blocks
+            and not blocks
+            and not probe_events
+            and not non_block_waits
+        ):
+            first_block, first_dec = zero_limit_blocks[0]
+            first_scope = self._policy.resolve_scope(
+                first_block.model,
+                key_id=waiter.key_id,
+                project_group=waiter.project_group,
+            ).key
+            wait_ms = round(max(0.0, (now_mono - waiter.enqueued_monotonic) * 1000.0), 3)
+            self._remove_waiter_locked(waiter)
+            waiter.result = QuotaAcquireBlocked(
+                block=first_block,
+                unknown_probes_exhausted=False,
+                wait_ms=wait_ms,
+                queue_depth=waiter.observed_queue_depth,
+                active_inflight=last_global_inflight,
+                reason="rpd_zero_limit",
+                estimated_input_tokens=waiter.estimated_input_tokens,
+                effective_tpm=first_dec.effective_tpm if first_dec is not None else None,
+                daily_requests_used=first_dec.daily_requests_used if first_dec is not None else 0,
+                daily_requests_limit=0,
+                quota_source="local_forecast",
+                quota_scope=first_scope,
+            )
+            waiter.ready_event.set()
+            return "resolved"
+
+        if (
+            len(blocks) + len(oversized_blocks) + len(zero_limit_blocks) == len(ordered)
             and blocks
             and not probe_events
             and not non_block_waits

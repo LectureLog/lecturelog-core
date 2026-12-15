@@ -36,6 +36,7 @@ def test_migration_creates_columns_matching_orm(tmp_path, monkeypatch):
         assert orm_indexes <= db_indexes, table_name
 
     assert "ix_tasks_status_lease_expires_at" in {idx.name for idx in TaskRow.__table__.indexes}
+    assert "ix_tasks_status_next_retry_at" in {idx.name for idx in TaskRow.__table__.indexes}
     assert "ix_quota_permits_scope_acquired_at" in {
         idx.name for idx in QuotaPermitRow.__table__.indexes
     }

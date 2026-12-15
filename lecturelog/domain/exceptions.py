@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
 
 
@@ -82,6 +83,31 @@ class LlmOutputError(DomainError):
         self.reason = reason
 
 
+class TaskDeferredForQuota(DomainError):
+    """Внутренний сигнал атомарного перевода задачи в ожидание сброса дневной квоты (RPD)."""
+
+    def __init__(
+        self,
+        task_id: str,
+        *,
+        reason: str,
+        quota_scope: str | None = None,
+        next_retry_at: datetime | None = None,
+        defer_count: int = 0,
+        wait_deadline_at: datetime | None = None,
+    ):
+        super().__init__(
+            f"Задача {task_id} отложена до сброса квоты "
+            f"(reason={reason}, scope={quota_scope}, next_retry_at={next_retry_at})"
+        )
+        self.task_id = task_id
+        self.reason = reason
+        self.quota_scope = quota_scope
+        self.next_retry_at = next_retry_at
+        self.defer_count = defer_count
+        self.wait_deadline_at = wait_deadline_at
+
+
 class LlmCallError(RuntimeError):
     """Типизированный отказ вызова LLM с явной причиной для вызывающей стадии."""
 
@@ -94,8 +120,10 @@ class LlmCallError(RuntimeError):
         indeterminate: bool = False,
         tried_models: tuple[str, ...] = (),
         quota_kind: str | None = None,
+        quota_scope: str | None = None,
         next_available_at: float | None = None,
         retry_after_s: float | None = None,
+        rpd_deferrable: bool = False,
     ):
         super().__init__(detail)
         self.detail = detail
@@ -104,8 +132,10 @@ class LlmCallError(RuntimeError):
         self.indeterminate = indeterminate
         self.tried_models = tried_models
         self.quota_kind = quota_kind
+        self.quota_scope = quota_scope
         self.next_available_at = next_available_at
         self.retry_after_s = retry_after_s
+        self.rpd_deferrable = rpd_deferrable
 
 
 class MediaIngestReason(StrEnum):

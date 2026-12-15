@@ -10,6 +10,7 @@ def test_pipeline_stage_values_are_lowercase_strings():
 def test_task_status_lifecycle_members_exist():
     assert TaskStatus.PENDING.value == "pending"
     assert TaskStatus.PROCESSING.value == "processing"
+    assert TaskStatus.WAITING_QUOTA.value == "waiting_quota"
     assert TaskStatus.DONE.value == "done"
     assert TaskStatus.FAILED.value == "failed"
     assert TaskStatus.INTERRUPTED.value == "interrupted"

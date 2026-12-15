@@ -85,7 +85,10 @@ def classify_error(exc: BaseException) -> ErrorCode:
             return ErrorCode.BAD_INPUT
         return ErrorCode.INTERNAL
     if isinstance(exc, LlmCallError):
-        if exc.outcome == "auth_error" or exc.quota_kind == "byok_auth":
+        if exc.outcome in ("auth_error", "rpd_zero_limit") or exc.quota_kind in (
+            "byok_auth",
+            "rpd_zero_limit",
+        ):
             return ErrorCode.INTERNAL
         if exc.outcome in ("rate_limit", "quota_blocked", "upstream_unavailable"):
             return ErrorCode.RATE_LIMIT

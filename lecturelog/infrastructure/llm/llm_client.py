@@ -301,6 +301,10 @@ class LlmClient:
             return None
         seen_scopes: set[str] = set()
         earliest_next_at: datetime | None = None
+        earliest_scope_key: str | None = None
+        first_scope_key: str | None = None
+        any_deferrable = False
+        all_zero_limit = True
         for model in safe_models:
             scope = self._pacer.policy.resolve_scope(
                 model,
@@ -310,6 +314,8 @@ class LlmClient:
             if scope.key in seen_scopes:
                 continue
             seen_scopes.add(scope.key)
+            if first_scope_key is None:
+                first_scope_key = scope.key
             decision = await self._pacer.reserve_task_budget(
                 task_id=task_id,
                 model=model,
@@ -320,10 +326,28 @@ class LlmClient:
             )
             if decision.granted:
                 return decision
+            if decision.reason == "rpd_zero_limit":
+                continue
+            all_zero_limit = False
+            any_deferrable = True
             if decision.next_available_at is not None and (
                 earliest_next_at is None or decision.next_available_at < earliest_next_at
             ):
                 earliest_next_at = decision.next_available_at
+                earliest_scope_key = scope.key
+        if all_zero_limit and not any_deferrable:
+            raise LlmCallError(
+                f"Нулевой суточный лимит RPD для задачи {task_id} "
+                f"(модели: {', '.join(safe_models)}); откладывание невозможно",
+                outcome="rpd_zero_limit",
+                attempts_used=0,
+                indeterminate=False,
+                tried_models=tuple(safe_models),
+                quota_kind="rpd_zero_limit",
+                quota_scope=first_scope_key,
+                next_available_at=None,
+                rpd_deferrable=False,
+            )
         next_at_ts = earliest_next_at.timestamp() if earliest_next_at is not None else None
         next_iso = _format_utc_iso(next_at_ts) if next_at_ts is not None else "unknown"
         raise LlmCallError(
@@ -335,7 +359,9 @@ class LlmClient:
             indeterminate=False,
             tried_models=tuple(safe_models),
             quota_kind="rpd_exhausted",
+            quota_scope=earliest_scope_key or first_scope_key,
             next_available_at=next_at_ts,
+            rpd_deferrable=True,
         )
 
     async def release_task_reservation(
@@ -477,9 +503,14 @@ class LlmClient:
         last_outcome = "budget_exhausted"
         last_indeterminate = False
         last_quota_kind: str | None = None
+        last_quota_scope: str | None = None
         last_next_available_at: float | None = None
         last_retry_after_s: float | None = None
         blocked_info: CooldownBlock | None = None
+        blocked_scope: str | None = None
+        blocked_daily_limit: int | None = None
+        rpd_blocked_models: dict[str, tuple[str | None, float]] = {}
+        zero_limit_models: set[str] = set()
         tried: list[str] = []
         deadline_expired = False
         preferred_model: str | None = None
@@ -595,6 +626,31 @@ class LlmClient:
                 if isinstance(pacer_res, QuotaAcquireBlocked):
                     block = pacer_res.block
                     blocked_info = block
+                    blocked_scope = pacer_res.quota_scope
+                    blocked_daily_limit = pacer_res.daily_requests_limit
+                    if pacer_res.reason == "rpd_zero_limit":
+                        op.record_quota_cooldown(
+                            model=block.model,
+                            quota_kind="rpd_zero_limit",
+                            retry_after_s=0.0,
+                            outcome="rpd_zero_limit",
+                            quota_scope=pacer_res.quota_scope,
+                            quota_source="local_forecast",
+                            daily_requests_used=pacer_res.daily_requests_used,
+                            daily_requests_limit=0,
+                            fallback_sink=self._telemetry,
+                        )
+                        raise LlmCallError(
+                            f"Нулевой суточный лимит RPD для всех допустимых моделей "
+                            f"({', '.join(safe_models)}); откладывание невозможно",
+                            outcome="rpd_zero_limit",
+                            attempts_used=op.attempts_used,
+                            indeterminate=False,
+                            tried_models=tuple(tried),
+                            quota_kind="rpd_zero_limit",
+                            quota_scope=pacer_res.quota_scope,
+                            rpd_deferrable=False,
+                        )
                     if pacer_res.reason == "tpm_oversized":
                         op.record_quota_cooldown(
                             model=block.model,
@@ -847,70 +903,110 @@ class LlmClient:
                         seconds_to_midnight=self._cooldown.seconds_to_midnight(),
                         now=self._cooldown.now(),
                     )
-                    effective_ttl = await self._cooldown.mark_rate_limited(
-                        model, parsed.ttl_seconds, kind=parsed.kind
-                    )
-                    probe_settled = True
-                    next_at = self._cooldown.now() + effective_ttl
-                    if self._pacer is not None:
-                        await self._pacer.record_block(
-                            model=model,
-                            blocked_until=next_at,
-                            kind=parsed.kind,
+                    scope_key = (
+                        self._pacer.policy.resolve_scope(
+                            model,
                             key_id=self._quota_key_id,
                             project_group=self._quota_project_group,
-                        )
-                    last_quota_kind = parsed.kind
-                    last_retry_after_s = effective_ttl
-                    last_next_available_at = next_at
-                    op.record_quota_cooldown(
-                        model=model,
-                        quota_kind=parsed.kind,
-                        retry_after_s=effective_ttl,
-                        next_available_at=next_at,
-                        outcome="rate_limited",
-                        quota_source="provider",
-                        fallback_sink=self._telemetry,
+                        ).key
+                        if self._pacer is not None
+                        else f"{self._quota_project_group or 'default'}::{model}"
                     )
-                    prev_rpd = [p for p in parsed.previous_errors if p.kind == "rpd"]
-                    if prev_rpd and parsed.kind != "rpd":
-                        max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
-                        rpd_ttl = await self._cooldown.mark_rate_limited(
-                            model, max_rpd_ttl, kind="rpd"
-                        )
-                        rpd_until = self._cooldown.now() + rpd_ttl
-                        if self._pacer is not None:
-                            await self._pacer.record_block(
-                                model=model,
-                                blocked_until=rpd_until,
-                                kind="rpd",
-                                key_id=self._quota_key_id,
-                                project_group=self._quota_project_group,
-                            )
-                        last_quota_kind = "rpd"
-                        last_retry_after_s = rpd_ttl
-                        last_next_available_at = rpd_until
+                    if parsed.is_zero_limit:
+                        probe_settled = True
+                        zero_limit_models.add(model)
+                        local_excluded.add(model)
+                        last_quota_kind = "rpd_zero_limit"
+                        last_quota_scope = scope_key
+                        last_outcome = "rpd_zero_limit"
+                        last_reason = "429/RPD_ZERO_LIMIT"
+                        last_next_available_at = None
+                        last_retry_after_s = None
                         op.record_quota_cooldown(
                             model=model,
-                            quota_kind="rpd",
-                            retry_after_s=rpd_ttl,
-                            next_available_at=rpd_until,
-                            outcome="rate_limit_previous_rpd",
+                            quota_kind="rpd_zero_limit",
+                            retry_after_s=0.0,
+                            outcome="rpd_zero_limit",
+                            quota_scope=scope_key,
                             quota_source="provider",
                             fallback_sink=self._telemetry,
                         )
-                    logger.warning(
-                        "Лимит квоты 429 (%s) для %s: блокировка %.1f с до %s",
-                        last_quota_kind or parsed.kind,
-                        model,
-                        last_retry_after_s if last_retry_after_s is not None else effective_ttl,
-                        _format_utc_iso(
-                            last_next_available_at
-                            if last_next_available_at is not None
-                            else next_at
-                        ),
-                    )
-                    continue
+                        if set(safe_models).issubset(zero_limit_models):
+                            should_break = True
+                        else:
+                            should_retry = True
+                    else:
+                        effective_ttl = await self._cooldown.mark_rate_limited(
+                            model, parsed.ttl_seconds, kind=parsed.kind
+                        )
+                        probe_settled = True
+                        next_at = self._cooldown.now() + effective_ttl
+                        if self._pacer is not None:
+                            await self._pacer.record_block(
+                                model=model,
+                                blocked_until=next_at,
+                                kind=parsed.kind,
+                                key_id=self._quota_key_id,
+                                project_group=self._quota_project_group,
+                            )
+                        last_quota_kind = parsed.kind
+                        last_quota_scope = scope_key
+                        last_retry_after_s = effective_ttl
+                        last_next_available_at = next_at
+                        if parsed.kind == "rpd":
+                            rpd_blocked_models[model] = (scope_key, next_at)
+                        op.record_quota_cooldown(
+                            model=model,
+                            quota_kind=parsed.kind,
+                            retry_after_s=effective_ttl,
+                            next_available_at=next_at,
+                            outcome="rate_limited",
+                            quota_scope=scope_key,
+                            quota_source="provider",
+                            fallback_sink=self._telemetry,
+                        )
+                        prev_rpd = [p for p in parsed.previous_errors if p.kind == "rpd"]
+                        if prev_rpd and parsed.kind != "rpd":
+                            max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
+                            rpd_ttl = await self._cooldown.mark_rate_limited(
+                                model, max_rpd_ttl, kind="rpd"
+                            )
+                            rpd_until = self._cooldown.now() + rpd_ttl
+                            if self._pacer is not None:
+                                await self._pacer.record_block(
+                                    model=model,
+                                    blocked_until=rpd_until,
+                                    kind="rpd",
+                                    key_id=self._quota_key_id,
+                                    project_group=self._quota_project_group,
+                                )
+                            last_quota_kind = "rpd"
+                            last_quota_scope = scope_key
+                            last_retry_after_s = rpd_ttl
+                            last_next_available_at = rpd_until
+                            rpd_blocked_models[model] = (scope_key, rpd_until)
+                            op.record_quota_cooldown(
+                                model=model,
+                                quota_kind="rpd",
+                                retry_after_s=rpd_ttl,
+                                next_available_at=rpd_until,
+                                outcome="rate_limit_previous_rpd",
+                                quota_scope=scope_key,
+                                quota_source="provider",
+                                fallback_sink=self._telemetry,
+                            )
+                        logger.warning(
+                            "Лимит квоты 429 (%s) для %s: блокировка %.1f с до %s",
+                            last_quota_kind or parsed.kind,
+                            model,
+                            last_retry_after_s if last_retry_after_s is not None else effective_ttl,
+                            _format_utc_iso(
+                                last_next_available_at
+                                if last_next_available_at is not None
+                                else next_at
+                            ),
+                        )
+                        continue
                 except openai.AuthenticationError as error:
                     permit_outcome = "auth_error"
                     preferred_model = None
@@ -1323,6 +1419,8 @@ class LlmClient:
             )
             return text
 
+        _rpd_kinds = ("rpd", "rpd_exhausted", "rpd_reserved_for_required")
+
         if last_error is None and (deadline_expired or blocked_info is not None):
             if blocked_info is not None:
                 next_iso = _format_utc_iso(blocked_info.blocked_until)
@@ -1334,6 +1432,20 @@ class LlmClient:
                     "rpd_exhausted",
                     "rpd_reserved_for_required",
                 )
+                resolved_scope = blocked_scope or (
+                    self._pacer.policy.resolve_scope(
+                        blocked_info.model,
+                        key_id=self._quota_key_id,
+                        project_group=self._quota_project_group,
+                    ).key
+                    if self._pacer is not None
+                    else f"{self._quota_project_group or 'default'}::{blocked_info.model}"
+                )
+                is_deferrable = (
+                    priority == "required"
+                    and blocked_info.kind in _rpd_kinds
+                    and blocked_daily_limit != 0
+                )
                 marker = ", 429/RESOURCE_EXHAUSTED" if is_quota else ""
                 raise LlmCallError(
                     f"Все модели заблокированы ({blocked_info.kind}{marker}); "
@@ -1344,8 +1456,10 @@ class LlmClient:
                     indeterminate=False,
                     tried_models=tuple(tried),
                     quota_kind=blocked_info.kind,
+                    quota_scope=resolved_scope,
                     next_available_at=blocked_info.blocked_until,
                     retry_after_s=blocked_info.remaining_seconds,
+                    rpd_deferrable=is_deferrable,
                 )
             raise LlmCallError(
                 f"Истёк срок операции LLM до отправки (использовано попыток: {op.attempts_used})",
@@ -1355,16 +1469,44 @@ class LlmClient:
                 tried_models=tuple(tried),
             )
         final_quota_kind = last_quota_kind
+        final_quota_scope = last_quota_scope
         final_next_available_at = last_next_available_at
         final_retry_after_s = last_retry_after_s
-        if blocked_info is not None and last_outcome != "auth_error":
+        if blocked_info is not None and last_outcome not in ("auth_error", "rpd_zero_limit"):
             final_quota_kind = blocked_info.kind
+            final_quota_scope = blocked_scope or (
+                self._pacer.policy.resolve_scope(
+                    blocked_info.model,
+                    key_id=self._quota_key_id,
+                    project_group=self._quota_project_group,
+                ).key
+                if self._pacer is not None
+                else f"{self._quota_project_group or 'default'}::{blocked_info.model}"
+            )
             final_next_available_at = blocked_info.blocked_until
             final_retry_after_s = blocked_info.remaining_seconds
 
+        all_routes_rpd_blocked = (blocked_info is not None and blocked_info.kind in _rpd_kinds) or (
+            bool(safe_models)
+            and set(safe_models).issubset(rpd_blocked_models.keys())
+            and last_outcome not in ("auth_error", "rpd_zero_limit")
+        )
+        if (
+            blocked_info is None
+            and all_routes_rpd_blocked
+            and rpd_blocked_models
+            and last_outcome not in ("auth_error", "rpd_zero_limit")
+        ):
+            soonest_scope, soonest_ts = min(rpd_blocked_models.values(), key=lambda pair: pair[1])
+            final_quota_kind = final_quota_kind or "rpd"
+            final_quota_scope = soonest_scope or final_quota_scope
+            final_next_available_at = soonest_ts
+
         if last_outcome == "auth_error":
             final_outcome = "auth_error"
-        elif deadline_expired and final_quota_kind in (
+        elif last_outcome == "rpd_zero_limit":
+            final_outcome = "rpd_zero_limit"
+        elif (deadline_expired or all_routes_rpd_blocked) and final_quota_kind in (
             "rpd",
             "rpm",
             "tpm",
@@ -1377,6 +1519,15 @@ class LlmClient:
             final_outcome = "deadline_expired"
         else:
             final_outcome = last_outcome
+
+        is_deferrable = (
+            priority == "required"
+            and all_routes_rpd_blocked
+            and final_outcome not in ("auth_error", "rpd_zero_limit")
+            and last_outcome not in ("auth_error", "rpd_zero_limit")
+            and final_quota_kind in _rpd_kinds
+            and blocked_daily_limit != 0
+        )
 
         quota_suffix = ""
         if final_quota_kind is not None and final_next_available_at is not None:
@@ -1394,6 +1545,8 @@ class LlmClient:
             indeterminate=last_indeterminate,
             tried_models=tuple(tried),
             quota_kind=final_quota_kind,
+            quota_scope=final_quota_scope,
             next_available_at=final_next_available_at,
             retry_after_s=final_retry_after_s,
+            rpd_deferrable=is_deferrable,
         )

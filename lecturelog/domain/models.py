@@ -65,6 +65,13 @@ class Task(BaseModel):
     lease_expires_at: datetime | None = None
     attempt_count: int = 0
     deadline_at: datetime | None = None
+    # Поля долговечного ожидания сброса дневной квоты (RPD).
+    defer_reason: str | None = None
+    deferred_quota_scope: str | None = None
+    next_retry_at: datetime | None = None
+    defer_count: int = 0
+    first_deferred_at: datetime | None = None
+    wait_deadline_at: datetime | None = None
     deleted_at: datetime | None = None
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)

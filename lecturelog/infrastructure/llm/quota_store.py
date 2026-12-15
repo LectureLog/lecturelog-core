@@ -47,6 +47,7 @@ DecisionReason = Literal[
     "tpm_window",
     "tpm_oversized",
     "rpd_exhausted",
+    "rpd_zero_limit",
     "rpd_reserved_for_required",
     "probe_in_progress",
 ]
@@ -424,6 +425,21 @@ class InMemoryQuotaStore:
             effective_rpd = policy.effective_rpd(scope)
             effective_tpm = policy.effective_tpm(scope)
 
+            if effective_rpd is not None and effective_rpd == 0:
+                return QuotaDecision(
+                    granted=False,
+                    wait_seconds=0.0,
+                    reason="rpd_zero_limit",
+                    blocked_kind="rpd_zero_limit",
+                    blocked_until=None,
+                    global_inflight=global_inflight,
+                    scope_inflight=scope_inflight,
+                    estimated_input_tokens=est_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=0,
+                )
+
             active_block = self._active_block_locked(state, current)
             if active_block is not None:
                 blocked_until, blocked_kind = active_block
@@ -494,7 +510,7 @@ class InMemoryQuotaStore:
                 other_reserved = max(0, total_reserved - own_reserved)
                 midnight_utc = next_pacific_midnight_utc(current)
                 midnight_wait = max(0.0, (midnight_utc - current).total_seconds())
-                if effective_rpd == 0 or daily_used + 1 > effective_rpd:
+                if daily_used + 1 > effective_rpd:
                     return QuotaDecision(
                         granted=False,
                         wait_seconds=midnight_wait,
@@ -893,6 +909,19 @@ class InMemoryQuotaStore:
             if state is not None:
                 self._sync_daily_state_locked(state, current, day_key)
 
+            effective_rpd = policy.effective_rpd(scope)
+            if effective_rpd is not None and effective_rpd == 0 and required_requests > 0:
+                return TaskReservationDecision(
+                    granted=False,
+                    task_id=task_id,
+                    scope=scope,
+                    reserved_requests=0,
+                    required_requests=required_requests,
+                    available_requests=0,
+                    reason="rpd_zero_limit",
+                    next_available_at=None,
+                )
+
             active_block = self._active_block_locked(state, current)
             # Кратковременные cooldown (rpm/tpm/unknown/upstream_5xx) отрабатываются в acquire()
             # и не должны ложно отклонять суточный резерв как rpd_exhausted.
@@ -908,7 +937,6 @@ class InMemoryQuotaStore:
                     next_available_at=active_block[0],
                 )
 
-            effective_rpd = policy.effective_rpd(scope)
             if effective_rpd is None:
                 return TaskReservationDecision(
                     granted=True,
@@ -1244,6 +1272,22 @@ class PostgresQuotaStore:
             effective_rpd = policy.effective_rpd(scope)
             effective_tpm = policy.effective_tpm(scope)
 
+            if effective_rpd is not None and effective_rpd == 0:
+                await session.commit()
+                return QuotaDecision(
+                    granted=False,
+                    wait_seconds=0.0,
+                    reason="rpd_zero_limit",
+                    blocked_kind="rpd_zero_limit",
+                    blocked_until=None,
+                    global_inflight=global_inflight,
+                    scope_inflight=scope_inflight,
+                    estimated_input_tokens=estimated_input_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=0,
+                )
+
             active_block = self._active_block_row(state, current)
             if active_block is not None:
                 blocked_until, blocked_kind = active_block
@@ -1327,7 +1371,7 @@ class PostgresQuotaStore:
             if effective_rpd is not None:
                 midnight_utc = next_pacific_midnight_utc(current)
                 midnight_wait = max(0.0, (midnight_utc - current).total_seconds())
-                if effective_rpd == 0 or daily_used + 1 > effective_rpd:
+                if daily_used + 1 > effective_rpd:
                     await session.commit()
                     return QuotaDecision(
                         granted=False,
@@ -1872,6 +1916,19 @@ class PostgresQuotaStore:
                 state = await session.get(QuotaPacingStateRow, scope.key)
                 if state is not None:
                     self._sync_daily_row(state, current, day_key)
+                effective_rpd = policy.effective_rpd(scope)
+                if effective_rpd is not None and effective_rpd == 0 and required_requests > 0:
+                    await session.commit()
+                    return TaskReservationDecision(
+                        granted=False,
+                        task_id=task_id,
+                        scope=scope,
+                        reserved_requests=0,
+                        required_requests=required_requests,
+                        available_requests=0,
+                        reason="rpd_zero_limit",
+                        next_available_at=None,
+                    )
                 active_block = self._active_block_row(state, current)
                 # Кратковременные cooldown (rpm/tpm/unknown/upstream_5xx) отрабатываются в acquire()
                 # и не должны ложно отклонять суточный резерв как rpd_exhausted.
@@ -1887,7 +1944,6 @@ class PostgresQuotaStore:
                         reason="blocked",
                         next_available_at=active_block[0],
                     )
-                effective_rpd = policy.effective_rpd(scope)
                 if effective_rpd is None:
                     await session.commit()
                     return TaskReservationDecision(
