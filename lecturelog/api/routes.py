@@ -280,10 +280,15 @@ async def delete_task(
     task_id: str,
     repository=Depends(get_repository),
     storage=Depends(get_storage),
+    worker=Depends(get_worker),
 ):
     # За HMAC-контуром платформа<->ядро (внутренний контракт, как POST /tasks).
     # Платформа ретраит при обрыве -> use-case идемпотентен, всегда 204.
-    use_case = DeleteTaskUseCase(repository=repository, storage=storage)
+    use_case = DeleteTaskUseCase(
+        repository=repository,
+        storage=storage,
+        cancel_running=getattr(worker, "cancel", None),
+    )
     await use_case.execute(task_id)
     return Response(status_code=204)
 

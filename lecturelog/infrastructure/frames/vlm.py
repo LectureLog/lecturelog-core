@@ -158,9 +158,9 @@ async def qc_frames(
             for i, item in enumerate(batch)
         )
         images = [_encode_jpeg(cv2.imread(str(item.path))) for item in batch]
-        try:
-            work_unit = f"batch:{start}:{start + len(batch) - 1}"
-            with llm_operation(stage="frames_qc", work_unit=work_unit, optional=True) as op:
+        work_unit = f"batch:{start}:{start + len(batch) - 1}"
+        with llm_operation(stage="frames_qc", work_unit=work_unit, optional=True) as op:
+            try:
                 raw = await llm.call(
                     prompt=f"{base_prompt}\n\nКадры:\n{legend}",
                     models=models,
@@ -169,13 +169,21 @@ async def qc_frames(
                     response_json=True,
                     effort=effort,
                 )
+            except Exception as error:  # noqa: BLE001 — деградация при недоступности LLM
+                logger.warning(
+                    "QC-стадия недоступна (%s): оставшиеся кадры сохраняются без подписей",
+                    error,
+                )
+                result.extend(items[start:])
+                break
+            try:
                 verdicts = _parse_verdicts(raw)
                 by_idx = {int(v["idx"]): v for v in verdicts if isinstance(v, dict)}
                 op.accept()
-        except Exception as error:  # noqa: BLE001 — деградация QC на любом сбое батча
-            logger.warning("QC-батч не распарсен (%s): кадры остаются без QC", error)
-            result.extend(batch)
-            continue
+            except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
+                logger.warning("QC-батч не распарсен (%s): кадры остаются без QC", error)
+                result.extend(batch)
+                continue
         seen_groups: set[int] = set()
         for i, item in enumerate(batch):
             v = by_idx.get(i + 1)

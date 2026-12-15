@@ -701,8 +701,12 @@ def llm_operation(
         )
     )
     failed = False
+    cancelled = False
     try:
         yield op
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     except BaseException as exc:
         failed = True
         if not op.accepted and not op._rejected_current:
@@ -719,6 +723,8 @@ def llm_operation(
             final_outcome = "accepted"
         elif op.rejected:
             final_outcome = "rejected"
+        elif cancelled:
+            final_outcome = "cancelled"
         elif failed:
             final_outcome = "failed"
         else:

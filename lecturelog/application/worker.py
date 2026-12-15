@@ -208,12 +208,26 @@ class PipelineWorker:
         self._concurrency = concurrency
         self._queue: asyncio.Queue[PipelineJob] = asyncio.Queue()
         self._consumers: list[asyncio.Task] = []
+        self._active_jobs: dict[str, asyncio.Task[str]] = {}
+        self._cancelled_ids: set[str] = set()
 
     async def start(self) -> None:
         self._consumers = [asyncio.create_task(self._consume()) for _ in range(self._concurrency)]
 
     async def enqueue(self, job: PipelineJob) -> None:
+        self._cancelled_ids.discard(job.task_id)
         await self._queue.put(job)
+
+    async def cancel(self, task_id: str) -> bool:
+        """Отменить активную или стоящую в очереди задачу и дождаться полного дренажа."""
+        self._cancelled_ids.add(task_id)
+        job_task = self._active_jobs.get(task_id)
+        if job_task is None:
+            return False
+        if not job_task.done():
+            job_task.cancel()
+        await asyncio.gather(job_task, return_exceptions=True)
+        return True
 
     async def _cleanup_completed_work_dir(self, job: PipelineJob, result_path: str) -> None:
         """Best-effort удалить scratch только после подтверждённого S3-результата."""
@@ -249,13 +263,35 @@ class PipelineWorker:
         while True:
             job = await self._queue.get()
             try:
-                result_path = await self._service.run(
-                    task=job.task,
-                    source=job.source,
-                    slide_provider=job.slide_provider,
-                    work_dir=job.work_dir,
-                    video_slide_provider_factory=job.video_slide_provider_factory,
+                if job.task_id in self._cancelled_ids:
+                    self._cancelled_ids.discard(job.task_id)
+                    logger.info("Воркер: задача %s отменена до старта, пропускаем", job.task_id)
+                    continue
+                job_task: asyncio.Task[str] = asyncio.create_task(
+                    self._service.run(
+                        task=job.task,
+                        source=job.source,
+                        slide_provider=job.slide_provider,
+                        work_dir=job.work_dir,
+                        video_slide_provider_factory=job.video_slide_provider_factory,
+                    )
                 )
+                self._active_jobs[job.task_id] = job_task
+                try:
+                    result_path = await job_task
+                except asyncio.CancelledError:
+                    if not job_task.done():
+                        job_task.cancel()
+                        await asyncio.gather(job_task, return_exceptions=True)
+                    current = asyncio.current_task()
+                    consumer_cancelled = current is not None and current.cancelling() > 0
+                    if not consumer_cancelled and job.task_id in self._cancelled_ids:
+                        self._cancelled_ids.discard(job.task_id)
+                        logger.info("Воркер: задача %s отменена и сдренирована", job.task_id)
+                        continue
+                    raise
+                finally:
+                    self._active_jobs.pop(job.task_id, None)
                 await self._cleanup_completed_work_dir(job, result_path)
             except Exception as exc:  # задача уже помечена FAILED в repo
                 logger.warning("Воркер: задача %s завершилась ошибкой: %s", job.task_id, exc)
@@ -266,8 +302,13 @@ class PipelineWorker:
             finally:
                 self._queue.task_done()
 
-    async def stop(self) -> None:
-        await self._queue.join()  # дождаться обработки всех заданий
+    async def stop(self, *, cancel_active: bool = False) -> None:
+        if cancel_active:
+            for job_task in list(self._active_jobs.values()):
+                if not job_task.done():
+                    job_task.cancel()
+        else:
+            await self._queue.join()  # дождаться обработки всех заданий
         for c in self._consumers:
             c.cancel()
         await asyncio.gather(*self._consumers, return_exceptions=True)

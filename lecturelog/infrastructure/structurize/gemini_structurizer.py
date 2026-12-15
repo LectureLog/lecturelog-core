@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import inspect
 import json
 import logging
@@ -18,6 +17,7 @@ from lecturelog.domain.slides import (
     StructurizeContext,
     StructurizeResult,
 )
+from lecturelog.infrastructure.concurrency import run_bounded_stage
 from lecturelog.infrastructure.llm.llm_client import LlmClient
 from lecturelog.infrastructure.llm.telemetry import llm_operation
 from lecturelog.infrastructure.slides.alignment.anchoring import anchor_assignment
@@ -235,7 +235,6 @@ class GeminiStructurizer(Structurizer):
         topic_data: dict[str, Any],
         srt_content: str,
         split_prompt_template: str,
-        semaphore: asyncio.Semaphore,
         on_usage: UsageCallback | None = None,
     ) -> tuple[int, list[dict[str, Any]]]:
         """Разбивает одну тему на подтемы по 3-5 минут."""
@@ -243,32 +242,32 @@ class GeminiStructurizer(Structurizer):
         end = str(topic_data["end"])
         fragment = extract_srt_fragment(srt_content, start, end)
 
-        try:
-            async with semaphore:
-                with llm_operation(stage="subsplit", work_unit=f"topic:{topic_index}") as op:
-                    raw = await self._gemini.call(
-                        prompt=f"{split_prompt_template}\n{fragment}",
-                        models=self._subsplit_models,
-                        on_usage=on_usage,
-                        effort=self._effort_subsplit,
-                    )
-                    sections = _parse_json(raw)
-                    if not isinstance(sections, list) or not sections:
-                        op.reject("schema_error")
-                        raise LlmOutputError(
-                            "Ответ subsplit должен быть непустым JSON-массивом",
-                            reason="schema_error",
-                        )
-                    op.accept()
-            return (topic_index, sections)
-        except Exception as error:
-            # Fallback: тема целиком = одна секция
-            logger.warning(
-                "subsplit темы #%d не удался (%s), fallback в одну секцию",
-                topic_index,
-                error,
+        with llm_operation(stage="subsplit", work_unit=f"topic:{topic_index}") as op:
+            raw = await self._gemini.call(
+                prompt=f"{split_prompt_template}\n{fragment}",
+                models=self._subsplit_models,
+                on_usage=on_usage,
+                effort=self._effort_subsplit,
             )
-            return (topic_index, [{"title": topic_data["title"], "start": start, "end": end}])
+            try:
+                sections = _parse_json(raw)
+                if not isinstance(sections, list) or not sections:
+                    op.reject("schema_error")
+                    raise ValueError("Ответ subsplit должен быть непустым JSON-массивом")
+                op.accept()
+            except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
+                # Fallback в одну секцию только при невалидном JSON/схеме ответа модели;
+                # транспортные/квотные/auth ошибки LLM пробрасываются и останавливают стадию.
+                logger.warning(
+                    "subsplit темы #%d вернул невалидный ответ (%s), fallback в одну секцию",
+                    topic_index,
+                    error,
+                )
+                return (
+                    topic_index,
+                    [{"title": topic_data["title"], "start": start, "end": end}],
+                )
+        return (topic_index, sections)
 
     async def _match_slides_for_topic(
         self,
@@ -276,7 +275,6 @@ class GeminiStructurizer(Structurizer):
         sections_data: list[dict[str, Any]],
         slide_bytes: list[bytes],
         slide_indices: list[int],
-        semaphore: asyncio.Semaphore,
         on_usage: UsageCallback | None = None,
     ) -> tuple[int, dict[int, list[int]]]:
         """Точный slide match для подтем одной темы."""
@@ -295,45 +293,44 @@ class GeminiStructurizer(Structurizer):
         section_count = len(sections_data)
         slide_numbers_sorted = sorted(slide_indices)
 
-        try:
-            async with semaphore:
-                with llm_operation(
-                    stage="slide_match_sections", work_unit=f"topic:{topic_index}", optional=True
-                ) as op:
-                    raw = await self._gemini.call(
-                        prompt=prompt,
-                        models=self._slide_match_legacy_pass2_models,
-                        images=topic_slide_bytes,
-                        on_usage=on_usage,
-                        effort=self._effort_subsplit,
-                    )
-                    parsed = _parse_json(raw)
-                    if not isinstance(parsed, dict):
-                        op.reject("schema_error")
-                        return (topic_index, {})
-                    op.accept()
-
-            # Преобразуем локальные индексы слайдов в глобальные
-            llm_global: dict[int, list[int]] = {}
-            for section_key, local_slide_list in parsed.items():
-                if not isinstance(local_slide_list, list):
-                    continue
-                global_slides = []
-                for local_idx in local_slide_list:
-                    local_pos = int(local_idx) - 1
-                    if 0 <= local_pos < len(slide_indices):
-                        global_slides.append(slide_indices[local_pos])
-                llm_global[int(section_key)] = global_slides
-
-            mapping = normalize_slide_mapping(llm_global, section_count, slide_numbers_sorted)
-            return (topic_index, mapping)
-        except Exception as error:
-            logger.warning(
-                "slide match темы #%d не удался (%s), слайды не привязаны",
-                topic_index,
-                error,
+        with llm_operation(
+            stage="slide_match_sections", work_unit=f"topic:{topic_index}", optional=True
+        ) as op:
+            raw = await self._gemini.call(
+                prompt=prompt,
+                models=self._slide_match_legacy_pass2_models,
+                images=topic_slide_bytes,
+                on_usage=on_usage,
+                effort=self._effort_subsplit,
             )
-            return (topic_index, {})
+            try:
+                parsed = _parse_json(raw)
+                if not isinstance(parsed, dict):
+                    op.reject("schema_error")
+                    return (topic_index, {})
+                op.accept()
+
+                # Преобразуем локальные индексы слайдов в глобальные
+                llm_global: dict[int, list[int]] = {}
+                for section_key, local_slide_list in parsed.items():
+                    if not isinstance(local_slide_list, list):
+                        continue
+                    global_slides = []
+                    for local_idx in local_slide_list:
+                        local_pos = int(local_idx) - 1
+                        if 0 <= local_pos < len(slide_indices):
+                            global_slides.append(slide_indices[local_pos])
+                    llm_global[int(section_key)] = global_slides
+
+                mapping = normalize_slide_mapping(llm_global, section_count, slide_numbers_sorted)
+                return (topic_index, mapping)
+            except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
+                logger.warning(
+                    "slide match темы #%d вернул невалидный ответ (%s), слайды не привязаны",
+                    topic_index,
+                    error,
+                )
+                return (topic_index, {})
 
     async def _render_section(
         self,
@@ -343,7 +340,6 @@ class GeminiStructurizer(Structurizer):
         section_prompt_template: str,
         slide_indices: list[int],
         slide_bytes: list[bytes],
-        semaphore: asyncio.Semaphore,
         slide_context: str = "",
         on_usage: UsageCallback | None = None,
         cue_range: tuple[int, int] | None = None,
@@ -367,16 +363,15 @@ class GeminiStructurizer(Structurizer):
             slide_bytes[idx - 1] for idx in slide_indices if 1 <= idx <= len(slide_bytes)
         ]
 
-        async with semaphore:
-            with llm_operation(stage="render", work_unit=f"section:{global_index}") as op:
-                content = await self._gemini.call(
-                    prompt=prompt,
-                    models=self._render_models,
-                    images=related_images if related_images else None,
-                    on_usage=on_usage,
-                    effort=self._effort_render,
-                )
-                op.accept()
+        with llm_operation(stage="render", work_unit=f"section:{global_index}") as op:
+            content = await self._gemini.call(
+                prompt=prompt,
+                models=self._render_models,
+                images=related_images if related_images else None,
+                on_usage=on_usage,
+                effort=self._effort_render,
+            )
+            op.accept()
         return (
             global_index,
             Section(
@@ -439,28 +434,38 @@ class GeminiStructurizer(Structurizer):
         await _emit_progress(on_progress, 10)
 
         # ── Этап 2: Subsplit (10% → 30%) ───────────────────────────
-        subsplit_sem = asyncio.Semaphore(self._concurrency_subsplit)
         split_section_prompt = self._read_prompt("split_v1.md")
-        subsplit_tasks = [
-            asyncio.create_task(
-                self._split_topic_into_sections(
-                    topic_index=i,
-                    topic_data=topic,
-                    srt_content=srt_content,
-                    split_prompt_template=split_section_prompt,
-                    semaphore=subsplit_sem,
-                    on_usage=on_usage,
-                )
-            )
-            for i, topic in enumerate(topics_data)
-        ]
+        subsplit_items = list(enumerate(topics_data))
+        subsplit_done = 0
 
-        subsplit_results: list[tuple[int, list[dict[str, Any]]]] = []
-        done = 0
-        for task in asyncio.as_completed(subsplit_tasks):
-            subsplit_results.append(await task)
-            done += 1
-            await _emit_progress(on_progress, 10 + int((done / max(len(subsplit_tasks), 1)) * 20))
+        async def _subsplit_worker(
+            item: tuple[int, dict[str, Any]],
+        ) -> tuple[int, list[dict[str, Any]]]:
+            topic_idx, topic = item
+            return await self._split_topic_into_sections(
+                topic_index=topic_idx,
+                topic_data=topic,
+                srt_content=srt_content,
+                split_prompt_template=split_section_prompt,
+                on_usage=on_usage,
+            )
+
+        async def _on_subsplit_done(
+            _item: tuple[int, dict[str, Any]],
+            _res: tuple[int, list[dict[str, Any]]],
+        ) -> None:
+            nonlocal subsplit_done
+            subsplit_done += 1
+            await _emit_progress(
+                on_progress, 10 + int((subsplit_done / max(len(subsplit_items), 1)) * 20)
+            )
+
+        subsplit_results = await run_bounded_stage(
+            subsplit_items,
+            _subsplit_worker,
+            concurrency=self._concurrency_subsplit,
+            on_item_done=_on_subsplit_done,
+        )
         subsplit_results.sort(key=lambda x: x[0])
 
         topics_sections: list[list[dict[str, Any]]] = [sections for _, sections in subsplit_results]
@@ -541,27 +546,34 @@ class GeminiStructurizer(Structurizer):
             await _emit_progress(on_progress, 40)
 
             # 3b. Точный match: подтемы → слайды (N вызовов)
-            fine_tasks = [
-                asyncio.create_task(
-                    self._match_slides_for_topic(
-                        topic_index=i,
-                        sections_data=topics_sections[i],
-                        slide_bytes=slide_bytes,
-                        slide_indices=topic_slides[i],
-                        semaphore=subsplit_sem,
-                        on_usage=on_usage,
-                    )
-                )
-                for i in range(len(topics_data))
-            ]
-
+            fine_indices = list(range(len(topics_data)))
             fine_done = 0
-            for task in asyncio.as_completed(fine_tasks):
-                idx, mapping = await task
+
+            async def _fine_worker(topic_idx: int) -> tuple[int, dict[int, list[int]]]:
+                return await self._match_slides_for_topic(
+                    topic_index=topic_idx,
+                    sections_data=topics_sections[topic_idx],
+                    slide_bytes=slide_bytes,
+                    slide_indices=topic_slides[topic_idx],
+                    on_usage=on_usage,
+                )
+
+            async def _on_fine_done(
+                _topic_idx: int, result: tuple[int, dict[int, list[int]]]
+            ) -> None:
+                nonlocal fine_done
+                idx, mapping = result
                 topic_slide_mapping[idx] = mapping
                 fine_done += 1
-                fine_pct = 40 + int((fine_done / max(len(fine_tasks), 1)) * 10)
+                fine_pct = 40 + int((fine_done / max(len(fine_indices), 1)) * 10)
                 await _emit_progress(on_progress, fine_pct)
+
+            await run_bounded_stage(
+                fine_indices,
+                _fine_worker,
+                concurrency=self._concurrency_subsplit,
+                on_item_done=_on_fine_done,
+            )
 
         await _emit_progress(on_progress, 50)
 
@@ -580,11 +592,10 @@ class GeminiStructurizer(Structurizer):
 
         # ── Этап 4: Render (50% → 100%) ────────────────────────────
         section_prompt_template = self._read_prompt("section_v1.md")
-        render_sem = asyncio.Semaphore(self._concurrency_render)
 
         section_spelling_slides = _section_spelling_slides(v2_assignments, v2_catalog)
 
-        render_tasks = []
+        render_specs: list[tuple[int, dict[str, Any], list[int]]] = []
         global_idx = 0
         index_map: list[tuple[int, int]] = []
 
@@ -592,40 +603,48 @@ class GeminiStructurizer(Structurizer):
             slide_map = topic_slide_mapping[topic_idx]
             for section_idx, section_data in enumerate(sections_list):
                 section_slides = slide_map.get(section_idx, [])
-                render_tasks.append(
-                    asyncio.create_task(
-                        self._render_section(
-                            global_index=global_idx,
-                            section_data=section_data,
-                            srt_content=srt_content,
-                            section_prompt_template=section_prompt_template,
-                            slide_indices=section_slides,
-                            slide_bytes=slide_bytes
-                            if self._document_alignment_mode != "v2"
-                            else [],
-                            slide_context=_slide_context_block(
-                                [
-                                    v2_catalog[num]
-                                    for num in section_spelling_slides.get(global_idx, ())
-                                ]
-                            ),
-                            semaphore=render_sem,
-                            on_usage=on_usage,
-                            cue_range=cue_ranges[global_idx] if cue_ranges else None,
-                        )
-                    )
-                )
+                render_specs.append((global_idx, section_data, section_slides))
                 index_map.append((topic_idx, section_idx))
                 global_idx += 1
 
-        total_renders = len(render_tasks)
+        total_renders = len(render_specs)
         rendered: dict[int, Section] = {}
         render_done = 0
-        for task in asyncio.as_completed(render_tasks):
-            gidx, section = await task
+
+        async def _render_worker(
+            spec: tuple[int, dict[str, Any], list[int]],
+        ) -> tuple[int, Section]:
+            gidx, sec_data, sec_slides = spec
+            return await self._render_section(
+                global_index=gidx,
+                section_data=sec_data,
+                srt_content=srt_content,
+                section_prompt_template=section_prompt_template,
+                slide_indices=sec_slides,
+                slide_bytes=slide_bytes if self._document_alignment_mode != "v2" else [],
+                slide_context=_slide_context_block(
+                    [v2_catalog[num] for num in section_spelling_slides.get(gidx, ())]
+                ),
+                on_usage=on_usage,
+                cue_range=cue_ranges[gidx] if cue_ranges else None,
+            )
+
+        async def _on_render_done(
+            _spec: tuple[int, dict[str, Any], list[int]],
+            result: tuple[int, Section],
+        ) -> None:
+            nonlocal render_done
+            gidx, section = result
             rendered[gidx] = section
             render_done += 1
             await _emit_progress(on_progress, 50 + int((render_done / max(total_renders, 1)) * 50))
+
+        await run_bounded_stage(
+            render_specs,
+            _render_worker,
+            concurrency=self._concurrency_render,
+            on_item_done=_on_render_done,
+        )
 
         # Собираем результат: list[Topic]
         result: list[Topic] = []

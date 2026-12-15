@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 
@@ -34,12 +35,39 @@ _PROVIDER_STATUS_RE = re.compile(r"ERROR CODE: (\d{3})")
 _COOKIES_INVALID_TOKENS = ("SIGN IN TO CONFIRM", "CONFIRM YOU'RE NOT A BOT")
 
 
+def _flatten_exceptions(exc: BaseException) -> list[BaseException]:
+    if isinstance(exc, BaseExceptionGroup):
+        leaves: list[BaseException] = []
+        for sub in exc.exceptions:
+            leaves.extend(_flatten_exceptions(sub))
+        return leaves
+    return [exc]
+
+
+def primary_exception(exc: BaseException) -> BaseException:
+    """Извлечь исходную причину ошибки, рекурсивно разворачивая BaseExceptionGroup.
+
+    Выбирает первое не-CancelledError листовое исключение; если все листовые
+    исключения — CancelledError (или группа не содержит иных), возвращает первое.
+    """
+    if not isinstance(exc, BaseExceptionGroup):
+        return exc
+    leaves = _flatten_exceptions(exc)
+    if not leaves:
+        return exc
+    for leaf in leaves:
+        if not isinstance(leaf, asyncio.CancelledError):
+            return leaf
+    return leaves[0]
+
+
 def classify_error(exc: BaseException) -> ErrorCode:
     """Классифицировать исключение пайплайна в машинный код ошибки.
 
     rate_limit — распознаваемый лимит провайдера (HTTP 429/503 или текстовый
     сигнал RESOURCE_EXHAUSTED/UNAVAILABLE). bad_input — вход битый/не распознан
     (нет файла, неподдерживаемый формат). Остальное — internal."""
+    exc = primary_exception(exc)
     # 1) HTTP-статус от Groq (httpx.HTTPStatusError несёт response.status_code).
     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (429, 503):
         return ErrorCode.RATE_LIMIT

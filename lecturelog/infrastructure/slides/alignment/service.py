@@ -160,6 +160,7 @@ class DocumentAlignmentService:
         sections = self._section_refs(section_layout, blocks)
         entries, verified_catalog_slides = await self._catalog(assets, on_usage)
         candidates: dict[int, tuple[SlideCandidate, ...]] = {}
+        verify_llm_state = {"unavailable": False}
         for asset in assets:
             entry = entries.get(asset.slide_num)
             if entry is None or entry.role in _NON_MATCHABLE_ROLES:
@@ -180,6 +181,7 @@ class DocumentAlignmentService:
                 sections,
                 on_usage,
                 catalog_verified=asset.slide_num in verified_catalog_slides,
+                llm_state=verify_llm_state,
             )
 
         relations = (
@@ -232,10 +234,12 @@ class DocumentAlignmentService:
         verified: set[int] = set()
         # Колонтитулы колоды одинаковы на всех страницах и не различают слайды.
         boilerplate = detect_boilerplate_lines(assets)
+        llm_unavailable = False
         for batch in catalog_batches(assets):
             parsed: list[SlideCatalogEntry] | None = None
             if (
-                self._llm is not None
+                not llm_unavailable
+                and self._llm is not None
                 and self._catalog_models
                 and all(_is_supported_image(asset.path) for asset in batch)
             ):
@@ -244,8 +248,9 @@ class DocumentAlignmentService:
                 prompt += "\nslide_num в порядке изображений: " + json.dumps(expected)
                 images = [asset.path.read_bytes() for asset in batch]
                 work_unit = "slides:" + ",".join(str(n) for n in expected)
-                # Один повтор с текстом ошибки допустим только после полученного
-                # невалидного ответа и только при остатке общего бюджета операции.
+                # Один повтор с текстом ошибки только при невалидном JSON/схеме полученного
+                # ответа и наличии остатка бюджета; транспортный/квотный отказ LLM не
+                # запускает schema_repair и переводит оставшиеся батчи на native fallback.
                 with llm_operation(stage="slide_catalog", work_unit=work_unit, optional=True) as op:
                     while True:
                         try:
@@ -260,8 +265,13 @@ class DocumentAlignmentService:
                                 temperature=0,
                                 on_usage=on_usage,
                             )
-                        except Exception as error:  # individual native-text fallback is safe
-                            logger.warning("LLM slide catalog failed, native fallback: %s", error)
+                        except Exception as error:  # noqa: BLE001 — native fallback for optional stage
+                            logger.warning(
+                                "LLM slide catalog unavailable, skipping remaining batches "
+                                "(native fallback): %s",
+                                error,
+                            )
+                            llm_unavailable = True
                             break
                         try:
                             parsed = parse_catalog_response(raw, expected)
@@ -299,11 +309,24 @@ class DocumentAlignmentService:
         return result, verified
 
     async def _verify(
-        self, entry, candidates, blocks, sections, on_usage, *, catalog_verified: bool
+        self,
+        entry,
+        candidates,
+        blocks,
+        sections,
+        on_usage,
+        *,
+        catalog_verified: bool,
+        llm_state: dict[str, bool] | None = None,
     ) -> tuple[SlideCandidate, ...]:
         if not candidates:
             return ()
-        if self._llm is None or not self._verify_models or not catalog_verified:
+        if (
+            self._llm is None
+            or not self._verify_models
+            or not catalog_verified
+            or (llm_state is not None and llm_state.get("unavailable"))
+        ):
             grounded = self._lexical_ground(entry, candidates, blocks, self._tuning.weights)
             return (grounded,) if grounded else ()
         payload = {
@@ -336,16 +359,21 @@ class DocumentAlignmentService:
             with llm_operation(
                 stage="slide_semantic_verify", work_unit=f"slide:{entry.slide_num}", optional=True
             ) as op:
-                raw = await self._llm.call(
-                    prompt=prompt,
-                    models=self._verify_models,
-                    response_json=True,
-                    response_schema=strict_json_schema(SemanticMatchResponse),
-                    response_schema_name="slide_semantic_match",
-                    effort=self._effort,
-                    temperature=0,
-                    on_usage=on_usage,
-                )
+                try:
+                    raw = await self._llm.call(
+                        prompt=prompt,
+                        models=self._verify_models,
+                        response_json=True,
+                        response_schema=strict_json_schema(SemanticMatchResponse),
+                        response_schema_name="slide_semantic_match",
+                        effort=self._effort,
+                        temperature=0,
+                        on_usage=on_usage,
+                    )
+                except Exception:
+                    if llm_state is not None:
+                        llm_state["unavailable"] = True
+                    raise
                 first = validate_semantic_response(
                     raw, entry=entry, candidates=candidates, blocks=blocks
                 )
@@ -361,16 +389,21 @@ class DocumentAlignmentService:
                     work_unit=f"slide:{entry.slide_num}",
                     optional=True,
                 ) as recheck_op:
-                    second_raw = await self._llm.call(
-                        prompt=prompt + "\nНезависимо перепроверь strong verdict.",
-                        models=self._verify_models,
-                        response_json=True,
-                        response_schema=strict_json_schema(SemanticMatchResponse),
-                        response_schema_name="slide_semantic_match",
-                        effort=self._effort,
-                        temperature=0,
-                        on_usage=on_usage,
-                    )
+                    try:
+                        second_raw = await self._llm.call(
+                            prompt=prompt + "\nНезависимо перепроверь strong verdict.",
+                            models=self._verify_models,
+                            response_json=True,
+                            response_schema=strict_json_schema(SemanticMatchResponse),
+                            response_schema_name="slide_semantic_match",
+                            effort=self._effort,
+                            temperature=0,
+                            on_usage=on_usage,
+                        )
+                    except Exception:
+                        if llm_state is not None:
+                            llm_state["unavailable"] = True
+                        raise
                     second = validate_semantic_response(
                         second_raw,
                         entry=entry,

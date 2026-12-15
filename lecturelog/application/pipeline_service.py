@@ -15,7 +15,7 @@ from lecturelog.application.durable_inputs import (
     parse_manifest,
     verify_local_artifact,
 )
-from lecturelog.application.error_classifier import classify_error
+from lecturelog.application.error_classifier import classify_error, primary_exception
 from lecturelog.application.factories import cutter_factory
 from lecturelog.application.progress_plan import ProgressPlan
 from lecturelog.application.usage_accumulator import UsageAccumulator
@@ -102,7 +102,11 @@ class PipelineService:
         error=None,
         error_code=None,
         result_path=None,
+        terminal_state: dict[str, bool] | None = None,
     ):
+        is_terminal = status in _TERMINAL
+        if is_terminal and terminal_state is not None and terminal_state.get("published"):
+            return
         if status is not None:
             task.status = status
         if stage is not None:
@@ -121,16 +125,19 @@ class PipelineService:
         # Пуш платформе только на терминальных статусах и только если нотификатор задан.
         # Best-effort: ошибка/таймаут логируется и НЕ роняет/не задерживает пайплайн
         # (защита от лежащей платформы; надёжность — на fallback-поллинге платформы).
-        if status in _TERMINAL and self._webhook is not None:
-            try:
-                await self._webhook.notify(
-                    task.task_id,
-                    status,
-                    error=task.error,
-                    error_code=task.error_code.value if task.error_code else None,
-                )
-            except Exception as exc:  # noqa: BLE001 — намеренно глушим любой сбой нотификации
-                logger.warning("Вебхук для task=%s не доставлен: %s", task.task_id, exc)
+        if is_terminal:
+            if terminal_state is not None:
+                terminal_state["published"] = True
+            if self._webhook is not None:
+                try:
+                    await self._webhook.notify(
+                        task.task_id,
+                        status,
+                        error=task.error,
+                        error_code=task.error_code.value if task.error_code else None,
+                    )
+                except Exception as exc:  # noqa: BLE001 — намеренно глушим любой сбой нотификации
+                    logger.warning("Вебхук для task=%s не доставлен: %s", task.task_id, exc)
 
     async def _persist_usage(self, task: Task, acc: UsageAccumulator) -> None:
         """Гранулярность персиста = стадия: пересчитать total и сохранить usage.
@@ -171,6 +178,7 @@ class PipelineService:
         # после того, как определится фактически отработавший провайдер слайдов.
         acc = UsageAccumulator()
         acc.set_mode(source="video" if is_video else "audio", slides_origin="none")
+        terminal_state: dict[str, bool] = {"published": False}
 
         # Нейтральное зерно от провайдеров; стадию навешивают эти closure'ы.
         async def transcribe_usage(payload: dict):
@@ -551,28 +559,48 @@ class PipelineService:
                 progress=100,
                 result_path=result_path,
                 error=None,
+                terminal_state=terminal_state,
             )
             return result_path
-        except Exception as exc:
-            logger.warning("Пайплайн упал для task=%s: %s", task.task_id, exc)
-            if isinstance(exc, MediaIngestError) and exc.diagnostic:
+        except asyncio.CancelledError:
+            # Пересчитываем принятый расход в памяти, но не пишем FAILED и не
+            # воскрешаем удалённую задачу в БД.
+            acc.compute_total()
+            task.usage = acc.usage
+            raise
+        except (Exception, BaseExceptionGroup) as exc:
+            root_exc = primary_exception(exc)
+            if isinstance(root_exc, asyncio.CancelledError):
+                acc.compute_total()
+                task.usage = acc.usage
+                raise root_exc from exc
+            if not isinstance(root_exc, Exception):
+                raise
+            logger.warning("Пайплайн упал для task=%s: %s", task.task_id, root_exc)
+            if isinstance(root_exc, MediaIngestError) and root_exc.diagnostic:
                 logger.warning(
                     "Диагностика media ingest task=%s source=%s reason=%s: %s",
                     task.task_id,
-                    exc.source_kind,
-                    exc.reason,
-                    exc.diagnostic,
+                    root_exc.source_kind,
+                    root_exc.reason,
+                    root_exc.diagnostic,
                 )
             # Best-effort: пересчитать total и сохранить частичный расход,
             # чтобы он доехал на FAILED/INTERRUPTED.
             acc.compute_total()
             task.usage = acc.usage
-            # Классифицируем исключение в машинный код для платформы (retry-решение).
-            code = classify_error(exc)
+            # Классифицируем исходное исключение в машинный код для платформы (retry-решение).
+            code = classify_error(root_exc)
+            tb = "".join(
+                traceback.format_exception(type(root_exc), root_exc, root_exc.__traceback__)
+            )
             await self._set(
                 task,
                 status=TaskStatus.FAILED,
-                error=f"{exc}\n{traceback.format_exc()}",
+                error=f"{root_exc}\n{tb}",
                 error_code=code,
+                terminal_state=terminal_state,
             )
-            raise
+            if root_exc is exc:
+                raise
+            raise root_exc from exc

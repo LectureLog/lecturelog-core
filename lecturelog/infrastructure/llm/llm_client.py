@@ -201,6 +201,7 @@ class LlmClient:
         operation_deadline_s: float | None = None,
         request_timeout_s: float = _DEFAULT_REQUEST_TIMEOUT_S,
         clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
         telemetry: RouterTelemetrySink | None = None,
     ) -> None:
         self._client = async_openai_client
@@ -215,6 +216,7 @@ class LlmClient:
         )
         self._request_timeout_s = float(request_timeout_s)
         self._clock = clock or time.monotonic
+        self._sleep = sleep or asyncio.sleep
         self._telemetry = telemetry
 
     async def call(
@@ -375,6 +377,25 @@ class LlmClient:
                     self._client.chat.completions.create(**kwargs),
                     timeout=attempt_timeout,
                 )
+            except asyncio.CancelledError:
+                elapsed_ms = round((self._clock() - attempt_started) * 1000.0, 3)
+                if not op.transport_recorded_current:
+                    op.record_http_attempt(
+                        model=model,
+                        http_status=None,
+                        outcome="cancelled",
+                        duration_ms=elapsed_ms,
+                        indeterminate=True,
+                        fallback_sink=self._telemetry,
+                    )
+                else:
+                    op.mark_indeterminate(
+                        "cancelled",
+                        model=model,
+                        duration_ms=elapsed_ms,
+                        fallback_sink=self._telemetry,
+                    )
+                raise
             except openai.RateLimitError as error:
                 if not op.transport_recorded_current:
                     op.record_http_attempt(
@@ -469,7 +490,7 @@ class LlmClient:
                     wait,
                     error,
                 )
-                await asyncio.sleep(wait)
+                await self._sleep(wait)
                 continue
             except (openai.APITimeoutError, openai.APIConnectionError, TimeoutError) as error:
                 is_timeout = isinstance(error, (openai.APITimeoutError, TimeoutError))
@@ -515,7 +536,7 @@ class LlmClient:
                     op.max_attempts or attempt_no,
                     error,
                 )
-                await asyncio.sleep(wait)
+                await self._sleep(wait)
                 continue
 
             if not op.transport_recorded_current:
