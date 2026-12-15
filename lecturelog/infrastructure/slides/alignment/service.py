@@ -18,6 +18,10 @@ from lecturelog.infrastructure.llm.telemetry import (
     record_skipped_operation,
     skip_reason_for,
 )
+from lecturelog.infrastructure.llm.token_estimator import (
+    estimate_input_tokens,
+    split_work_items_once,
+)
 from lecturelog.infrastructure.slides.alignment.catalog import (
     catalog_batches,
     detect_boilerplate_lines,
@@ -257,7 +261,7 @@ class DocumentAlignmentService:
         llm_unavailable = bool(llm_state.get("unavailable")) if llm_state else False
         unavailable_reason = str(llm_state.get("reason") or "") if llm_state else ""
         for batch in catalog_batches(assets):
-            parsed: list[SlideCatalogEntry] | None = None
+            parsed: list[SlideCatalogEntry | None] | None = None
             expected = [asset.slide_num for asset in batch]
             work_unit = "slides:" + ",".join(str(n) for n in expected)
             can_use_llm = (
@@ -273,67 +277,133 @@ class DocumentAlignmentService:
                 )
             elif can_use_llm:
                 assert self._llm is not None
-                prompt = self._prompt("document_slide_catalog_v3.md")
-                prompt += "\nslide_num в порядке изображений: " + json.dumps(expected)
+                base_prompt = self._prompt("document_slide_catalog_v3.md")
+                schema = strict_json_schema(CatalogBatchResponse)
                 images = [asset.path.read_bytes() for asset in batch]
-                # Один повтор с текстом ошибки только при невалидном JSON/схеме полученного
-                # ответа и наличии остатка бюджета; транспортный/квотный отказ LLM не
-                # запускает schema_repair и переводит оставшиеся батчи на native fallback.
-                with llm_operation(stage="slide_catalog", work_unit=work_unit, optional=True) as op:
-                    while True:
-                        try:
-                            raw = await self._llm.call(
-                                prompt=prompt,
-                                models=self._catalog_models,
-                                images=images,
+                getter = getattr(self._llm, "effective_tpm_for", None)
+                max_tpm = getter(self._catalog_models) if callable(getter) else None
+                try:
+                    if isinstance(max_tpm, int) and max_tpm > 0:
+
+                        def _estimate_subbatch(
+                            idxs,
+                            _imgs=images,
+                            _b=batch,
+                            _bp=base_prompt,
+                            _sch=schema,
+                        ) -> int:
+                            return estimate_input_tokens(
+                                prompt=(
+                                    _bp
+                                    + "\nslide_num в порядке изображений: "
+                                    + json.dumps([_b[i].slide_num for i in idxs])
+                                ),
+                                images=[_imgs[i] for i in idxs],
                                 response_json=True,
-                                response_schema=strict_json_schema(CatalogBatchResponse),
+                                response_schema=_sch,
                                 response_schema_name="slide_catalog",
-                                effort=self._effort,
-                                temperature=0,
-                                on_usage=on_usage,
-                            )
-                        except Exception as error:  # noqa: BLE001 — native fallback for optional stage
-                            unavailable_reason = _skip_reason_for(error)
-                            logger.warning(
-                                "LLM slide catalog unavailable (%s), skipping remaining batches "
-                                "(native fallback): %s",
-                                unavailable_reason,
-                                error,
-                            )
-                            llm_unavailable = True
-                            if llm_state is not None:
-                                llm_state["unavailable"] = True
-                                llm_state["reason"] = unavailable_reason
-                            break
-                        try:
-                            parsed = parse_catalog_response(raw, expected)
-                            verified.update(entry.slide_num for entry in parsed)
-                            op.accept()
-                            break
-                        except (json.JSONDecodeError, ValueError, KeyError, TypeError) as error:
-                            reason = (
-                                "invalid_json"
-                                if isinstance(error, json.JSONDecodeError)
-                                else "schema_error"
-                            )
-                            op.reject(reason)
-                            if op.can_repair_schema():
-                                op.consume_schema_repair()
+                            ).total_tokens
+
+                        sub_groups = split_work_items_once(
+                            list(range(len(batch))),
+                            estimate_tokens=_estimate_subbatch,
+                            max_tokens=max_tpm,
+                            work_name=f"slide_catalog:{work_unit}",
+                        )
+                    else:
+                        sub_groups = [list(range(len(batch)))]
+                except Exception as error:  # noqa: BLE001 — native fallback for oversized batch
+                    reason = _skip_reason_for(error)
+                    logger.warning(
+                        "LLM slide catalog batch exceeds TPM window (%s), native fallback: %s",
+                        reason,
+                        error,
+                    )
+                    record_skipped_operation(
+                        stage="slide_catalog",
+                        work_unit=work_unit,
+                        reason=reason,
+                    )
+                    sub_groups = []
+
+                parsed_by_num: dict[int, SlideCatalogEntry] = {}
+                for sub_idx, idxs in enumerate(sub_groups):
+                    sub_expected = [batch[i].slide_num for i in idxs]
+                    sub_work_unit = (
+                        work_unit if len(sub_groups) == 1 else f"{work_unit}:part{sub_idx + 1}"
+                    )
+                    prompt = (
+                        base_prompt
+                        + "\nslide_num в порядке изображений: "
+                        + json.dumps(sub_expected)
+                    )
+                    sub_images = [images[i] for i in idxs]
+                    # Один повтор с текстом ошибки только при невалидном JSON/схеме полученного
+                    # ответа и наличии остатка бюджета; транспортный/квотный отказ LLM не
+                    # запускает schema_repair и переводит оставшиеся батчи на native fallback.
+                    with llm_operation(
+                        stage="slide_catalog", work_unit=sub_work_unit, optional=True
+                    ) as op:
+                        while True:
+                            try:
+                                raw = await self._llm.call(
+                                    prompt=prompt,
+                                    models=self._catalog_models,
+                                    images=sub_images,
+                                    response_json=True,
+                                    response_schema=schema,
+                                    response_schema_name="slide_catalog",
+                                    effort=self._effort,
+                                    temperature=0,
+                                    on_usage=on_usage,
+                                )
+                            except Exception as error:  # noqa: BLE001 — native fallback for optional stage
+                                unavailable_reason = _skip_reason_for(error)
                                 logger.warning(
-                                    "LLM slide catalog schema failed, repairing: %s", error
+                                    "LLM slide catalog unavailable (%s), skipping remaining "
+                                    "batches (native fallback): %s",
+                                    unavailable_reason,
+                                    error,
                                 )
-                                op.set_next_route_change_reason("schema_repair")
-                                prompt += (
-                                    "\nПредыдущий ответ отклонён валидацией со следующей ошибкой."
-                                    " Верни строго корректный JSON по схеме, не повторяя ошибку:\n"
-                                    f"{error}"
+                                llm_unavailable = True
+                                if llm_state is not None:
+                                    llm_state["unavailable"] = True
+                                    llm_state["reason"] = unavailable_reason
+                                break
+                            try:
+                                sub_parsed = parse_catalog_response(raw, sub_expected)
+                                for entry in sub_parsed:
+                                    parsed_by_num[entry.slide_num] = entry
+                                verified.update(entry.slide_num for entry in sub_parsed)
+                                op.accept()
+                                break
+                            except (json.JSONDecodeError, ValueError, KeyError, TypeError) as error:
+                                reason = (
+                                    "invalid_json"
+                                    if isinstance(error, json.JSONDecodeError)
+                                    else "schema_error"
                                 )
-                                continue
-                            logger.warning(
-                                "LLM slide catalog schema failed, native fallback: %s", error
-                            )
-                            break
+                                op.reject(reason)
+                                if op.can_repair_schema():
+                                    op.consume_schema_repair()
+                                    logger.warning(
+                                        "LLM slide catalog schema failed, repairing: %s", error
+                                    )
+                                    op.set_next_route_change_reason("schema_repair")
+                                    prompt += (
+                                        "\nПредыдущий ответ отклонён валидацией со следующей "
+                                        "ошибкой. Верни строго корректный JSON по схеме, не "
+                                        f"повторяя ошибку:\n{error}"
+                                    )
+                                    continue
+                                logger.warning(
+                                    "LLM slide catalog schema failed, native fallback: %s", error
+                                )
+                                break
+                    if llm_unavailable:
+                        break
+                if parsed_by_num:
+                    parsed = [parsed_by_num.get(asset.slide_num) for asset in batch]
             for asset, entry in zip(batch, parsed or [None] * len(batch), strict=True):
                 fallback = native_text_fallback(asset, boilerplate=boilerplate)
                 selected = entry or fallback.entry

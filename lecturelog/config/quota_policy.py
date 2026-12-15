@@ -39,12 +39,21 @@ class QuotaGroupLimit:
     """Явно заданные оператором ограничения для одной области квоты."""
 
     rpm: float | None = None
+    tpm: int | None = None
+    rpd: int | None = None
+    production_rpd_reserve: int = 0
     max_inflight: int | None = None
     scarce: bool = False
 
     def __post_init__(self) -> None:
         if self.rpm is not None and (not math.isfinite(self.rpm) or self.rpm <= 0):
             raise ValueError("rpm должен быть конечным положительным числом")
+        if self.tpm is not None and (isinstance(self.tpm, bool) or self.tpm <= 0):
+            raise ValueError("tpm должен быть положительным целым числом")
+        if self.rpd is not None and (isinstance(self.rpd, bool) or self.rpd < 0):
+            raise ValueError("rpd должен быть целым числом >= 0")
+        if isinstance(self.production_rpd_reserve, bool) or self.production_rpd_reserve < 0:
+            raise ValueError("production_rpd_reserve должен быть целым числом >= 0")
         if self.max_inflight is not None and self.max_inflight < 1:
             raise ValueError("max_inflight должен быть >= 1")
 
@@ -55,6 +64,7 @@ class QuotaPacingPolicy:
 
     default_project_group: str = "default"
     rpm_utilization: float = 0.8
+    tpm_utilization: float = 0.8
     global_max_inflight: int = 2
     scarce_max_inflight: int = 1
     unconfigured_max_inflight: int = 1
@@ -68,6 +78,8 @@ class QuotaPacingPolicy:
             raise ValueError("default_project_group не может быть пустым")
         if not math.isfinite(self.rpm_utilization) or not (0.0 < self.rpm_utilization <= 1.0):
             raise ValueError("rpm_utilization должен быть в диапазоне (0, 1]")
+        if not math.isfinite(self.tpm_utilization) or not (0.0 < self.tpm_utilization <= 1.0):
+            raise ValueError("tpm_utilization должен быть в диапазоне (0, 1]")
         if self.global_max_inflight < 1:
             raise ValueError("global_max_inflight должен быть >= 1")
         if self.scarce_max_inflight < 1:
@@ -145,7 +157,21 @@ class QuotaPacingPolicy:
 
     def is_configured(self, scope: QuotaScope) -> bool:
         lim = self.limit_for(scope)
-        return lim is not None and lim.rpm is not None
+        return lim is not None and (
+            lim.rpm is not None or lim.tpm is not None or lim.rpd is not None
+        )
+
+    def unconfigured_dimensions(self, scope: QuotaScope) -> tuple[str, ...]:
+        """Явно вернуть список не заданных оператором измерений квоты."""
+        lim = self.limit_for(scope)
+        missing: list[str] = []
+        if lim is None or lim.rpm is None:
+            missing.append("rpm")
+        if lim is None or lim.tpm is None:
+            missing.append("tpm")
+        if lim is None or lim.rpd is None:
+            missing.append("rpd")
+        return tuple(missing)
 
     def is_scarce(self, scope: QuotaScope) -> bool:
         if scope.model_group in self.scarce_model_groups:
@@ -158,6 +184,26 @@ class QuotaPacingPolicy:
         if lim is None or lim.rpm is None:
             return None
         return lim.rpm * self.rpm_utilization
+
+    def effective_tpm(self, scope: QuotaScope) -> int | None:
+        """Эффективный предел входного TPM с учётом запаса (по умолчанию 80%, запас 20%)."""
+        lim = self.limit_for(scope)
+        if lim is None or lim.tpm is None:
+            return None
+        return max(1, math.floor(lim.tpm * self.tpm_utilization + 1e-9))
+
+    def effective_rpd(self, scope: QuotaScope) -> int | None:
+        """Явно настроенный суточный лимит запросов (RPD) без вшитых Free Tier значений."""
+        lim = self.limit_for(scope)
+        if lim is None or lim.rpd is None:
+            return None
+        return lim.rpd
+
+    def production_rpd_reserve_for(self, scope: QuotaScope) -> int:
+        lim = self.limit_for(scope)
+        if lim is None:
+            return 0
+        return lim.production_rpd_reserve
 
     def min_spacing_seconds(self, scope: QuotaScope) -> float | None:
         eff = self.effective_rpm(scope)
@@ -201,6 +247,7 @@ def build_pacing_policy_from_env(
     *,
     default_project_group: str = "default",
     rpm_utilization: float = 0.8,
+    tpm_utilization: float = 0.8,
     global_max_inflight: int = 2,
     scarce_max_inflight: int = 1,
     limits_json: str = "",
@@ -253,6 +300,18 @@ def build_pacing_policy_from_env(
             isinstance(rpm_raw, bool) or not isinstance(rpm_raw, (int, float))
         ):
             raise ValueError(f"LLM_QUOTA_LIMITS_JSON[{scope_spec!r}].rpm: ожидается число")
+        tpm_raw = entry.get("tpm")
+        if tpm_raw is not None and (isinstance(tpm_raw, bool) or not isinstance(tpm_raw, int)):
+            raise ValueError(f"LLM_QUOTA_LIMITS_JSON[{scope_spec!r}].tpm: ожидается целое число")
+        rpd_raw = entry.get("rpd")
+        if rpd_raw is not None and (isinstance(rpd_raw, bool) or not isinstance(rpd_raw, int)):
+            raise ValueError(f"LLM_QUOTA_LIMITS_JSON[{scope_spec!r}].rpd: ожидается целое число")
+        reserve_raw = entry.get("production_rpd_reserve", 0)
+        if isinstance(reserve_raw, bool) or not isinstance(reserve_raw, int):
+            raise ValueError(
+                f"LLM_QUOTA_LIMITS_JSON[{scope_spec!r}].production_rpd_reserve: "
+                "ожидается целое число"
+            )
         inflight_raw = entry.get("max_inflight")
         if inflight_raw is not None and (
             isinstance(inflight_raw, bool) or not isinstance(inflight_raw, int)
@@ -265,6 +324,9 @@ def build_pacing_policy_from_env(
             raise ValueError(f"LLM_QUOTA_LIMITS_JSON[{scope_spec!r}].scarce: ожидается boolean")
         limits[QuotaScope(project_group=proj, model_group=model_group)] = QuotaGroupLimit(
             rpm=float(rpm_raw) if rpm_raw is not None else None,
+            tpm=tpm_raw,
+            rpd=rpd_raw,
+            production_rpd_reserve=reserve_raw,
             max_inflight=inflight_raw,
             scarce=scarce_raw,
         )
@@ -277,6 +339,7 @@ def build_pacing_policy_from_env(
     return QuotaPacingPolicy(
         default_project_group=default_project_group,
         rpm_utilization=rpm_utilization,
+        tpm_utilization=tpm_utilization,
         global_max_inflight=global_max_inflight,
         scarce_max_inflight=scarce_max_inflight,
         limits=limits,

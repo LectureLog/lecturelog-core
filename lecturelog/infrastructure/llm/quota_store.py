@@ -1,4 +1,4 @@
-"""Хранилище общего темпа запросов, блокировок и временных разрешений (A2).
+"""Хранилище общего темпа, бюджета токенов/суток, резервов и блокировок (A2).
 
 Обеспечивает атомарную координацию между задачами и процессами через PostgreSQL
 (короткие транзакции под `pg_advisory_xact_lock`, без удержания транзакции во
@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy import delete as sa_delete
@@ -24,14 +25,17 @@ from lecturelog.config.quota_policy import QuotaPacingPolicy, QuotaScope
 from lecturelog.infrastructure.persistence.orm import (
     QuotaPacingStateRow,
     QuotaPermitRow,
+    QuotaTaskReservationRow,
     _as_utc,
 )
 
 # Фиксированный 64-битный ключ advisory-блокировки на время короткой транзакции
-# выдачи разрешения и записи блокировок. Автоматически снимается на COMMIT/ROLLBACK.
+# выдачи разрешения, резервирования бюджета и записи блокировок.
 _PG_PACING_LOCK_KEY = 7184920319421081
 _RPM_WINDOW_SECONDS = 60.0
+_TPM_WINDOW_SECONDS = 60.0
 _PERMIT_RETENTION_SECONDS = 300.0
+_PACIFIC = ZoneInfo("America/Los_Angeles")
 
 DecisionReason = Literal[
     "granted",
@@ -40,6 +44,11 @@ DecisionReason = Literal[
     "global_inflight",
     "pacing",
     "rpm_window",
+    "tpm_window",
+    "tpm_oversized",
+    "rpd_exhausted",
+    "rpd_reserved_for_required",
+    "probe_in_progress",
 ]
 
 
@@ -54,6 +63,46 @@ def _ensure_utc(value: datetime | None, clock: Callable[[], datetime]) -> dateti
     return _as_utc(clock()) or _utcnow()
 
 
+def pacific_day_key(dt: datetime) -> str:
+    """Календарная дата в часовом поясе America/Los_Angeles (ключ суточного сброса RPD)."""
+    utc_dt = _as_utc(dt) or _utcnow()
+    return utc_dt.astimezone(_PACIFIC).strftime("%Y-%m-%d")
+
+
+def next_pacific_midnight_utc(dt: datetime) -> datetime:
+    """Ближайшая полночь America/Los_Angeles в UTC (корректно учитывает переходы DST)."""
+    utc_dt = _as_utc(dt) or _utcnow()
+    local = utc_dt.astimezone(_PACIFIC)
+    tomorrow = local.date() + timedelta(days=1)
+    midnight_local = datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=_PACIFIC)
+    return midnight_local.astimezone(UTC)
+
+
+def _effective_permit_tokens(estimated: int, actual: int | None) -> int:
+    if actual is not None:
+        return max(0, int(actual))
+    return max(0, int(estimated))
+
+
+def _tpm_ready_at(
+    window_entries: list[tuple[datetime, int]],
+    *,
+    effective_tpm: int,
+    requested_tokens: int,
+) -> datetime | None:
+    """Вычислить момент освобождения скользящего окна TPM для requested_tokens."""
+    used = sum(toks for _ts, toks in window_entries)
+    if used + requested_tokens <= effective_tpm:
+        return None
+    for ts, toks in window_entries:
+        used -= toks
+        if used + requested_tokens <= effective_tpm:
+            return ts + timedelta(seconds=_TPM_WINDOW_SECONDS)
+    if window_entries:
+        return window_entries[-1][0] + timedelta(seconds=_TPM_WINDOW_SECONDS)
+    return None
+
+
 @dataclass(frozen=True)
 class QuotaPermit:
     """Выданное временное разрешение на выполнение одного HTTP-запроса."""
@@ -66,6 +115,9 @@ class QuotaPermit:
     stage: str | None
     acquired_at: datetime
     expires_at: datetime
+    estimated_input_tokens: int = 0
+    is_probe: bool = False
+    priority: str = "required"
 
 
 @dataclass(frozen=True)
@@ -80,6 +132,12 @@ class QuotaDecision:
     blocked_until: datetime | None = None
     global_inflight: int = 0
     scope_inflight: int = 0
+    is_probe: bool = False
+    estimated_input_tokens: int = 0
+    effective_tpm: int | None = None
+    tpm_window_used: int = 0
+    daily_requests_used: int = 0
+    daily_requests_limit: int | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +157,37 @@ class QuotaStoreSnapshot:
     inflight_by_scope: dict[str, int]
 
 
+@dataclass(frozen=True)
+class TaskReservationDecision:
+    """Результат проверки и резервирования суточного бюджета для обязательных операций задачи."""
+
+    granted: bool
+    task_id: str
+    scope: QuotaScope
+    reserved_requests: int
+    required_requests: int
+    available_requests: int | None
+    reason: str
+    next_available_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class ScopeBudgetSnapshot:
+    """Снимок локального расхода и сигналов провайдера по области квоты."""
+
+    scope: QuotaScope
+    day_key: str
+    tpm_window_used: int
+    daily_requests_used: int
+    daily_requests_reserved: int
+    blocked_until: datetime | None
+    blocked_kind: str | None
+    daily_provider_exhausted_until: datetime | None
+    overload_failures: int
+    overload_open_until: datetime | None
+    probe_active: bool
+
+
 class QuotaPacingStore(Protocol):
     async def try_acquire(
         self,
@@ -110,6 +199,9 @@ class QuotaPacingStore(Protocol):
         permit_ttl_s: float,
         task_id: str | None = None,
         stage: str | None = None,
+        estimated_input_tokens: int = 0,
+        priority: str = "required",
+        overload_threshold: int = 3,
         now: datetime | None = None,
     ) -> QuotaDecision: ...
 
@@ -128,6 +220,7 @@ class QuotaPacingStore(Protocol):
         *,
         holder_id: str | None = None,
         outcome: str = "released",
+        actual_input_tokens: int | None = None,
         now: datetime | None = None,
     ) -> bool: ...
 
@@ -140,12 +233,54 @@ class QuotaPacingStore(Protocol):
         now: datetime | None = None,
     ) -> datetime: ...
 
+    async def record_overload(
+        self,
+        *,
+        scope: QuotaScope,
+        threshold: int = 3,
+        cooldown_s: float = 60.0,
+        now: datetime | None = None,
+    ) -> tuple[bool, datetime | None]: ...
+
+    async def record_success(
+        self,
+        *,
+        scope: QuotaScope,
+        now: datetime | None = None,
+    ) -> None: ...
+
     async def get_block(
         self,
         scope: QuotaScope,
         *,
         now: datetime | None = None,
     ) -> QuotaBlockState | None: ...
+
+    async def reserve_task_budget(
+        self,
+        *,
+        task_id: str,
+        scope: QuotaScope,
+        required_requests: int,
+        estimated_input_tokens: int = 0,
+        policy: QuotaPacingPolicy,
+        now: datetime | None = None,
+    ) -> TaskReservationDecision: ...
+
+    async def release_task_reservation(
+        self,
+        *,
+        task_id: str,
+        scope: QuotaScope | None = None,
+        now: datetime | None = None,
+    ) -> int: ...
+
+    async def budget_snapshot(
+        self,
+        scope: QuotaScope,
+        *,
+        now: datetime | None = None,
+    ) -> ScopeBudgetSnapshot: ...
 
     async def active_counts(
         self,
@@ -160,6 +295,13 @@ class _MemState:
     next_allowed_at: datetime | None = None
     blocked_until: datetime | None = None
     blocked_kind: str | None = None
+    daily_day_key: str | None = None
+    daily_requests_used: int = 0
+    daily_provider_exhausted_until: datetime | None = None
+    overload_failures: int = 0
+    overload_open_until: datetime | None = None
+    probe_holder_id: str | None = None
+    probe_expires_at: datetime | None = None
     updated_at: datetime | None = None
 
 
@@ -175,18 +317,35 @@ class _MemPermit:
     expires_at: datetime
     released_at: datetime | None = None
     outcome: str | None = None
+    estimated_input_tokens: int = 0
+    actual_input_tokens: int | None = None
+    reconciled_at: datetime | None = None
+    counted_in_daily: bool = True
+    is_probe: bool = False
+    priority: str = "required"
+
+
+@dataclass
+class _MemReservation:
+    task_id: str
+    scope: QuotaScope
+    day_key: str
+    reserved_requests: int
+    reserved_input_tokens: int
+    updated_at: datetime
 
 
 class InMemoryQuotaStore:
-    """In-memory хранилище темпа и разрешений (для одного процесса и юнит-тестов)."""
+    """In-memory хранилище темпа, бюджета и разрешений (для одного процесса и юнит-тестов)."""
 
     def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
         self._clock = clock or _utcnow
         self._lock = asyncio.Lock()
         self._states: dict[str, _MemState] = {}
         self._permits: dict[str, _MemPermit] = {}
+        self._reservations: dict[tuple[str, str], _MemReservation] = {}
 
-    def _prune_locked(self, current: datetime) -> None:
+    def _prune_locked(self, current: datetime, day_key: str) -> None:
         cutoff = current - timedelta(seconds=_PERMIT_RETENTION_SECONDS)
         stale_ids = [
             pid
@@ -195,6 +354,35 @@ class InMemoryQuotaStore:
         ]
         for pid in stale_ids:
             self._permits.pop(pid, None)
+        stale_res = [k for k, r in self._reservations.items() if r.day_key != day_key]
+        for key in stale_res:
+            self._reservations.pop(key, None)
+
+    def _sync_daily_state_locked(self, state: _MemState, current: datetime, day_key: str) -> None:
+        if state.daily_day_key != day_key:
+            state.daily_day_key = day_key
+            state.daily_requests_used = 0
+            if (
+                state.daily_provider_exhausted_until is not None
+                and state.daily_provider_exhausted_until <= current
+            ):
+                state.daily_provider_exhausted_until = None
+
+    def _active_block_locked(
+        self, state: _MemState | None, current: datetime
+    ) -> tuple[datetime, str] | None:
+        if state is None:
+            return None
+        if (
+            state.daily_provider_exhausted_until is not None
+            and state.daily_provider_exhausted_until > current
+        ):
+            return state.daily_provider_exhausted_until, "rpd"
+        if state.blocked_until is not None and state.blocked_until > current:
+            return state.blocked_until, state.blocked_kind or "unknown"
+        if state.overload_open_until is not None and state.overload_open_until > current:
+            return state.overload_open_until, "upstream_5xx"
+        return None
 
     async def try_acquire(
         self,
@@ -206,13 +394,18 @@ class InMemoryQuotaStore:
         permit_ttl_s: float,
         task_id: str | None = None,
         stage: str | None = None,
+        estimated_input_tokens: int = 0,
+        priority: str = "required",
+        overload_threshold: int = 3,
         now: datetime | None = None,
     ) -> QuotaDecision:
         if permit_ttl_s <= 0:
             raise ValueError("permit_ttl_s должен быть > 0")
+        est_tokens = max(0, int(estimated_input_tokens))
         async with self._lock:
             current = _ensure_utc(now, self._clock)
-            self._prune_locked(current)
+            day_key = pacific_day_key(current)
+            self._prune_locked(current, day_key)
 
             active_all = [
                 p
@@ -224,21 +417,127 @@ class InMemoryQuotaStore:
             scope_inflight = len(active_scope)
 
             state = self._states.get(scope.key)
-            if (
-                state is not None
-                and state.blocked_until is not None
-                and state.blocked_until > current
-            ):
-                wait_s = max(0.0, (state.blocked_until - current).total_seconds())
+            if state is not None:
+                self._sync_daily_state_locked(state, current, day_key)
+
+            daily_used = state.daily_requests_used if state is not None else 0
+            effective_rpd = policy.effective_rpd(scope)
+            effective_tpm = policy.effective_tpm(scope)
+
+            active_block = self._active_block_locked(state, current)
+            if active_block is not None:
+                blocked_until, blocked_kind = active_block
+                wait_s = max(0.0, (blocked_until - current).total_seconds())
                 return QuotaDecision(
                     granted=False,
                     wait_seconds=wait_s,
                     reason="blocked",
-                    blocked_kind=state.blocked_kind or "unknown",
-                    blocked_until=state.blocked_until,
+                    blocked_kind=blocked_kind,
+                    blocked_until=blocked_until,
                     global_inflight=global_inflight,
                     scope_inflight=scope_inflight,
+                    estimated_input_tokens=est_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
                 )
+
+            grant_as_probe = False
+            if state is not None and state.overload_failures >= max(1, overload_threshold):
+                if (
+                    state.probe_holder_id is not None
+                    and state.probe_expires_at is not None
+                    and state.probe_expires_at > current
+                ):
+                    wait_s = max(0.0, (state.probe_expires_at - current).total_seconds())
+                    return QuotaDecision(
+                        granted=False,
+                        wait_seconds=wait_s,
+                        reason="probe_in_progress",
+                        global_inflight=global_inflight,
+                        scope_inflight=scope_inflight,
+                        estimated_input_tokens=est_tokens,
+                        effective_tpm=effective_tpm,
+                        daily_requests_used=daily_used,
+                        daily_requests_limit=effective_rpd,
+                    )
+                grant_as_probe = True
+
+            if effective_tpm is not None and est_tokens > effective_tpm:
+                return QuotaDecision(
+                    granted=False,
+                    wait_seconds=0.0,
+                    reason="tpm_oversized",
+                    blocked_kind="tpm_oversized",
+                    global_inflight=global_inflight,
+                    scope_inflight=scope_inflight,
+                    estimated_input_tokens=est_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
+                )
+
+            if effective_rpd is not None:
+                total_reserved = sum(
+                    r.reserved_requests
+                    for r in self._reservations.values()
+                    if r.scope.key == scope.key and r.day_key == day_key
+                )
+                own_res = (
+                    self._reservations.get((task_id, scope.key)) if task_id is not None else None
+                )
+                own_reserved = (
+                    own_res.reserved_requests
+                    if own_res is not None and own_res.day_key == day_key
+                    else 0
+                )
+                other_reserved = max(0, total_reserved - own_reserved)
+                midnight_utc = next_pacific_midnight_utc(current)
+                midnight_wait = max(0.0, (midnight_utc - current).total_seconds())
+                if effective_rpd == 0 or daily_used + 1 > effective_rpd:
+                    return QuotaDecision(
+                        granted=False,
+                        wait_seconds=midnight_wait,
+                        reason="rpd_exhausted",
+                        blocked_kind="rpd",
+                        blocked_until=midnight_utc,
+                        global_inflight=global_inflight,
+                        scope_inflight=scope_inflight,
+                        estimated_input_tokens=est_tokens,
+                        effective_tpm=effective_tpm,
+                        daily_requests_used=daily_used,
+                        daily_requests_limit=effective_rpd,
+                    )
+                prod_reserve = policy.production_rpd_reserve_for(scope)
+                if priority == "optional":
+                    if daily_used + total_reserved + prod_reserve + 1 > effective_rpd:
+                        return QuotaDecision(
+                            granted=False,
+                            wait_seconds=midnight_wait,
+                            reason="rpd_reserved_for_required",
+                            blocked_kind="rpd",
+                            blocked_until=midnight_utc,
+                            global_inflight=global_inflight,
+                            scope_inflight=scope_inflight,
+                            estimated_input_tokens=est_tokens,
+                            effective_tpm=effective_tpm,
+                            daily_requests_used=daily_used,
+                            daily_requests_limit=effective_rpd,
+                        )
+                elif own_reserved == 0 and daily_used + other_reserved + 1 > effective_rpd:
+                    return QuotaDecision(
+                        granted=False,
+                        wait_seconds=midnight_wait,
+                        reason="rpd_reserved_for_required",
+                        blocked_kind="rpd",
+                        blocked_until=midnight_utc,
+                        global_inflight=global_inflight,
+                        scope_inflight=scope_inflight,
+                        estimated_input_tokens=est_tokens,
+                        effective_tpm=effective_tpm,
+                        daily_requests_used=daily_used,
+                        daily_requests_limit=effective_rpd,
+                    )
 
             scope_max = policy.max_inflight_for(scope)
             if scope_inflight >= scope_max:
@@ -249,6 +548,10 @@ class InMemoryQuotaStore:
                     reason="scope_inflight",
                     global_inflight=global_inflight,
                     scope_inflight=scope_inflight,
+                    estimated_input_tokens=est_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
                 )
 
             if global_inflight >= policy.global_max_inflight:
@@ -259,6 +562,10 @@ class InMemoryQuotaStore:
                     reason="global_inflight",
                     global_inflight=global_inflight,
                     scope_inflight=scope_inflight,
+                    estimated_input_tokens=est_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
                 )
 
             spacing = policy.min_spacing_seconds(scope)
@@ -274,25 +581,66 @@ class InMemoryQuotaStore:
                     reason="pacing",
                     global_inflight=global_inflight,
                     scope_inflight=scope_inflight,
+                    estimated_input_tokens=est_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
                 )
 
-            window_max = policy.window_max_requests(scope)
-            if window_max is not None:
-                window_start = current - timedelta(seconds=_RPM_WINDOW_SECONDS)
-                window_ts = sorted(
-                    p.acquired_at
+            window_start = current - timedelta(seconds=_RPM_WINDOW_SECONDS)
+            window_permits = sorted(
+                (
+                    p
                     for p in self._permits.values()
-                    if p.scope.key == scope.key and p.acquired_at > window_start
+                    if p.scope.key == scope.key
+                    and p.acquired_at > window_start
+                    and p.outcome != "cancelled_before_send"
+                ),
+                key=lambda item: item.acquired_at,
+            )
+
+            window_max = policy.window_max_requests(scope)
+            if window_max is not None and len(window_permits) >= window_max:
+                blocking_ts = window_permits[len(window_permits) - window_max].acquired_at
+                ready_at = blocking_ts + timedelta(seconds=_RPM_WINDOW_SECONDS)
+                return QuotaDecision(
+                    granted=False,
+                    wait_seconds=max(0.0, (ready_at - current).total_seconds()),
+                    reason="rpm_window",
+                    global_inflight=global_inflight,
+                    scope_inflight=scope_inflight,
+                    estimated_input_tokens=est_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
                 )
-                if len(window_ts) >= window_max:
-                    blocking_ts = window_ts[len(window_ts) - window_max]
-                    ready_at = blocking_ts + timedelta(seconds=_RPM_WINDOW_SECONDS)
+
+            tpm_entries = [
+                (
+                    p.acquired_at,
+                    _effective_permit_tokens(p.estimated_input_tokens, p.actual_input_tokens),
+                )
+                for p in window_permits
+            ]
+            tpm_used = sum(toks for _ts, toks in tpm_entries)
+            if effective_tpm is not None and est_tokens > 0:
+                ready_at = _tpm_ready_at(
+                    tpm_entries,
+                    effective_tpm=effective_tpm,
+                    requested_tokens=est_tokens,
+                )
+                if ready_at is not None:
                     return QuotaDecision(
                         granted=False,
                         wait_seconds=max(0.0, (ready_at - current).total_seconds()),
-                        reason="rpm_window",
+                        reason="tpm_window",
                         global_inflight=global_inflight,
                         scope_inflight=scope_inflight,
+                        estimated_input_tokens=est_tokens,
+                        effective_tpm=effective_tpm,
+                        tpm_window_used=tpm_used,
+                        daily_requests_used=daily_used,
+                        daily_requests_limit=effective_rpd,
                     )
 
             permit_id = uuid4().hex
@@ -306,17 +654,35 @@ class InMemoryQuotaStore:
                 stage=stage,
                 acquired_at=current,
                 expires_at=expires_at,
+                estimated_input_tokens=est_tokens,
+                counted_in_daily=True,
+                is_probe=grant_as_probe,
+                priority=priority,
             )
             self._permits[permit_id] = record
 
             if state is None:
-                state = _MemState(scope=scope)
+                state = _MemState(scope=scope, daily_day_key=day_key)
                 self._states[scope.key] = state
+            self._sync_daily_state_locked(state, current, day_key)
+            state.daily_requests_used += 1
             if spacing is not None:
                 # Ставим строго от текущего момента, чтобы простой или пауза
                 # никогда не накапливали всплеск стартов.
                 state.next_allowed_at = current + timedelta(seconds=spacing)
+            if grant_as_probe:
+                state.probe_holder_id = holder_id
+                state.probe_expires_at = expires_at
             state.updated_at = current
+
+            if priority != "optional" and task_id is not None:
+                own_res = self._reservations.get((task_id, scope.key))
+                if own_res is not None and own_res.day_key == day_key:
+                    if own_res.reserved_requests > 1:
+                        own_res.reserved_requests -= 1
+                        own_res.updated_at = current
+                    else:
+                        self._reservations.pop((task_id, scope.key), None)
 
             permit = QuotaPermit(
                 permit_id=permit_id,
@@ -327,6 +693,9 @@ class InMemoryQuotaStore:
                 stage=stage,
                 acquired_at=current,
                 expires_at=expires_at,
+                estimated_input_tokens=est_tokens,
+                is_probe=grant_as_probe,
+                priority=priority,
             )
             return QuotaDecision(
                 granted=True,
@@ -335,6 +704,12 @@ class InMemoryQuotaStore:
                 reason="granted",
                 global_inflight=global_inflight + 1,
                 scope_inflight=scope_inflight + 1,
+                is_probe=grant_as_probe,
+                estimated_input_tokens=est_tokens,
+                effective_tpm=effective_tpm,
+                tpm_window_used=tpm_used + est_tokens,
+                daily_requests_used=state.daily_requests_used,
+                daily_requests_limit=effective_rpd,
             )
 
     async def renew_permit(
@@ -357,7 +732,12 @@ class InMemoryQuotaStore:
                 or record.expires_at <= current
             ):
                 return False
-            record.expires_at = current + timedelta(seconds=ttl_s)
+            new_expires = current + timedelta(seconds=ttl_s)
+            record.expires_at = new_expires
+            if record.is_probe:
+                state = self._states.get(record.scope.key)
+                if state is not None and state.probe_holder_id == holder_id:
+                    state.probe_expires_at = new_expires
             return True
 
     async def release_permit(
@@ -366,6 +746,7 @@ class InMemoryQuotaStore:
         *,
         holder_id: str | None = None,
         outcome: str = "released",
+        actual_input_tokens: int | None = None,
         now: datetime | None = None,
     ) -> bool:
         async with self._lock:
@@ -377,6 +758,27 @@ class InMemoryQuotaStore:
                 return False
             record.released_at = current
             record.outcome = outcome
+            if actual_input_tokens is not None:
+                record.actual_input_tokens = max(0, int(actual_input_tokens))
+                record.reconciled_at = current
+            state = self._states.get(record.scope.key)
+            if outcome == "cancelled_before_send" and record.counted_in_daily:
+                record.counted_in_daily = False
+                if state is not None and state.daily_day_key == pacific_day_key(record.acquired_at):
+                    state.daily_requests_used = max(0, state.daily_requests_used - 1)
+                if record.priority != "optional" and record.task_id is not None:
+                    res = self._reservations.get((record.task_id, record.scope.key))
+                    if res is not None and res.day_key == pacific_day_key(record.acquired_at):
+                        res.reserved_requests += 1
+                        res.updated_at = current
+            if (
+                record.is_probe
+                and state is not None
+                and state.probe_holder_id == record.holder_id
+                and outcome not in ("ok", "upstream_error", "upstream_unavailable")
+            ):
+                state.probe_holder_id = None
+                state.probe_expires_at = None
             return True
 
     async def record_block(
@@ -392,13 +794,70 @@ class InMemoryQuotaStore:
             target = _ensure_utc(blocked_until, self._clock)
             state = self._states.get(scope.key)
             if state is None:
-                state = _MemState(scope=scope)
+                state = _MemState(scope=scope, daily_day_key=pacific_day_key(current))
                 self._states[scope.key] = state
+            if kind == "rpd" and (
+                state.daily_provider_exhausted_until is None
+                or target > state.daily_provider_exhausted_until
+            ):
+                state.daily_provider_exhausted_until = target
             if state.blocked_until is None or target > state.blocked_until:
                 state.blocked_until = target
                 state.blocked_kind = kind
             state.updated_at = current
+            if (
+                state.daily_provider_exhausted_until is not None
+                and state.daily_provider_exhausted_until > state.blocked_until
+            ):
+                return state.daily_provider_exhausted_until
             return state.blocked_until
+
+    async def record_overload(
+        self,
+        *,
+        scope: QuotaScope,
+        threshold: int = 3,
+        cooldown_s: float = 60.0,
+        now: datetime | None = None,
+    ) -> tuple[bool, datetime | None]:
+        async with self._lock:
+            current = _ensure_utc(now, self._clock)
+            state = self._states.get(scope.key)
+            if state is None:
+                state = _MemState(scope=scope, daily_day_key=pacific_day_key(current))
+                self._states[scope.key] = state
+            was_probing = (
+                state.probe_holder_id is not None
+                and state.probe_expires_at is not None
+                and state.probe_expires_at > current
+            )
+            state.probe_holder_id = None
+            state.probe_expires_at = None
+            state.overload_failures += 1
+            state.updated_at = current
+            if was_probing or state.overload_failures >= max(1, threshold):
+                target = current + timedelta(seconds=max(0.0, float(cooldown_s)))
+                if state.overload_open_until is None or target > state.overload_open_until:
+                    state.overload_open_until = target
+                return True, state.overload_open_until
+            return False, None
+
+    async def record_success(
+        self,
+        *,
+        scope: QuotaScope,
+        now: datetime | None = None,
+    ) -> None:
+        async with self._lock:
+            current = _ensure_utc(now, self._clock)
+            state = self._states.get(scope.key)
+            if state is None:
+                return
+            state.overload_failures = 0
+            state.overload_open_until = None
+            state.probe_holder_id = None
+            state.probe_expires_at = None
+            state.updated_at = current
 
     async def get_block(
         self,
@@ -409,12 +868,178 @@ class InMemoryQuotaStore:
         async with self._lock:
             current = _ensure_utc(now, self._clock)
             state = self._states.get(scope.key)
-            if state is None or state.blocked_until is None or state.blocked_until <= current:
+            active = self._active_block_locked(state, current)
+            if active is None:
                 return None
-            return QuotaBlockState(
+            return QuotaBlockState(scope=scope, blocked_until=active[0], blocked_kind=active[1])
+
+    async def reserve_task_budget(
+        self,
+        *,
+        task_id: str,
+        scope: QuotaScope,
+        required_requests: int,
+        estimated_input_tokens: int = 0,
+        policy: QuotaPacingPolicy,
+        now: datetime | None = None,
+    ) -> TaskReservationDecision:
+        if required_requests < 0:
+            raise ValueError("required_requests должен быть >= 0")
+        async with self._lock:
+            current = _ensure_utc(now, self._clock)
+            day_key = pacific_day_key(current)
+            self._prune_locked(current, day_key)
+            state = self._states.get(scope.key)
+            if state is not None:
+                self._sync_daily_state_locked(state, current, day_key)
+
+            active_block = self._active_block_locked(state, current)
+            if active_block is not None:
+                return TaskReservationDecision(
+                    granted=False,
+                    task_id=task_id,
+                    scope=scope,
+                    reserved_requests=0,
+                    required_requests=required_requests,
+                    available_requests=0,
+                    reason="blocked",
+                    next_available_at=active_block[0],
+                )
+
+            effective_rpd = policy.effective_rpd(scope)
+            if effective_rpd is None:
+                return TaskReservationDecision(
+                    granted=True,
+                    task_id=task_id,
+                    scope=scope,
+                    reserved_requests=0,
+                    required_requests=required_requests,
+                    available_requests=None,
+                    reason="unconfigured",
+                    next_available_at=None,
+                )
+
+            daily_used = state.daily_requests_used if state is not None else 0
+            other_reserved = sum(
+                r.reserved_requests
+                for r in self._reservations.values()
+                if r.scope.key == scope.key and r.day_key == day_key and r.task_id != task_id
+            )
+            available = max(0, effective_rpd - daily_used - other_reserved)
+            if required_requests > available:
+                return TaskReservationDecision(
+                    granted=False,
+                    task_id=task_id,
+                    scope=scope,
+                    reserved_requests=0,
+                    required_requests=required_requests,
+                    available_requests=available,
+                    reason="rpd_insufficient",
+                    next_available_at=next_pacific_midnight_utc(current),
+                )
+
+            if required_requests == 0:
+                self._reservations.pop((task_id, scope.key), None)
+            else:
+                self._reservations[(task_id, scope.key)] = _MemReservation(
+                    task_id=task_id,
+                    scope=scope,
+                    day_key=day_key,
+                    reserved_requests=required_requests,
+                    reserved_input_tokens=max(0, int(estimated_input_tokens)),
+                    updated_at=current,
+                )
+            return TaskReservationDecision(
+                granted=True,
+                task_id=task_id,
                 scope=scope,
-                blocked_until=state.blocked_until,
-                blocked_kind=state.blocked_kind or "unknown",
+                reserved_requests=required_requests,
+                required_requests=required_requests,
+                available_requests=available - required_requests,
+                reason="reserved",
+                next_available_at=None,
+            )
+
+    async def release_task_reservation(
+        self,
+        *,
+        task_id: str,
+        scope: QuotaScope | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        async with self._lock:
+            released = 0
+            keys = [
+                k
+                for k in self._reservations
+                if k[0] == task_id and (scope is None or k[1] == scope.key)
+            ]
+            for key in keys:
+                rec = self._reservations.pop(key)
+                released += rec.reserved_requests
+            return released
+
+    async def budget_snapshot(
+        self,
+        scope: QuotaScope,
+        *,
+        now: datetime | None = None,
+    ) -> ScopeBudgetSnapshot:
+        async with self._lock:
+            current = _ensure_utc(now, self._clock)
+            day_key = pacific_day_key(current)
+            self._prune_locked(current, day_key)
+            state = self._states.get(scope.key)
+            if state is not None:
+                self._sync_daily_state_locked(state, current, day_key)
+
+            window_start = current - timedelta(seconds=_TPM_WINDOW_SECONDS)
+            tpm_used = sum(
+                _effective_permit_tokens(p.estimated_input_tokens, p.actual_input_tokens)
+                for p in self._permits.values()
+                if p.scope.key == scope.key
+                and p.acquired_at > window_start
+                and p.outcome != "cancelled_before_send"
+            )
+            reserved = sum(
+                r.reserved_requests
+                for r in self._reservations.values()
+                if r.scope.key == scope.key and r.day_key == day_key
+            )
+            probe_active = bool(
+                state is not None
+                and state.probe_holder_id is not None
+                and state.probe_expires_at is not None
+                and state.probe_expires_at > current
+            )
+            return ScopeBudgetSnapshot(
+                scope=scope,
+                day_key=day_key,
+                tpm_window_used=tpm_used,
+                daily_requests_used=state.daily_requests_used if state is not None else 0,
+                daily_requests_reserved=reserved,
+                blocked_until=state.blocked_until
+                if state is not None
+                and state.blocked_until is not None
+                and state.blocked_until > current
+                else None,
+                blocked_kind=state.blocked_kind
+                if state is not None
+                and state.blocked_until is not None
+                and state.blocked_until > current
+                else None,
+                daily_provider_exhausted_until=state.daily_provider_exhausted_until
+                if state is not None
+                and state.daily_provider_exhausted_until is not None
+                and state.daily_provider_exhausted_until > current
+                else None,
+                overload_failures=state.overload_failures if state is not None else 0,
+                overload_open_until=state.overload_open_until
+                if state is not None
+                and state.overload_open_until is not None
+                and state.overload_open_until > current
+                else None,
+                probe_active=probe_active,
             )
 
     async def active_counts(
@@ -434,7 +1059,7 @@ class InMemoryQuotaStore:
 
 
 class PostgresQuotaStore:
-    """Координация темпа, блокировок и разрешений через PostgreSQL (и SQLite в тестах).
+    """Координация темпа, бюджета токенов/суток и блокировок через PostgreSQL (и SQLite в тестах).
 
     Все операции выполняются в коротких транзакциях:
     - На PostgreSQL сериализация критической секции идёт через `pg_advisory_xact_lock`,
@@ -470,6 +1095,32 @@ class PostgresQuotaStore:
             {"key": _PG_PACING_LOCK_KEY},
         )
 
+    @staticmethod
+    def _sync_daily_row(state: QuotaPacingStateRow, current: datetime, day_key: str) -> None:
+        if state.daily_day_key != day_key:
+            state.daily_day_key = day_key
+            state.daily_requests_used = 0
+            exhausted_until = _as_utc(state.daily_provider_exhausted_until)
+            if exhausted_until is not None and exhausted_until <= current:
+                state.daily_provider_exhausted_until = None
+
+    @staticmethod
+    def _active_block_row(
+        state: QuotaPacingStateRow | None, current: datetime
+    ) -> tuple[datetime, str] | None:
+        if state is None:
+            return None
+        exhausted = _as_utc(state.daily_provider_exhausted_until)
+        if exhausted is not None and exhausted > current:
+            return exhausted, "rpd"
+        blocked_until = _as_utc(state.blocked_until)
+        if blocked_until is not None and blocked_until > current:
+            return blocked_until, state.blocked_kind or "unknown"
+        overload_until = _as_utc(state.overload_open_until)
+        if overload_until is not None and overload_until > current:
+            return overload_until, "upstream_5xx"
+        return None
+
     async def try_acquire(
         self,
         *,
@@ -480,13 +1131,15 @@ class PostgresQuotaStore:
         permit_ttl_s: float,
         task_id: str | None = None,
         stage: str | None = None,
+        estimated_input_tokens: int = 0,
+        priority: str = "required",
+        overload_threshold: int = 3,
         now: datetime | None = None,
     ) -> QuotaDecision:
         if permit_ttl_s <= 0:
             raise ValueError("permit_ttl_s должен быть > 0")
         current = _ensure_utc(now, self._clock)
-        # Для SQLite берём локальный asyncio.Lock до открытия сессии;
-        # на PostgreSQL параллельные вызовы сериализуются через pg_advisory_xact_lock.
+        est_tokens = max(0, int(estimated_input_tokens))
         if await self._is_postgresql():
             return await self._try_acquire_tx(
                 scope=scope,
@@ -496,6 +1149,9 @@ class PostgresQuotaStore:
                 permit_ttl_s=permit_ttl_s,
                 task_id=task_id,
                 stage=stage,
+                estimated_input_tokens=est_tokens,
+                priority=priority,
+                overload_threshold=overload_threshold,
                 current=current,
                 use_pg_lock=True,
             )
@@ -508,6 +1164,9 @@ class PostgresQuotaStore:
                 permit_ttl_s=permit_ttl_s,
                 task_id=task_id,
                 stage=stage,
+                estimated_input_tokens=est_tokens,
+                priority=priority,
+                overload_threshold=overload_threshold,
                 current=current,
                 use_pg_lock=False,
             )
@@ -522,9 +1181,13 @@ class PostgresQuotaStore:
         permit_ttl_s: float,
         task_id: str | None,
         stage: str | None,
+        estimated_input_tokens: int,
+        priority: str,
+        overload_threshold: int,
         current: datetime,
         use_pg_lock: bool,
     ) -> QuotaDecision:
+        day_key = pacific_day_key(current)
         async with self._session_factory() as session:
             if use_pg_lock:
                 await self._acquire_xact_lock(session)
@@ -540,6 +1203,9 @@ class PostgresQuotaStore:
                         ),
                     )
                 )
+            )
+            await session.execute(
+                sa_delete(QuotaTaskReservationRow).where(QuotaTaskReservationRow.day_key != day_key)
             )
 
             # Явно закрываем протухшие разрешения внутри транзакции под блокировкой,
@@ -569,23 +1235,143 @@ class PostgresQuotaStore:
             scope_inflight = len(active_scope_exp)
 
             state = await session.get(QuotaPacingStateRow, scope.key)
-            state_blocked_until = _as_utc(state.blocked_until) if state is not None else None
-            if (
-                state is not None
-                and state_blocked_until is not None
-                and state_blocked_until > current
-            ):
-                wait_s = max(0.0, (state_blocked_until - current).total_seconds())
+            if state is not None:
+                self._sync_daily_row(state, current, day_key)
+
+            daily_used = int(state.daily_requests_used or 0) if state is not None else 0
+            effective_rpd = policy.effective_rpd(scope)
+            effective_tpm = policy.effective_tpm(scope)
+
+            active_block = self._active_block_row(state, current)
+            if active_block is not None:
+                blocked_until, blocked_kind = active_block
+                wait_s = max(0.0, (blocked_until - current).total_seconds())
                 await session.commit()
                 return QuotaDecision(
                     granted=False,
                     wait_seconds=wait_s,
                     reason="blocked",
-                    blocked_kind=state.blocked_kind or "unknown",
-                    blocked_until=state_blocked_until,
+                    blocked_kind=blocked_kind,
+                    blocked_until=blocked_until,
                     global_inflight=global_inflight,
                     scope_inflight=scope_inflight,
+                    estimated_input_tokens=estimated_input_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
                 )
+
+            grant_as_probe = False
+            if state is not None and int(state.overload_failures or 0) >= max(
+                1, overload_threshold
+            ):
+                probe_exp = _as_utc(state.probe_expires_at)
+                if (
+                    state.probe_holder_id is not None
+                    and probe_exp is not None
+                    and probe_exp > current
+                ):
+                    wait_s = max(0.0, (probe_exp - current).total_seconds())
+                    await session.commit()
+                    return QuotaDecision(
+                        granted=False,
+                        wait_seconds=wait_s,
+                        reason="probe_in_progress",
+                        global_inflight=global_inflight,
+                        scope_inflight=scope_inflight,
+                        estimated_input_tokens=estimated_input_tokens,
+                        effective_tpm=effective_tpm,
+                        daily_requests_used=daily_used,
+                        daily_requests_limit=effective_rpd,
+                    )
+                grant_as_probe = True
+
+            if effective_tpm is not None and estimated_input_tokens > effective_tpm:
+                await session.commit()
+                return QuotaDecision(
+                    granted=False,
+                    wait_seconds=0.0,
+                    reason="tpm_oversized",
+                    blocked_kind="tpm_oversized",
+                    global_inflight=global_inflight,
+                    scope_inflight=scope_inflight,
+                    estimated_input_tokens=estimated_input_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
+                )
+
+            res_rows = (
+                (
+                    await session.execute(
+                        select(QuotaTaskReservationRow).where(
+                            QuotaTaskReservationRow.scope_key == scope.key,
+                            QuotaTaskReservationRow.day_key == day_key,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            own_res_row: QuotaTaskReservationRow | None = None
+            total_reserved = 0
+            for r in res_rows:
+                total_reserved += int(r.reserved_requests or 0)
+                if task_id is not None and r.task_id == task_id:
+                    own_res_row = r
+            own_reserved = int(own_res_row.reserved_requests or 0) if own_res_row is not None else 0
+            other_reserved = max(0, total_reserved - own_reserved)
+
+            if effective_rpd is not None:
+                midnight_utc = next_pacific_midnight_utc(current)
+                midnight_wait = max(0.0, (midnight_utc - current).total_seconds())
+                if effective_rpd == 0 or daily_used + 1 > effective_rpd:
+                    await session.commit()
+                    return QuotaDecision(
+                        granted=False,
+                        wait_seconds=midnight_wait,
+                        reason="rpd_exhausted",
+                        blocked_kind="rpd",
+                        blocked_until=midnight_utc,
+                        global_inflight=global_inflight,
+                        scope_inflight=scope_inflight,
+                        estimated_input_tokens=estimated_input_tokens,
+                        effective_tpm=effective_tpm,
+                        daily_requests_used=daily_used,
+                        daily_requests_limit=effective_rpd,
+                    )
+                prod_reserve = policy.production_rpd_reserve_for(scope)
+                if priority == "optional":
+                    if daily_used + total_reserved + prod_reserve + 1 > effective_rpd:
+                        await session.commit()
+                        return QuotaDecision(
+                            granted=False,
+                            wait_seconds=midnight_wait,
+                            reason="rpd_reserved_for_required",
+                            blocked_kind="rpd",
+                            blocked_until=midnight_utc,
+                            global_inflight=global_inflight,
+                            scope_inflight=scope_inflight,
+                            estimated_input_tokens=estimated_input_tokens,
+                            effective_tpm=effective_tpm,
+                            daily_requests_used=daily_used,
+                            daily_requests_limit=effective_rpd,
+                        )
+                elif own_reserved == 0 and daily_used + other_reserved + 1 > effective_rpd:
+                    await session.commit()
+                    return QuotaDecision(
+                        granted=False,
+                        wait_seconds=midnight_wait,
+                        reason="rpd_reserved_for_required",
+                        blocked_kind="rpd",
+                        blocked_until=midnight_utc,
+                        global_inflight=global_inflight,
+                        scope_inflight=scope_inflight,
+                        estimated_input_tokens=estimated_input_tokens,
+                        effective_tpm=effective_tpm,
+                        daily_requests_used=daily_used,
+                        daily_requests_limit=effective_rpd,
+                    )
 
             scope_max = policy.max_inflight_for(scope)
             if scope_inflight >= scope_max:
@@ -597,6 +1383,10 @@ class PostgresQuotaStore:
                     reason="scope_inflight",
                     global_inflight=global_inflight,
                     scope_inflight=scope_inflight,
+                    estimated_input_tokens=estimated_input_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
                 )
 
             if global_inflight >= policy.global_max_inflight:
@@ -608,6 +1398,10 @@ class PostgresQuotaStore:
                     reason="global_inflight",
                     global_inflight=global_inflight,
                     scope_inflight=scope_inflight,
+                    estimated_input_tokens=estimated_input_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
                 )
 
             spacing = policy.min_spacing_seconds(scope)
@@ -624,36 +1418,74 @@ class PostgresQuotaStore:
                     reason="pacing",
                     global_inflight=global_inflight,
                     scope_inflight=scope_inflight,
+                    estimated_input_tokens=estimated_input_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
                 )
 
-            window_max = policy.window_max_requests(scope)
-            if window_max is not None:
-                window_start = current - timedelta(seconds=_RPM_WINDOW_SECONDS)
-                window_rows = (
-                    (
-                        await session.execute(
-                            select(QuotaPermitRow.acquired_at)
-                            .where(
-                                QuotaPermitRow.scope_key == scope.key,
-                                QuotaPermitRow.acquired_at > window_start,
-                            )
-                            .order_by(QuotaPermitRow.acquired_at.asc())
-                        )
+            window_start = current - timedelta(seconds=_RPM_WINDOW_SECONDS)
+            window_rows = (
+                await session.execute(
+                    select(
+                        QuotaPermitRow.acquired_at,
+                        QuotaPermitRow.estimated_input_tokens,
+                        QuotaPermitRow.actual_input_tokens,
+                        QuotaPermitRow.outcome,
                     )
-                    .scalars()
-                    .all()
+                    .where(
+                        QuotaPermitRow.scope_key == scope.key,
+                        QuotaPermitRow.acquired_at > window_start,
+                    )
+                    .order_by(QuotaPermitRow.acquired_at.asc())
                 )
-                window_ts = [_as_utc(ts) or current for ts in window_rows]
-                if len(window_ts) >= window_max:
-                    blocking_ts = window_ts[len(window_ts) - window_max]
-                    ready_at = blocking_ts + timedelta(seconds=_RPM_WINDOW_SECONDS)
+            ).all()
+            valid_window = [
+                (
+                    _as_utc(acq) or current,
+                    _effective_permit_tokens(int(est or 0), act),
+                )
+                for acq, est, act, out in window_rows
+                if out != "cancelled_before_send"
+            ]
+
+            window_max = policy.window_max_requests(scope)
+            if window_max is not None and len(valid_window) >= window_max:
+                blocking_ts = valid_window[len(valid_window) - window_max][0]
+                ready_at = blocking_ts + timedelta(seconds=_RPM_WINDOW_SECONDS)
+                await session.commit()
+                return QuotaDecision(
+                    granted=False,
+                    wait_seconds=max(0.0, (ready_at - current).total_seconds()),
+                    reason="rpm_window",
+                    global_inflight=global_inflight,
+                    scope_inflight=scope_inflight,
+                    estimated_input_tokens=estimated_input_tokens,
+                    effective_tpm=effective_tpm,
+                    daily_requests_used=daily_used,
+                    daily_requests_limit=effective_rpd,
+                )
+
+            tpm_used = sum(toks for _ts, toks in valid_window)
+            if effective_tpm is not None and estimated_input_tokens > 0:
+                ready_at = _tpm_ready_at(
+                    valid_window,
+                    effective_tpm=effective_tpm,
+                    requested_tokens=estimated_input_tokens,
+                )
+                if ready_at is not None:
                     await session.commit()
                     return QuotaDecision(
                         granted=False,
                         wait_seconds=max(0.0, (ready_at - current).total_seconds()),
-                        reason="rpm_window",
+                        reason="tpm_window",
                         global_inflight=global_inflight,
                         scope_inflight=scope_inflight,
+                        estimated_input_tokens=estimated_input_tokens,
+                        effective_tpm=effective_tpm,
+                        tpm_window_used=tpm_used,
+                        daily_requests_used=daily_used,
+                        daily_requests_limit=effective_rpd,
                     )
 
             permit_id = uuid4().hex
@@ -672,27 +1504,51 @@ class PostgresQuotaStore:
                     expires_at=expires_at,
                     released_at=None,
                     outcome=None,
+                    estimated_input_tokens=estimated_input_tokens,
+                    actual_input_tokens=None,
+                    reconciled_at=None,
+                    counted_in_daily=True,
+                    is_probe=grant_as_probe,
+                    priority=priority,
                 )
             )
             next_allowed = (
                 current + timedelta(seconds=spacing) if spacing is not None else state_next_allowed
             )
             if state is None:
-                session.add(
-                    QuotaPacingStateRow(
-                        scope_key=scope.key,
-                        project_group=scope.project_group,
-                        model_group=scope.model_group,
-                        next_allowed_at=next_allowed,
-                        blocked_until=None,
-                        blocked_kind=None,
-                        updated_at=current,
-                    )
+                state = QuotaPacingStateRow(
+                    scope_key=scope.key,
+                    project_group=scope.project_group,
+                    model_group=scope.model_group,
+                    next_allowed_at=next_allowed,
+                    blocked_until=None,
+                    blocked_kind=None,
+                    daily_day_key=day_key,
+                    daily_requests_used=1,
+                    daily_provider_exhausted_until=None,
+                    overload_failures=0,
+                    overload_open_until=None,
+                    probe_holder_id=holder_id if grant_as_probe else None,
+                    probe_expires_at=expires_at if grant_as_probe else None,
+                    updated_at=current,
                 )
+                session.add(state)
             else:
+                self._sync_daily_row(state, current, day_key)
+                state.daily_requests_used = int(state.daily_requests_used or 0) + 1
                 if spacing is not None:
                     state.next_allowed_at = next_allowed
+                if grant_as_probe:
+                    state.probe_holder_id = holder_id
+                    state.probe_expires_at = expires_at
                 state.updated_at = current
+
+            if priority != "optional" and own_res_row is not None:
+                if int(own_res_row.reserved_requests or 0) > 1:
+                    own_res_row.reserved_requests = int(own_res_row.reserved_requests) - 1
+                    own_res_row.updated_at = current
+                else:
+                    await session.delete(own_res_row)
 
             await session.commit()
 
@@ -705,6 +1561,9 @@ class PostgresQuotaStore:
                 stage=stage,
                 acquired_at=current,
                 expires_at=expires_at,
+                estimated_input_tokens=estimated_input_tokens,
+                is_probe=grant_as_probe,
+                priority=priority,
             )
             return QuotaDecision(
                 granted=True,
@@ -713,6 +1572,12 @@ class PostgresQuotaStore:
                 reason="granted",
                 global_inflight=global_inflight + 1,
                 scope_inflight=scope_inflight + 1,
+                is_probe=grant_as_probe,
+                estimated_input_tokens=estimated_input_tokens,
+                effective_tpm=effective_tpm,
+                tpm_window_used=tpm_used + estimated_input_tokens,
+                daily_requests_used=int(state.daily_requests_used),
+                daily_requests_limit=effective_rpd,
             )
 
     async def renew_permit(
@@ -727,34 +1592,33 @@ class PostgresQuotaStore:
             raise ValueError("ttl_s должен быть > 0")
         current = _ensure_utc(now, self._clock)
         new_expires = current + timedelta(seconds=ttl_s)
-        if await self._is_postgresql():
+        is_pg = await self._is_postgresql()
+
+        async def _do_renew(use_pg_lock: bool) -> bool:
             async with self._session_factory() as session:
-                await self._acquire_xact_lock(session)
-                result = await session.execute(
-                    sa_update(QuotaPermitRow)
-                    .where(
-                        QuotaPermitRow.permit_id == permit_id,
-                        QuotaPermitRow.holder_id == holder_id,
-                        QuotaPermitRow.released_at.is_(None),
-                        QuotaPermitRow.expires_at > current,
-                    )
-                    .values(expires_at=new_expires)
-                )
+                if use_pg_lock:
+                    await self._acquire_xact_lock(session)
+                row = await session.get(QuotaPermitRow, permit_id)
+                if (
+                    row is None
+                    or row.holder_id != holder_id
+                    or row.released_at is not None
+                    or (_as_utc(row.expires_at) or current) <= current
+                ):
+                    await session.commit()
+                    return False
+                row.expires_at = new_expires
+                if row.is_probe:
+                    state = await session.get(QuotaPacingStateRow, row.scope_key)
+                    if state is not None and state.probe_holder_id == holder_id:
+                        state.probe_expires_at = new_expires
                 await session.commit()
-                return bool(result.rowcount and result.rowcount > 0)
-        async with self._sqlite_lock, self._session_factory() as session:
-            result = await session.execute(
-                sa_update(QuotaPermitRow)
-                .where(
-                    QuotaPermitRow.permit_id == permit_id,
-                    QuotaPermitRow.holder_id == holder_id,
-                    QuotaPermitRow.released_at.is_(None),
-                    QuotaPermitRow.expires_at > current,
-                )
-                .values(expires_at=new_expires)
-            )
-            await session.commit()
-            return bool(result.rowcount and result.rowcount > 0)
+                return True
+
+        if is_pg:
+            return await _do_renew(True)
+        async with self._sqlite_lock:
+            return await _do_renew(False)
 
     async def release_permit(
         self,
@@ -762,23 +1626,56 @@ class PostgresQuotaStore:
         *,
         holder_id: str | None = None,
         outcome: str = "released",
+        actual_input_tokens: int | None = None,
         now: datetime | None = None,
     ) -> bool:
         current = _ensure_utc(now, self._clock)
-        clauses = [
-            QuotaPermitRow.permit_id == permit_id,
-            QuotaPermitRow.released_at.is_(None),
-        ]
-        if holder_id is not None:
-            clauses.append(QuotaPermitRow.holder_id == holder_id)
-        async with self._session_factory() as session:
-            result = await session.execute(
-                sa_update(QuotaPermitRow)
-                .where(*clauses)
-                .values(released_at=current, outcome=outcome)
-            )
-            await session.commit()
-            return bool(result.rowcount and result.rowcount > 0)
+        is_pg = await self._is_postgresql()
+
+        async def _do_release(use_pg_lock: bool) -> bool:
+            async with self._session_factory() as session:
+                if use_pg_lock:
+                    await self._acquire_xact_lock(session)
+                row = await session.get(QuotaPermitRow, permit_id)
+                if row is None or row.released_at is not None:
+                    await session.commit()
+                    return False
+                if holder_id is not None and row.holder_id != holder_id:
+                    await session.commit()
+                    return False
+                row.released_at = current
+                row.outcome = outcome
+                if actual_input_tokens is not None:
+                    row.actual_input_tokens = max(0, int(actual_input_tokens))
+                    row.reconciled_at = current
+                state = await session.get(QuotaPacingStateRow, row.scope_key)
+                if outcome == "cancelled_before_send" and row.counted_in_daily:
+                    row.counted_in_daily = False
+                    acq_day = pacific_day_key(_as_utc(row.acquired_at) or current)
+                    if state is not None and state.daily_day_key == acq_day:
+                        state.daily_requests_used = max(0, int(state.daily_requests_used or 0) - 1)
+                    if row.priority != "optional" and row.task_id is not None:
+                        res = await session.get(
+                            QuotaTaskReservationRow, (row.task_id, row.scope_key)
+                        )
+                        if res is not None and res.day_key == acq_day:
+                            res.reserved_requests = int(res.reserved_requests or 0) + 1
+                            res.updated_at = current
+                if (
+                    row.is_probe
+                    and state is not None
+                    and state.probe_holder_id == row.holder_id
+                    and outcome not in ("ok", "upstream_error", "upstream_unavailable")
+                ):
+                    state.probe_holder_id = None
+                    state.probe_expires_at = None
+                await session.commit()
+                return True
+
+        if is_pg:
+            return await _do_release(True)
+        async with self._sqlite_lock:
+            return await _do_release(False)
 
     async def record_block(
         self,
@@ -798,19 +1695,29 @@ class PostgresQuotaStore:
                     await self._acquire_xact_lock(session)
                 state = await session.get(QuotaPacingStateRow, scope.key)
                 if state is None:
-                    session.add(
-                        QuotaPacingStateRow(
-                            scope_key=scope.key,
-                            project_group=scope.project_group,
-                            model_group=scope.model_group,
-                            next_allowed_at=None,
-                            blocked_until=target,
-                            blocked_kind=kind,
-                            updated_at=current,
-                        )
+                    state = QuotaPacingStateRow(
+                        scope_key=scope.key,
+                        project_group=scope.project_group,
+                        model_group=scope.model_group,
+                        next_allowed_at=None,
+                        blocked_until=target,
+                        blocked_kind=kind,
+                        daily_day_key=pacific_day_key(current),
+                        daily_requests_used=0,
+                        daily_provider_exhausted_until=target if kind == "rpd" else None,
+                        overload_failures=0,
+                        overload_open_until=None,
+                        probe_holder_id=None,
+                        probe_expires_at=None,
+                        updated_at=current,
                     )
+                    session.add(state)
                     effective = target
                 else:
+                    if kind == "rpd":
+                        existing_rpd = _as_utc(state.daily_provider_exhausted_until)
+                        if existing_rpd is None or target > existing_rpd:
+                            state.daily_provider_exhausted_until = target
                     existing = _as_utc(state.blocked_until)
                     if existing is None or target > existing:
                         state.blocked_until = target
@@ -818,6 +1725,9 @@ class PostgresQuotaStore:
                         effective = target
                     else:
                         effective = existing
+                    rpd_until = _as_utc(state.daily_provider_exhausted_until)
+                    if rpd_until is not None and rpd_until > effective:
+                        effective = rpd_until
                     state.updated_at = current
                 await session.commit()
                 return effective
@@ -826,6 +1736,97 @@ class PostgresQuotaStore:
             return await _do_record(True)
         async with self._sqlite_lock:
             return await _do_record(False)
+
+    async def record_overload(
+        self,
+        *,
+        scope: QuotaScope,
+        threshold: int = 3,
+        cooldown_s: float = 60.0,
+        now: datetime | None = None,
+    ) -> tuple[bool, datetime | None]:
+        current = _ensure_utc(now, self._clock)
+        is_pg = await self._is_postgresql()
+
+        async def _do_overload(use_pg_lock: bool) -> tuple[bool, datetime | None]:
+            async with self._session_factory() as session:
+                if use_pg_lock:
+                    await self._acquire_xact_lock(session)
+                state = await session.get(QuotaPacingStateRow, scope.key)
+                if state is None:
+                    state = QuotaPacingStateRow(
+                        scope_key=scope.key,
+                        project_group=scope.project_group,
+                        model_group=scope.model_group,
+                        next_allowed_at=None,
+                        blocked_until=None,
+                        blocked_kind=None,
+                        daily_day_key=pacific_day_key(current),
+                        daily_requests_used=0,
+                        daily_provider_exhausted_until=None,
+                        overload_failures=0,
+                        overload_open_until=None,
+                        probe_holder_id=None,
+                        probe_expires_at=None,
+                        updated_at=current,
+                    )
+                    session.add(state)
+                probe_exp = _as_utc(state.probe_expires_at)
+                was_probing = (
+                    state.probe_holder_id is not None
+                    and probe_exp is not None
+                    and probe_exp > current
+                )
+                state.probe_holder_id = None
+                state.probe_expires_at = None
+                state.overload_failures = int(state.overload_failures or 0) + 1
+                state.updated_at = current
+                opened = False
+                open_until: datetime | None = None
+                if was_probing or state.overload_failures >= max(1, threshold):
+                    target = current + timedelta(seconds=max(0.0, float(cooldown_s)))
+                    existing = _as_utc(state.overload_open_until)
+                    if existing is None or target > existing:
+                        state.overload_open_until = target
+                        open_until = target
+                    else:
+                        open_until = existing
+                    opened = True
+                await session.commit()
+                return opened, open_until
+
+        if is_pg:
+            return await _do_overload(True)
+        async with self._sqlite_lock:
+            return await _do_overload(False)
+
+    async def record_success(
+        self,
+        *,
+        scope: QuotaScope,
+        now: datetime | None = None,
+    ) -> None:
+        current = _ensure_utc(now, self._clock)
+        is_pg = await self._is_postgresql()
+
+        async def _do_success(use_pg_lock: bool) -> None:
+            async with self._session_factory() as session:
+                if use_pg_lock:
+                    await self._acquire_xact_lock(session)
+                state = await session.get(QuotaPacingStateRow, scope.key)
+                if state is not None:
+                    state.overload_failures = 0
+                    state.overload_open_until = None
+                    state.probe_holder_id = None
+                    state.probe_expires_at = None
+                    state.updated_at = current
+                await session.commit()
+
+        if is_pg:
+            await _do_success(True)
+            return
+        async with self._sqlite_lock:
+            await _do_success(False)
 
     async def get_block(
         self,
@@ -836,15 +1837,244 @@ class PostgresQuotaStore:
         current = _ensure_utc(now, self._clock)
         async with self._session_factory() as session:
             state = await session.get(QuotaPacingStateRow, scope.key)
-            if state is None:
+            active = self._active_block_row(state, current)
+            if active is None:
                 return None
-            blocked_until = _as_utc(state.blocked_until)
-            if blocked_until is None or blocked_until <= current:
-                return None
-            return QuotaBlockState(
+            return QuotaBlockState(scope=scope, blocked_until=active[0], blocked_kind=active[1])
+
+    async def reserve_task_budget(
+        self,
+        *,
+        task_id: str,
+        scope: QuotaScope,
+        required_requests: int,
+        estimated_input_tokens: int = 0,
+        policy: QuotaPacingPolicy,
+        now: datetime | None = None,
+    ) -> TaskReservationDecision:
+        if required_requests < 0:
+            raise ValueError("required_requests должен быть >= 0")
+        current = _ensure_utc(now, self._clock)
+        day_key = pacific_day_key(current)
+        is_pg = await self._is_postgresql()
+
+        async def _do_reserve(use_pg_lock: bool) -> TaskReservationDecision:
+            async with self._session_factory() as session:
+                if use_pg_lock:
+                    await self._acquire_xact_lock(session)
+                await session.execute(
+                    sa_delete(QuotaTaskReservationRow).where(
+                        QuotaTaskReservationRow.day_key != day_key
+                    )
+                )
+                state = await session.get(QuotaPacingStateRow, scope.key)
+                if state is not None:
+                    self._sync_daily_row(state, current, day_key)
+                active_block = self._active_block_row(state, current)
+                if active_block is not None:
+                    await session.commit()
+                    return TaskReservationDecision(
+                        granted=False,
+                        task_id=task_id,
+                        scope=scope,
+                        reserved_requests=0,
+                        required_requests=required_requests,
+                        available_requests=0,
+                        reason="blocked",
+                        next_available_at=active_block[0],
+                    )
+                effective_rpd = policy.effective_rpd(scope)
+                if effective_rpd is None:
+                    await session.commit()
+                    return TaskReservationDecision(
+                        granted=True,
+                        task_id=task_id,
+                        scope=scope,
+                        reserved_requests=0,
+                        required_requests=required_requests,
+                        available_requests=None,
+                        reason="unconfigured",
+                        next_available_at=None,
+                    )
+                daily_used = int(state.daily_requests_used or 0) if state is not None else 0
+                res_rows = (
+                    (
+                        await session.execute(
+                            select(QuotaTaskReservationRow).where(
+                                QuotaTaskReservationRow.scope_key == scope.key,
+                                QuotaTaskReservationRow.day_key == day_key,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                other_reserved = sum(
+                    int(r.reserved_requests or 0) for r in res_rows if r.task_id != task_id
+                )
+                available = max(0, effective_rpd - daily_used - other_reserved)
+                if required_requests > available:
+                    await session.commit()
+                    return TaskReservationDecision(
+                        granted=False,
+                        task_id=task_id,
+                        scope=scope,
+                        reserved_requests=0,
+                        required_requests=required_requests,
+                        available_requests=available,
+                        reason="rpd_insufficient",
+                        next_available_at=next_pacific_midnight_utc(current),
+                    )
+                existing = await session.get(QuotaTaskReservationRow, (task_id, scope.key))
+                if required_requests == 0:
+                    if existing is not None:
+                        await session.delete(existing)
+                elif existing is None:
+                    session.add(
+                        QuotaTaskReservationRow(
+                            task_id=task_id,
+                            scope_key=scope.key,
+                            project_group=scope.project_group,
+                            model_group=scope.model_group,
+                            day_key=day_key,
+                            reserved_requests=required_requests,
+                            reserved_input_tokens=max(0, int(estimated_input_tokens)),
+                            updated_at=current,
+                        )
+                    )
+                else:
+                    existing.day_key = day_key
+                    existing.reserved_requests = required_requests
+                    existing.reserved_input_tokens = max(0, int(estimated_input_tokens))
+                    existing.updated_at = current
+                await session.commit()
+                return TaskReservationDecision(
+                    granted=True,
+                    task_id=task_id,
+                    scope=scope,
+                    reserved_requests=required_requests,
+                    required_requests=required_requests,
+                    available_requests=available - required_requests,
+                    reason="reserved",
+                    next_available_at=None,
+                )
+
+        if is_pg:
+            return await _do_reserve(True)
+        async with self._sqlite_lock:
+            return await _do_reserve(False)
+
+    async def release_task_reservation(
+        self,
+        *,
+        task_id: str,
+        scope: QuotaScope | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        is_pg = await self._is_postgresql()
+
+        async def _do_release_res(use_pg_lock: bool) -> int:
+            async with self._session_factory() as session:
+                if use_pg_lock:
+                    await self._acquire_xact_lock(session)
+                clauses = [QuotaTaskReservationRow.task_id == task_id]
+                if scope is not None:
+                    clauses.append(QuotaTaskReservationRow.scope_key == scope.key)
+                rows = (
+                    (await session.execute(select(QuotaTaskReservationRow).where(*clauses)))
+                    .scalars()
+                    .all()
+                )
+                released = sum(int(r.reserved_requests or 0) for r in rows)
+                for row in rows:
+                    await session.delete(row)
+                await session.commit()
+                return released
+
+        if is_pg:
+            return await _do_release_res(True)
+        async with self._sqlite_lock:
+            return await _do_release_res(False)
+
+    async def budget_snapshot(
+        self,
+        scope: QuotaScope,
+        *,
+        now: datetime | None = None,
+    ) -> ScopeBudgetSnapshot:
+        current = _ensure_utc(now, self._clock)
+        day_key = pacific_day_key(current)
+        window_start = current - timedelta(seconds=_TPM_WINDOW_SECONDS)
+        async with self._session_factory() as session:
+            state = await session.get(QuotaPacingStateRow, scope.key)
+            daily_used = 0
+            blocked_until: datetime | None = None
+            blocked_kind: str | None = None
+            rpd_exhausted_until: datetime | None = None
+            overload_failures = 0
+            overload_open_until: datetime | None = None
+            probe_active = False
+            if state is not None:
+                if state.daily_day_key == day_key:
+                    daily_used = int(state.daily_requests_used or 0)
+                bu = _as_utc(state.blocked_until)
+                if bu is not None and bu > current:
+                    blocked_until = bu
+                    blocked_kind = state.blocked_kind
+                ru = _as_utc(state.daily_provider_exhausted_until)
+                if ru is not None and ru > current:
+                    rpd_exhausted_until = ru
+                overload_failures = int(state.overload_failures or 0)
+                ou = _as_utc(state.overload_open_until)
+                if ou is not None and ou > current:
+                    overload_open_until = ou
+                pe = _as_utc(state.probe_expires_at)
+                probe_active = bool(
+                    state.probe_holder_id is not None and pe is not None and pe > current
+                )
+
+            window_rows = (
+                await session.execute(
+                    select(
+                        QuotaPermitRow.estimated_input_tokens,
+                        QuotaPermitRow.actual_input_tokens,
+                        QuotaPermitRow.outcome,
+                    ).where(
+                        QuotaPermitRow.scope_key == scope.key,
+                        QuotaPermitRow.acquired_at > window_start,
+                    )
+                )
+            ).all()
+            tpm_used = sum(
+                _effective_permit_tokens(int(est or 0), act)
+                for est, act, out in window_rows
+                if out != "cancelled_before_send"
+            )
+            res_rows = (
+                (
+                    await session.execute(
+                        select(QuotaTaskReservationRow.reserved_requests).where(
+                            QuotaTaskReservationRow.scope_key == scope.key,
+                            QuotaTaskReservationRow.day_key == day_key,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            reserved = sum(int(val or 0) for val in res_rows)
+            return ScopeBudgetSnapshot(
                 scope=scope,
+                day_key=day_key,
+                tpm_window_used=tpm_used,
+                daily_requests_used=daily_used,
+                daily_requests_reserved=reserved,
                 blocked_until=blocked_until,
-                blocked_kind=state.blocked_kind or "unknown",
+                blocked_kind=blocked_kind,
+                daily_provider_exhausted_until=rpd_exhausted_until,
+                overload_failures=overload_failures,
+                overload_open_until=overload_open_until,
+                probe_active=probe_active,
             )
 
     async def active_counts(

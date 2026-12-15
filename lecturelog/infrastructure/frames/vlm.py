@@ -33,6 +33,10 @@ from lecturelog.infrastructure.llm.telemetry import (
     record_skipped_operation,
     skip_reason_for,
 )
+from lecturelog.infrastructure.llm.token_estimator import (
+    estimate_input_tokens,
+    split_work_items_once,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +87,26 @@ def _valid_bbox(bbox: Any) -> tuple[float, float, float, float] | None:
 
 
 _skip_reason_for = skip_reason_for
+
+
+def _effective_tpm_for(llm: Any, models: list[str]) -> int | None:
+    getter = getattr(llm, "effective_tpm_for", None)
+    if callable(getter):
+        val = getter(models)
+        if isinstance(val, int) and val > 0:
+            return val
+    return None
+
+
+def _build_qc_legend(
+    batch: list[SlideImage],
+    srt_texts: list[str],
+    indices: list[int],
+) -> str:
+    return "\n".join(
+        f"{pos + 1}. ts={batch[idx].timestamp:.0f}с; реплика: «{srt_texts[idx]}»"
+        for pos, idx in enumerate(indices)
+    )
 
 
 async def classify_regimes(
@@ -158,37 +182,66 @@ async def classify_regimes(
                 if inspect.isawaitable(res):
                     await res
 
-        with llm_operation(stage="frames_classify", work_unit=work_unit, optional=True) as op:
-            try:
-                raw = await llm.call(
-                    prompt=prompt,
-                    models=models,
-                    images=images,
-                    on_usage=_track_usage,
-                    response_json=True,
-                    effort=effort,
+        max_tpm = _effective_tpm_for(llm, models)
+        by_idx: dict[int, dict] = {}
+        try:
+            if max_tpm is not None:
+                sub_groups = split_work_items_once(
+                    list(range(len(batch))),
+                    estimate_tokens=lambda idxs, _imgs=images: (
+                        estimate_input_tokens(
+                            prompt=prompt,
+                            images=[_imgs[i] for i in idxs],
+                            response_json=True,
+                        ).total_tokens
+                    ),
+                    max_tokens=max_tpm,
+                    work_name=f"frames_classify:{work_unit}",
                 )
-            except TaskOwnershipLost:
-                raise
-            except Exception as error:
-                skip_reason = _skip_reason_for(error)
-                for rem_start in range(start + tuning.vlm_batch, len(regimes), tuning.vlm_batch):
-                    rem_end = min(rem_start + tuning.vlm_batch, len(regimes)) - 1
-                    record_skipped_operation(
-                        stage="frames_classify",
-                        work_unit=f"batch:{rem_start}:{rem_end}",
-                        reason=skip_reason,
+            else:
+                sub_groups = [list(range(len(batch)))]
+            for sub_idx, idxs in enumerate(sub_groups):
+                sub_work_unit = (
+                    work_unit if len(sub_groups) == 1 else f"{work_unit}:part{sub_idx + 1}"
+                )
+                sub_images = [images[i] for i in idxs]
+                with llm_operation(
+                    stage="frames_classify", work_unit=sub_work_unit, optional=True
+                ) as op:
+                    raw = await llm.call(
+                        prompt=prompt,
+                        models=models,
+                        images=sub_images,
+                        on_usage=_track_usage,
+                        response_json=True,
+                        effort=effort,
                     )
-                raise
-            verdicts = _parse_verdicts(raw)
-            if not isinstance(verdicts, list):
-                op.reject("schema_error")
-                raise LlmOutputError(
-                    "ответ классификации режимов должен содержать список вердиктов",
-                    reason="schema_error",
+                    verdicts = _parse_verdicts(raw)
+                    if not isinstance(verdicts, list):
+                        op.reject("schema_error")
+                        raise LlmOutputError(
+                            "ответ классификации режимов должен содержать список вердиктов",
+                            reason="schema_error",
+                        )
+                    op.accept()
+                for v in verdicts:
+                    if not isinstance(v, dict):
+                        continue
+                    local_pos = int(v.get("idx", 0))
+                    if 1 <= local_pos <= len(idxs):
+                        by_idx[idxs[local_pos - 1] + 1] = v
+        except TaskOwnershipLost:
+            raise
+        except Exception as error:
+            skip_reason = _skip_reason_for(error)
+            for rem_start in range(start + tuning.vlm_batch, len(regimes), tuning.vlm_batch):
+                rem_end = min(rem_start + tuning.vlm_batch, len(regimes)) - 1
+                record_skipped_operation(
+                    stage="frames_classify",
+                    work_unit=f"batch:{rem_start}:{rem_end}",
+                    reason=skip_reason,
                 )
-            op.accept()
-        by_idx = {int(v.get("idx", 0)): v for v in verdicts if isinstance(v, dict)}
+            raise
         batch_verdicts: dict[int, dict] = {}
         for offset in range(len(batch)):
             v = by_idx.get(offset + 1)
@@ -279,10 +332,6 @@ async def qc_frames(
             by_idx = await checkpoint_store.load_qc_batch(work_unit, batch_fp)
 
         if by_idx is None:
-            legend = "\n".join(
-                f"{i + 1}. ts={item.timestamp:.0f}с; реплика: «{text}»"
-                for i, (item, text) in enumerate(zip(batch, srt_texts, strict=True))
-            )
             images = [_encode_jpeg(cv2.imread(str(item.path))) for item in batch]
             used_model: list[str | None] = [None]
 
@@ -294,49 +343,108 @@ async def qc_frames(
                     if inspect.isawaitable(res):
                         await res
 
-            with llm_operation(stage="frames_qc", work_unit=work_unit, optional=True) as op:
-                try:
-                    raw = await llm.call(
-                        prompt=f"{base_prompt}\n\nКадры:\n{legend}",
-                        models=models,
-                        images=images,
-                        on_usage=_track_usage,
-                        response_json=True,
-                        effort=effort,
+            max_tpm = _effective_tpm_for(llm, models)
+            try:
+                if max_tpm is not None:
+                    sub_groups = split_work_items_once(
+                        list(range(len(batch))),
+                        estimate_tokens=lambda idxs, _imgs=images, _b=batch, _s=srt_texts: (
+                            estimate_input_tokens(
+                                prompt=(
+                                    f"{base_prompt}\n\nКадры:\n"
+                                    f"{_build_qc_legend(_b, _s, list(idxs))}"
+                                ),
+                                images=[_imgs[i] for i in idxs],
+                                response_json=True,
+                            ).total_tokens
+                        ),
+                        max_tokens=max_tpm,
+                        work_name=f"frames_qc:{work_unit}",
                     )
-                except TaskOwnershipLost:
-                    raise
-                except Exception as error:  # noqa: BLE001 — деградация при недоступности LLM
-                    skip_reason = _skip_reason_for(error)
-                    logger.warning(
-                        "QC-стадия недоступна (%s): оставшиеся кадры сохраняются без подписей",
-                        error,
+                else:
+                    sub_groups = [list(range(len(batch)))]
+            except Exception as error:  # noqa: BLE001 — деградация при недоступности LLM
+                skip_reason = _skip_reason_for(error)
+                logger.warning(
+                    "QC-стадия недоступна (%s): оставшиеся кадры сохраняются без подписей",
+                    error,
+                )
+                for rem_start in range(start + tuning.vlm_batch, len(items), tuning.vlm_batch):
+                    rem_end = min(rem_start + tuning.vlm_batch, len(items)) - 1
+                    record_skipped_operation(
+                        stage="frames_qc",
+                        work_unit=f"batch:{rem_start}:{rem_end}",
+                        reason=skip_reason,
                     )
-                    for rem_start in range(start + tuning.vlm_batch, len(items), tuning.vlm_batch):
-                        rem_end = min(rem_start + tuning.vlm_batch, len(items)) - 1
-                        record_skipped_operation(
-                            stage="frames_qc",
-                            work_unit=f"batch:{rem_start}:{rem_end}",
-                            reason=skip_reason,
+                result.extend(items[start:])
+                break
+
+            merged_idx: dict[int, dict] = {}
+            qc_abort = False
+            qc_parse_failed = False
+            for sub_idx, idxs in enumerate(sub_groups):
+                sub_work_unit = (
+                    work_unit if len(sub_groups) == 1 else f"{work_unit}:part{sub_idx + 1}"
+                )
+                legend = _build_qc_legend(batch, srt_texts, idxs)
+                sub_images = [images[i] for i in idxs]
+                with llm_operation(stage="frames_qc", work_unit=sub_work_unit, optional=True) as op:
+                    try:
+                        raw = await llm.call(
+                            prompt=f"{base_prompt}\n\nКадры:\n{legend}",
+                            models=models,
+                            images=sub_images,
+                            on_usage=_track_usage,
+                            response_json=True,
+                            effort=effort,
                         )
-                    result.extend(items[start:])
-                    break
-                try:
-                    verdicts = _parse_verdicts(raw)
-                    if not isinstance(verdicts, list):
-                        raise TypeError("verdicts must be a list")
-                    by_idx = {int(v["idx"]): v for v in verdicts if isinstance(v, dict)}
-                    op.accept()
-                except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
-                    reason = (
-                        "invalid_json"
-                        if isinstance(error, json.JSONDecodeError)
-                        else "schema_error"
-                    )
-                    op.reject(reason)
-                    logger.warning("QC-батч не распарсен (%s): кадры остаются без QC", error)
-                    result.extend(batch)
-                    continue
+                    except TaskOwnershipLost:
+                        raise
+                    except Exception as error:  # noqa: BLE001 — деградация при недоступности LLM
+                        skip_reason = _skip_reason_for(error)
+                        logger.warning(
+                            "QC-стадия недоступна (%s): оставшиеся кадры сохраняются без подписей",
+                            error,
+                        )
+                        for rem_start in range(
+                            start + tuning.vlm_batch, len(items), tuning.vlm_batch
+                        ):
+                            rem_end = min(rem_start + tuning.vlm_batch, len(items)) - 1
+                            record_skipped_operation(
+                                stage="frames_qc",
+                                work_unit=f"batch:{rem_start}:{rem_end}",
+                                reason=skip_reason,
+                            )
+                        result.extend(items[start:])
+                        qc_abort = True
+                        break
+                    try:
+                        verdicts = _parse_verdicts(raw)
+                        if not isinstance(verdicts, list):
+                            raise TypeError("verdicts must be a list")
+                        for v in verdicts:
+                            if not isinstance(v, dict):
+                                continue
+                            local_pos = int(v["idx"])
+                            if 1 <= local_pos <= len(idxs):
+                                merged_idx[idxs[local_pos - 1] + 1] = v
+                        op.accept()
+                    except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
+                        reason = (
+                            "invalid_json"
+                            if isinstance(error, json.JSONDecodeError)
+                            else "schema_error"
+                        )
+                        op.reject(reason)
+                        logger.warning("QC-батч не распарсен (%s): кадры остаются без QC", error)
+                        result.extend(batch)
+                        qc_parse_failed = True
+                        break
+            if qc_abort:
+                break
+            if qc_parse_failed:
+                continue
+            by_idx = merged_idx
             if checkpoint_store is not None:
                 await checkpoint_store.save_qc_batch(
                     work_unit,

@@ -27,7 +27,13 @@ from uuid import uuid4
 
 from lecturelog.config.quota_policy import QuotaPacingPolicy, QuotaScope
 from lecturelog.infrastructure.llm.model_cooldown import CooldownBlock, ModelCooldown
-from lecturelog.infrastructure.llm.quota_store import QuotaPacingStore, QuotaPermit
+from lecturelog.infrastructure.llm.quota_store import (
+    QuotaDecision,
+    QuotaPacingStore,
+    QuotaPermit,
+    ScopeBudgetSnapshot,
+    TaskReservationDecision,
+)
 from lecturelog.infrastructure.llm.telemetry import (
     ActiveOperation,
     RouterAttemptEvent,
@@ -57,6 +63,12 @@ class AcquiredPermit:
     queue_depth: int
     active_inflight: int
     scope_inflight: int
+    estimated_input_tokens: int = 0
+    priority: str = "required"
+    effective_tpm: int | None = None
+    tpm_window_used: int = 0
+    daily_requests_used: int = 0
+    daily_requests_limit: int | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +80,12 @@ class QuotaAcquireBlocked:
     wait_ms: float = 0.0
     queue_depth: int = 0
     active_inflight: int = 0
+    reason: str = "blocked"
+    estimated_input_tokens: int = 0
+    effective_tpm: int | None = None
+    daily_requests_used: int = 0
+    daily_requests_limit: int | None = None
+    quota_source: str = "provider"
 
 
 @dataclass(frozen=True)
@@ -88,6 +106,12 @@ class PacerDiagnosticsSnapshot:
     global_max_inflight: int
     scarce_max_inflight: int
     rpm_utilization: float
+    tpm_utilization: float = 0.8
+    estimated_input_tokens_total: int = 0
+    reconciled_input_tokens_total: int = 0
+    cancelled_before_send_total: int = 0
+    unconfigured_dimensions_by_scope: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    local_budget_by_scope: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -105,6 +129,14 @@ class PacerDiagnosticsSnapshot:
             "global_max_inflight": self.global_max_inflight,
             "scarce_max_inflight": self.scarce_max_inflight,
             "rpm_utilization": self.rpm_utilization,
+            "tpm_utilization": self.tpm_utilization,
+            "estimated_input_tokens_total": self.estimated_input_tokens_total,
+            "reconciled_input_tokens_total": self.reconciled_input_tokens_total,
+            "cancelled_before_send_total": self.cancelled_before_send_total,
+            "unconfigured_dimensions_by_scope": {
+                k: list(v) for k, v in sorted(self.unconfigured_dimensions_by_scope.items())
+            },
+            "local_budget_by_scope": dict(self.local_budget_by_scope),
         }
 
 
@@ -122,6 +154,8 @@ class _Waiter:
     enqueued_monotonic: float
     deadline_monotonic: float | None
     operation: ActiveOperation | None
+    estimated_input_tokens: int = 0
+    priority: str = "required"
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     result: AcquiredPermit | QuotaAcquireBlocked | None = None
     error: BaseException | None = None
@@ -186,12 +220,17 @@ class GlobalQuotaPacer:
         # Диагностические агрегаты (без task_id и секретов).
         self._warned_unconfigured_scopes: set[str] = set()
         self._unconfigured_scopes: set[str] = set()
+        self._unconfigured_dimensions_by_scope: dict[str, tuple[str, ...]] = {}
+        self._known_scopes: dict[str, QuotaScope] = {sc.key: sc for sc in policy.limits}
         self._total_acquired: int = 0
         self._total_wait_ms: float = 0.0
         self._last_wait_ms: float = 0.0
         self._max_wait_ms: float = 0.0
         self._max_queue_depth: int = 0
         self._max_active_inflight: int = 0
+        self._estimated_input_tokens_total: int = 0
+        self._reconciled_input_tokens_total: int = 0
+        self._cancelled_before_send_total: int = 0
 
     @property
     def policy(self) -> QuotaPacingPolicy:
@@ -249,18 +288,23 @@ class GlobalQuotaPacer:
         model: str,
         waiter: _Waiter,
     ) -> None:
+        self._known_scopes[scope.key] = scope
+        missing_dims = self._policy.unconfigured_dimensions(scope)
+        if missing_dims:
+            self._unconfigured_dimensions_by_scope[scope.key] = missing_dims
         if self._policy.is_configured(scope):
             return
         self._unconfigured_scopes.add(scope.key)
         if scope.key not in self._warned_unconfigured_scopes:
             self._warned_unconfigured_scopes.add(scope.key)
             logger.warning(
-                "Лимит квоты не настроен для области %s (project_group=%s, model_group=%s): "
-                "применяется консервативный предел max_inflight=%d без автоматического "
-                "повышения нагрузки",
+                "Лимит квоты не настроен для области %s (project_group=%s, model_group=%s, "
+                "отсутствуют=%s): применяется консервативный предел max_inflight=%d без "
+                "автоматического повышения нагрузки",
                 scope.key,
                 scope.project_group,
                 scope.model_group,
+                ",".join(missing_dims),
                 self._policy.max_inflight_for(scope),
             )
         if scope.key not in waiter.diagnosed_unconfigured:
@@ -269,6 +313,7 @@ class GlobalQuotaPacer:
                 waiter.operation.record_unconfigured_quota_scope(
                     model=model,
                     quota_scope=scope.key,
+                    unconfigured_dimensions=missing_dims,
                     fallback_sink=self._telemetry,
                 )
             elif self._telemetry is not None:
@@ -283,6 +328,8 @@ class GlobalQuotaPacer:
                         model=model,
                         outcome="unconfigured",
                         quota_scope=scope.key,
+                        quota_source="local_forecast",
+                        unconfigured_dimensions=missing_dims,
                     )
                 )
 
@@ -358,10 +405,13 @@ class GlobalQuotaPacer:
             ordered = list(candidates)
 
         blocks: list[CooldownBlock] = []
+        block_meta: dict[str, tuple[str, str, QuotaDecision | None]] = {}
+        oversized_blocks: list[tuple[CooldownBlock, QuotaDecision]] = []
         probe_events: list[asyncio.Event] = []
         non_block_waits: list[tuple[str, float]] = []
         saw_global_full = False
         last_global_inflight = len(self._active_permits)
+        overload_threshold = max(1, int(getattr(self._cooldown, "_overload_threshold", 3)))
 
         for model in ordered:
             scope = self._policy.resolve_scope(
@@ -377,6 +427,7 @@ class GlobalQuotaPacer:
                 picked, cd_block, wait_events = await self._cooldown.try_acquire_with_probe([model])
                 if cd_block is not None:
                     blocks.append(cd_block)
+                    block_meta[cd_block.model] = ("blocked", "provider", None)
                     continue
                 if picked is None:
                     probe_events.extend(wait_events)
@@ -391,6 +442,9 @@ class GlobalQuotaPacer:
                 permit_ttl_s=self._permit_ttl_s,
                 task_id=waiter.task_id,
                 stage=waiter.stage,
+                estimated_input_tokens=waiter.estimated_input_tokens,
+                priority=waiter.priority,
+                overload_threshold=overload_threshold,
                 now=now_dt,
             )
             last_global_inflight = decision.global_inflight
@@ -408,17 +462,25 @@ class GlobalQuotaPacer:
                 self._max_wait_ms = max(self._max_wait_ms, wait_ms)
                 self._max_queue_depth = max(self._max_queue_depth, observed_q)
                 self._max_active_inflight = max(self._max_active_inflight, decision.global_inflight)
+                self._estimated_input_tokens_total += decision.estimated_input_tokens
                 self._start_heartbeat(decision.permit)
 
+                effective_is_probe = is_probe or decision.is_probe
                 acquired = AcquiredPermit(
                     model=picked_model,
                     scope=scope,
                     permit=decision.permit,
-                    is_probe=is_probe,
+                    is_probe=effective_is_probe,
                     wait_ms=wait_ms,
                     queue_depth=observed_q,
                     active_inflight=decision.global_inflight,
                     scope_inflight=decision.scope_inflight,
+                    estimated_input_tokens=decision.estimated_input_tokens,
+                    priority=waiter.priority,
+                    effective_tpm=decision.effective_tpm,
+                    tpm_window_used=decision.tpm_window_used,
+                    daily_requests_used=decision.daily_requests_used,
+                    daily_requests_limit=decision.daily_requests_limit,
                 )
                 if waiter.operation is not None:
                     waiter.operation.record_quota_pacing(
@@ -428,6 +490,13 @@ class GlobalQuotaPacer:
                         queue_depth=observed_q,
                         active_inflight=decision.global_inflight,
                         outcome="granted",
+                        estimated_input_tokens=decision.estimated_input_tokens,
+                        priority=waiter.priority,
+                        quota_source="local_forecast",
+                        tpm_window_used=decision.tpm_window_used,
+                        effective_tpm=decision.effective_tpm,
+                        daily_requests_used=decision.daily_requests_used,
+                        daily_requests_limit=decision.daily_requests_limit,
                         fallback_sink=self._telemetry,
                     )
                 elif self._telemetry is not None:
@@ -445,6 +514,13 @@ class GlobalQuotaPacer:
                             wait_ms=wait_ms,
                             queue_depth=observed_q,
                             active_inflight=decision.global_inflight,
+                            estimated_input_tokens=decision.estimated_input_tokens,
+                            priority=waiter.priority,
+                            quota_source="local_forecast",
+                            tpm_window_used=decision.tpm_window_used,
+                            effective_tpm=decision.effective_tpm,
+                            daily_requests_used=decision.daily_requests_used,
+                            daily_requests_limit=decision.daily_requests_limit,
                         )
                     )
                 waiter.result = acquired
@@ -454,15 +530,38 @@ class GlobalQuotaPacer:
             if is_probe:
                 self._cooldown.release_probe_nowait(picked_model)
 
-            if decision.reason == "blocked" and decision.blocked_until is not None:
-                blocks.append(
-                    CooldownBlock(
-                        model=picked_model,
-                        kind=decision.blocked_kind or "unknown",
-                        blocked_until=decision.blocked_until.timestamp(),
-                        remaining_seconds=decision.wait_seconds,
+            if decision.reason == "tpm_oversized":
+                oversized_blocks.append(
+                    (
+                        CooldownBlock(
+                            model=picked_model,
+                            kind="tpm_oversized",
+                            blocked_until=now_dt.timestamp(),
+                            remaining_seconds=0.0,
+                        ),
+                        decision,
                     )
                 )
+                continue
+
+            if (
+                decision.reason in ("blocked", "rpd_exhausted", "rpd_reserved_for_required")
+                and decision.blocked_until is not None
+            ):
+                source = "provider" if decision.reason == "blocked" else "local_forecast"
+                block_kind = (
+                    decision.blocked_kind or "unknown"
+                    if decision.reason == "blocked"
+                    else decision.reason
+                )
+                cd_blk = CooldownBlock(
+                    model=picked_model,
+                    kind=block_kind,
+                    blocked_until=decision.blocked_until.timestamp(),
+                    remaining_seconds=decision.wait_seconds,
+                )
+                blocks.append(cd_blk)
+                block_meta[picked_model] = (decision.reason, source, decision)
                 continue
 
             non_block_waits.append((decision.reason, decision.wait_seconds))
@@ -475,8 +574,41 @@ class GlobalQuotaPacer:
         waiter.observed_queue_depth = max(waiter.observed_queue_depth, current_q)
         self._max_queue_depth = max(self._max_queue_depth, current_q)
 
-        if len(blocks) == len(ordered) and not probe_events and not non_block_waits:
+        if (
+            len(oversized_blocks) == len(ordered)
+            and not blocks
+            and not probe_events
+            and not non_block_waits
+        ):
+            first_block, first_dec = oversized_blocks[0]
+            wait_ms = round(max(0.0, (now_mono - waiter.enqueued_monotonic) * 1000.0), 3)
+            self._remove_waiter_locked(waiter)
+            waiter.result = QuotaAcquireBlocked(
+                block=first_block,
+                unknown_probes_exhausted=False,
+                wait_ms=wait_ms,
+                queue_depth=waiter.observed_queue_depth,
+                active_inflight=last_global_inflight,
+                reason="tpm_oversized",
+                estimated_input_tokens=waiter.estimated_input_tokens,
+                effective_tpm=first_dec.effective_tpm,
+                daily_requests_used=first_dec.daily_requests_used,
+                daily_requests_limit=first_dec.daily_requests_limit,
+                quota_source="local_forecast",
+            )
+            waiter.ready_event.set()
+            return "resolved"
+
+        if (
+            len(blocks) + len(oversized_blocks) == len(ordered)
+            and blocks
+            and not probe_events
+            and not non_block_waits
+        ):
             soonest, all_unknown_exhausted = await self._pick_soonest_block(blocks)
+            meta_reason, meta_source, meta_dec = block_meta.get(
+                soonest.model, ("blocked", "provider", None)
+            )
             wait_ms = round(max(0.0, (now_mono - waiter.enqueued_monotonic) * 1000.0), 3)
             if all_unknown_exhausted:
                 self._remove_waiter_locked(waiter)
@@ -486,6 +618,16 @@ class GlobalQuotaPacer:
                     wait_ms=wait_ms,
                     queue_depth=waiter.observed_queue_depth,
                     active_inflight=last_global_inflight,
+                    reason=meta_reason,
+                    estimated_input_tokens=waiter.estimated_input_tokens,
+                    effective_tpm=meta_dec.effective_tpm if meta_dec is not None else None,
+                    daily_requests_used=(
+                        meta_dec.daily_requests_used if meta_dec is not None else 0
+                    ),
+                    daily_requests_limit=(
+                        meta_dec.daily_requests_limit if meta_dec is not None else None
+                    ),
+                    quota_source=meta_source,
                 )
                 waiter.ready_event.set()
                 return "resolved"
@@ -499,6 +641,16 @@ class GlobalQuotaPacer:
                         wait_ms=wait_ms,
                         queue_depth=waiter.observed_queue_depth,
                         active_inflight=last_global_inflight,
+                        reason=meta_reason,
+                        estimated_input_tokens=waiter.estimated_input_tokens,
+                        effective_tpm=meta_dec.effective_tpm if meta_dec is not None else None,
+                        daily_requests_used=(
+                            meta_dec.daily_requests_used if meta_dec is not None else 0
+                        ),
+                        daily_requests_limit=(
+                            meta_dec.daily_requests_limit if meta_dec is not None else None
+                        ),
+                        quota_source=meta_source,
                     )
                     waiter.ready_event.set()
                     return "resolved"
@@ -508,7 +660,7 @@ class GlobalQuotaPacer:
 
         wait_candidates: list[float] = [b.remaining_seconds for b in blocks]
         for reason, raw_wait in non_block_waits:
-            if reason in ("global_inflight", "scope_inflight"):
+            if reason in ("global_inflight", "scope_inflight", "probe_in_progress"):
                 wait_candidates.append(min(max(0.0, raw_wait), self._poll_interval_s))
             else:
                 wait_candidates.append(max(0.0, raw_wait))
@@ -523,21 +675,29 @@ class GlobalQuotaPacer:
             global_full = False
             now_mono = self._clock()
             now_dt = self._now_dt()
-            for task_key in list(self._rr_order):
-                queue = self._queues_by_task.get(task_key)
-                if not queue:
-                    continue
-                for waiter in list(queue):
-                    status = await self._try_serve_waiter_locked(waiter, now_mono, now_dt)
-                    if status == "granted":
-                        made_progress = True
-                        self._rotate_task_to_back_locked(task_key)
-                        break
-                    if status == "resolved":
-                        made_progress = True
-                        break
-                    if status == "global_full":
-                        global_full = True
+            for priority_pass in ("required", "optional"):
+                for task_key in list(self._rr_order):
+                    queue = self._queues_by_task.get(task_key)
+                    if not queue:
+                        continue
+                    for waiter in list(queue):
+                        is_optional = waiter.priority == "optional"
+                        if (priority_pass == "required" and is_optional) or (
+                            priority_pass == "optional" and not is_optional
+                        ):
+                            continue
+                        status = await self._try_serve_waiter_locked(waiter, now_mono, now_dt)
+                        if status == "granted":
+                            made_progress = True
+                            self._rotate_task_to_back_locked(task_key)
+                            break
+                        if status == "resolved":
+                            made_progress = True
+                            break
+                        if status == "global_full":
+                            global_full = True
+                            break
+                    if global_full:
                         break
                 if global_full:
                     break
@@ -608,13 +768,16 @@ class GlobalQuotaPacer:
         key_id: str | None = None,
         project_group: str | None = None,
         operation: ActiveOperation | None = None,
+        estimated_input_tokens: int = 0,
+        priority: str = "required",
     ) -> AcquiredPermit | QuotaAcquireBlocked:
-        """Получить разрешение на отправку одного запроса с учётом темпа, лимитов и очереди."""
+        """Получить разрешение на отправку одного запроса с учётом темпа, бюджета и очереди."""
         if not models:
             raise ValueError("models must not be empty")
 
         now_mono = self._clock()
         deadline_mono = now_mono + wait_timeout_s if wait_timeout_s is not None else None
+        resolved_priority = "optional" if priority == "optional" else "required"
 
         async with self._dispatch_lock:
             self._waiter_seq += 1
@@ -635,6 +798,8 @@ class GlobalQuotaPacer:
                 enqueued_monotonic=now_mono,
                 deadline_monotonic=deadline_mono,
                 operation=operation,
+                estimated_input_tokens=max(0, int(estimated_input_tokens)),
+                priority=resolved_priority,
             )
             self._enqueue_locked(waiter)
 
@@ -679,20 +844,25 @@ class GlobalQuotaPacer:
                     acquired = waiter.result
                     if acquired.is_probe:
                         self._cooldown.release_probe_nowait(acquired.model)
-                    await self.release(acquired, outcome="cancelled")
+                    await self.release(acquired, outcome="cancelled_before_send")
 
     async def release(
         self,
         acquired: AcquiredPermit,
         *,
         outcome: str = "released",
+        actual_input_tokens: int | None = None,
     ) -> None:
-        """Освободить временное разрешение, остановить heartbeat и разбудить очередь."""
+        """Освободить разрешение, сверить usage, остановить heartbeat и разбудить очередь."""
         permit_id = acquired.permit.permit_id
         if permit_id in self._released_permits:
             return
         self._released_permits.add(permit_id)
         self._active_permits.pop(permit_id, None)
+        if actual_input_tokens is not None:
+            self._reconciled_input_tokens_total += max(0, int(actual_input_tokens))
+        if outcome == "cancelled_before_send":
+            self._cancelled_before_send_total += 1
 
         hb_task = self._heartbeats.pop(permit_id, None)
         if hb_task is not None and not hb_task.done():
@@ -705,6 +875,7 @@ class GlobalQuotaPacer:
                     permit_id,
                     holder_id=self._holder_id,
                     outcome=outcome,
+                    actual_input_tokens=actual_input_tokens,
                     now=self._now_dt(),
                 )
             )
@@ -714,6 +885,7 @@ class GlobalQuotaPacer:
                     permit_id,
                     holder_id=self._holder_id,
                     outcome=outcome,
+                    actual_input_tokens=actual_input_tokens,
                     now=self._now_dt(),
                 )
             )
@@ -736,6 +908,7 @@ class GlobalQuotaPacer:
             key_id=key_id,
             project_group=project_group,
         )
+        self._known_scopes[scope.key] = scope
         if isinstance(blocked_until, datetime):
             target_dt = (
                 blocked_until
@@ -752,6 +925,147 @@ class GlobalQuotaPacer:
         )
         self._notify_waiters()
         return effective
+
+    async def record_overload(
+        self,
+        *,
+        model: str,
+        threshold: int | None = None,
+        cooldown_s: float | None = None,
+        key_id: str | None = None,
+        project_group: str | None = None,
+    ) -> tuple[bool, datetime | None]:
+        """Персистентно зафиксировать перегрузку 503 для области квоты."""
+        scope = self._policy.resolve_scope(
+            model,
+            key_id=key_id,
+            project_group=project_group,
+        )
+        self._known_scopes[scope.key] = scope
+        eff_threshold = (
+            max(1, int(threshold))
+            if threshold is not None
+            else max(1, int(getattr(self._cooldown, "_overload_threshold", 3)))
+        )
+        eff_cooldown = (
+            float(cooldown_s)
+            if cooldown_s is not None
+            else float(getattr(self._cooldown, "_overload_cooldown_s", 60.0))
+        )
+        opened, until = await self._store.record_overload(
+            scope=scope,
+            threshold=eff_threshold,
+            cooldown_s=eff_cooldown,
+            now=self._now_dt(),
+        )
+        self._notify_waiters()
+        return opened, until
+
+    async def record_success(
+        self,
+        *,
+        model: str,
+        key_id: str | None = None,
+        project_group: str | None = None,
+    ) -> None:
+        """Персистентно закрыть circuit breaker перегрузки после успешного ответа."""
+        scope = self._policy.resolve_scope(
+            model,
+            key_id=key_id,
+            project_group=project_group,
+        )
+        self._known_scopes[scope.key] = scope
+        await self._store.record_success(scope=scope, now=self._now_dt())
+        self._notify_waiters()
+
+    async def reserve_task_budget(
+        self,
+        *,
+        task_id: str,
+        model: str,
+        required_requests: int,
+        estimated_input_tokens: int = 0,
+        key_id: str | None = None,
+        project_group: str | None = None,
+    ) -> TaskReservationDecision:
+        """Проверить и зарезервировать суточный бюджет для обязательных операций задачи."""
+        scope = self._policy.resolve_scope(
+            model,
+            key_id=key_id,
+            project_group=project_group,
+        )
+        self._known_scopes[scope.key] = scope
+        decision = await self._store.reserve_task_budget(
+            task_id=task_id,
+            scope=scope,
+            required_requests=required_requests,
+            estimated_input_tokens=estimated_input_tokens,
+            policy=self._policy,
+            now=self._now_dt(),
+        )
+        if not decision.granted and self._telemetry is not None:
+            next_at = (
+                decision.next_available_at.timestamp()
+                if decision.next_available_at is not None
+                else None
+            )
+            self._telemetry.record(
+                RouterAttemptEvent(
+                    event_type="quota_cooldown",
+                    operation_id=uuid4().hex[:16],
+                    task_id=task_id,
+                    stage="task_budget",
+                    work_unit="reservation",
+                    timestamp=self._wall_clock(),
+                    model=model,
+                    outcome=decision.reason,
+                    quota_kind="rpd",
+                    next_available_at=next_at,
+                    quota_scope=scope.key,
+                    estimated_input_tokens=max(0, int(estimated_input_tokens)),
+                    quota_source="local_forecast",
+                )
+            )
+        return decision
+
+    async def release_task_reservation(
+        self,
+        *,
+        task_id: str,
+        model: str | None = None,
+        key_id: str | None = None,
+        project_group: str | None = None,
+    ) -> int:
+        """Освободить неиспользованный суточный резерв задачи (при завершении или отмене)."""
+        scope = (
+            self._policy.resolve_scope(model, key_id=key_id, project_group=project_group)
+            if model is not None
+            else None
+        )
+        released = await self._store.release_task_reservation(
+            task_id=task_id,
+            scope=scope,
+            now=self._now_dt(),
+        )
+        if released > 0:
+            self._notify_waiters()
+        return released
+
+    async def budget_snapshot(
+        self,
+        *,
+        model: str,
+        key_id: str | None = None,
+        project_group: str | None = None,
+    ) -> ScopeBudgetSnapshot:
+        """Снимок локального расхода и сигналов провайдера по области квоты модели."""
+        scope = self._policy.resolve_scope(
+            model,
+            key_id=key_id,
+            project_group=project_group,
+        )
+        self._known_scopes[scope.key] = scope
+        return await self._store.budget_snapshot(scope, now=self._now_dt())
 
     def diagnostics_snapshot(self) -> PacerDiagnosticsSnapshot:
         """Синхронный снимок диагностики диспетчера (очередь, ожидания, активные запросы)."""
@@ -778,12 +1092,46 @@ class GlobalQuotaPacer:
             global_max_inflight=self._policy.global_max_inflight,
             scarce_max_inflight=self._policy.scarce_max_inflight,
             rpm_utilization=self._policy.rpm_utilization,
+            tpm_utilization=self._policy.tpm_utilization,
+            estimated_input_tokens_total=self._estimated_input_tokens_total,
+            reconciled_input_tokens_total=self._reconciled_input_tokens_total,
+            cancelled_before_send_total=self._cancelled_before_send_total,
+            unconfigured_dimensions_by_scope=dict(self._unconfigured_dimensions_by_scope),
         )
 
     async def diagnostics_snapshot_async(self) -> PacerDiagnosticsSnapshot:
-        """Снимок диагностики с актуальными счётчиками активных разрешений из хранилища."""
+        """Снимок диагностики с актуальными счётчиками и разделением прогноза и провайдера."""
+        now_dt = self._now_dt()
         snap = self.diagnostics_snapshot()
-        counts = await self._store.active_counts(now=self._now_dt())
+        counts = await self._store.active_counts(now=now_dt)
+        local_budget_by_scope: dict[str, dict[str, Any]] = {}
+        for scope_key, scope in sorted(self._known_scopes.items()):
+            b = await self._store.budget_snapshot(scope, now=now_dt)
+            local_budget_by_scope[scope_key] = {
+                "day_key": b.day_key,
+                "local_forecast": {
+                    "tpm_window_used": b.tpm_window_used,
+                    "effective_tpm": self._policy.effective_tpm(scope),
+                    "daily_requests_used": b.daily_requests_used,
+                    "daily_requests_reserved": b.daily_requests_reserved,
+                    "effective_rpd": self._policy.effective_rpd(scope),
+                    "production_rpd_reserve": self._policy.production_rpd_reserve_for(scope),
+                },
+                "provider_signals": {
+                    "blocked_kind": b.blocked_kind,
+                    "blocked_until": b.blocked_until.isoformat() if b.blocked_until else None,
+                    "daily_provider_exhausted_until": (
+                        b.daily_provider_exhausted_until.isoformat()
+                        if b.daily_provider_exhausted_until
+                        else None
+                    ),
+                    "overload_failures": b.overload_failures,
+                    "overload_open_until": (
+                        b.overload_open_until.isoformat() if b.overload_open_until else None
+                    ),
+                    "probe_active": b.probe_active,
+                },
+            }
         return PacerDiagnosticsSnapshot(
             wait_ms=snap.wait_ms,
             avg_wait_ms=snap.avg_wait_ms,
@@ -799,6 +1147,12 @@ class GlobalQuotaPacer:
             global_max_inflight=snap.global_max_inflight,
             scarce_max_inflight=snap.scarce_max_inflight,
             rpm_utilization=snap.rpm_utilization,
+            tpm_utilization=snap.tpm_utilization,
+            estimated_input_tokens_total=snap.estimated_input_tokens_total,
+            reconciled_input_tokens_total=snap.reconciled_input_tokens_total,
+            cancelled_before_send_total=snap.cancelled_before_send_total,
+            unconfigured_dimensions_by_scope=snap.unconfigured_dimensions_by_scope,
+            local_budget_by_scope=local_budget_by_scope,
         )
 
     async def aclose(self) -> None:

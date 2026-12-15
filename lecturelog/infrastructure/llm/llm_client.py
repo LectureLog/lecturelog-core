@@ -38,6 +38,7 @@ from lecturelog.infrastructure.llm.telemetry import (
     current_operation,
     llm_operation,
 )
+from lecturelog.infrastructure.llm.token_estimator import estimate_input_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -261,6 +262,22 @@ class LlmClient:
     def pacer(self) -> GlobalQuotaPacer | None:
         return self._pacer
 
+    def effective_tpm_for(self, models: list[str]) -> int | None:
+        """Вернуть эффективный лимит входных токенов в минуту (с 20% запасом) для списка моделей."""
+        if self._pacer is None or not models:
+            return None
+        tpms: list[int] = []
+        for model in models:
+            scope = self._pacer.policy.resolve_scope(
+                model,
+                key_id=self._quota_key_id,
+                project_group=self._quota_project_group,
+            )
+            eff = self._pacer.policy.effective_tpm(scope)
+            if eff is not None:
+                tpms.append(eff)
+        return min(tpms) if tpms else None
+
     async def _wait(self, delay: float) -> None:
         sleep_fn = self._sleep or asyncio.sleep
         await sleep_fn(delay)
@@ -363,6 +380,14 @@ class LlmClient:
             effort=effort,
         )
         messages = _build_messages(prompt, images)
+        token_estimate = estimate_input_tokens(
+            prompt=prompt,
+            response_schema=response_schema,
+            response_schema_name=response_schema_name,
+            response_json=response_json,
+            images=images,
+        )
+        priority = "optional" if is_optional else "required"
         extra_body: dict[str, Any] = {"provider": dict(BYOK_PROVIDER)}
         if effort is not None:
             extra_body["reasoning"] = {"effort": effort, "exclude": True}
@@ -395,11 +420,22 @@ class LlmClient:
             """
             nonlocal preferred_model, overload_retries
             overload_retries += 1
-            circuit_opened = await self._cooldown.record_overload(failed_model)
+            local_opened = await self._cooldown.record_overload(failed_model)
+            store_opened = False
+            if self._pacer is not None:
+                store_opened, store_until = await self._pacer.record_overload(
+                    model=failed_model,
+                    key_id=self._quota_key_id,
+                    project_group=self._quota_project_group,
+                )
+                if store_opened and store_until is not None and not local_opened:
+                    ttl = max(0.0, store_until.timestamp() - self._cooldown.now())
+                    await self._cooldown.mark_rate_limited(failed_model, ttl, kind="upstream_5xx")
+            circuit_opened = local_opened or store_opened
             if circuit_opened:
                 preferred_model = None
                 op.set_next_route_change_reason("upstream_5xx")
-                if self._pacer is not None:
+                if self._pacer is not None and not store_opened:
                     cd_block = await self._cooldown.next_available([failed_model])
                     if cd_block is not None:
                         await self._pacer.record_block(
@@ -452,6 +488,8 @@ class LlmClient:
 
             acquired_permit: AcquiredPermit | None = None
             permit_outcome = "released"
+            sent_to_transport = False
+            actual_input_tokens: int | None = None
             pending_backoff_wait: float | None = None
             should_retry = False
             should_break = False
@@ -468,6 +506,8 @@ class LlmClient:
                         key_id=self._quota_key_id,
                         project_group=self._quota_project_group,
                         operation=op,
+                        estimated_input_tokens=token_estimate.total_tokens,
+                        priority=priority,
                     )
                 except TimeoutError:
                     deadline_expired = True
@@ -477,6 +517,27 @@ class LlmClient:
                 if isinstance(pacer_res, QuotaAcquireBlocked):
                     block = pacer_res.block
                     blocked_info = block
+                    if pacer_res.reason == "tpm_oversized":
+                        op.record_quota_cooldown(
+                            model=block.model,
+                            quota_kind="tpm_oversized",
+                            retry_after_s=0.0,
+                            outcome="tpm_oversized",
+                            quota_source="local_forecast",
+                            estimated_input_tokens=pacer_res.estimated_input_tokens,
+                            effective_tpm=pacer_res.effective_tpm,
+                            fallback_sink=self._telemetry,
+                        )
+                        raise LlmCallError(
+                            f"Запрос на {pacer_res.estimated_input_tokens} входных токенов "
+                            f"превышает допустимое окно TPM ({pacer_res.effective_tpm}) "
+                            f"для всех моделей ({', '.join(safe_models)})",
+                            outcome="tpm_oversized",
+                            attempts_used=op.attempts_used,
+                            indeterminate=False,
+                            tried_models=tuple(tried),
+                            quota_kind="tpm_oversized",
+                        )
                     if pacer_res.unknown_probes_exhausted:
                         op.record_quota_cooldown(
                             model=block.model,
@@ -484,6 +545,9 @@ class LlmClient:
                             retry_after_s=block.remaining_seconds,
                             next_available_at=block.blocked_until,
                             outcome="unknown_probes_exhausted",
+                            quota_source=pacer_res.quota_source,
+                            daily_requests_used=pacer_res.daily_requests_used,
+                            daily_requests_limit=pacer_res.daily_requests_limit,
                             fallback_sink=self._telemetry,
                         )
                         logger.warning(
@@ -499,7 +563,14 @@ class LlmClient:
                         quota_kind=block.kind,
                         retry_after_s=block.remaining_seconds,
                         next_available_at=block.blocked_until,
-                        outcome="all_models_blocked",
+                        outcome=(
+                            pacer_res.reason
+                            if pacer_res.reason in ("rpd_exhausted", "rpd_reserved_for_required")
+                            else "all_models_blocked"
+                        ),
+                        quota_source=pacer_res.quota_source,
+                        daily_requests_used=pacer_res.daily_requests_used,
+                        daily_requests_limit=pacer_res.daily_requests_limit,
                         fallback_sink=self._telemetry,
                     )
                     deadline_expired = True
@@ -648,6 +719,7 @@ class LlmClient:
                 attempt_no = op.consume_attempt()
                 op.begin_attempt(attempt_no, model)
                 attempt_started = self._clock()
+                sent_to_transport = True
                 try:
                     resp = await asyncio.wait_for(
                         self._client.chat.completions.create(**kwargs),
@@ -716,14 +788,46 @@ class LlmClient:
                         retry_after_s=effective_ttl,
                         next_available_at=next_at,
                         outcome="rate_limited",
+                        quota_source="provider",
                         fallback_sink=self._telemetry,
                     )
+                    prev_rpd = [p for p in parsed.previous_errors if p.kind == "rpd"]
+                    if prev_rpd and parsed.kind == "unknown":
+                        max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
+                        rpd_ttl = await self._cooldown.mark_rate_limited(
+                            model, max_rpd_ttl, kind="rpd"
+                        )
+                        rpd_until = self._cooldown.now() + rpd_ttl
+                        if self._pacer is not None:
+                            await self._pacer.record_block(
+                                model=model,
+                                blocked_until=rpd_until,
+                                kind="rpd",
+                                key_id=self._quota_key_id,
+                                project_group=self._quota_project_group,
+                            )
+                        last_quota_kind = "rpd"
+                        last_retry_after_s = rpd_ttl
+                        last_next_available_at = rpd_until
+                        op.record_quota_cooldown(
+                            model=model,
+                            quota_kind="rpd",
+                            retry_after_s=rpd_ttl,
+                            next_available_at=rpd_until,
+                            outcome="rate_limit_previous_rpd",
+                            quota_source="provider",
+                            fallback_sink=self._telemetry,
+                        )
                     logger.warning(
                         "Лимит квоты 429 (%s) для %s: блокировка %.1f с до %s",
-                        parsed.kind,
+                        last_quota_kind or parsed.kind,
                         model,
-                        effective_ttl,
-                        _format_utc_iso(next_at),
+                        last_retry_after_s if last_retry_after_s is not None else effective_ttl,
+                        _format_utc_iso(
+                            last_next_available_at
+                            if last_next_available_at is not None
+                            else next_at
+                        ),
                     )
                     continue
                 except openai.AuthenticationError as error:
@@ -914,6 +1018,10 @@ class LlmClient:
                             fallback_sink=self._telemetry,
                         )
                     _assert_byok_usage(resp, model=model)
+                    resp_usage = getattr(resp, "usage", None)
+                    raw_prompt_tokens = getattr(resp_usage, "prompt_tokens", None)
+                    if raw_prompt_tokens is not None:
+                        actual_input_tokens = max(0, int(raw_prompt_tokens))
 
                     # Провайдер может отвалиться до начала генерации: тогда OpenRouter
                     # отдаёт 200 с телом из одной ошибки, а `choices` приходит пустым или
@@ -1086,10 +1194,23 @@ class LlmClient:
                             else:
                                 permit_outcome = "ok"
                                 await self._cooldown.record_success(model)
+                                if self._pacer is not None:
+                                    await self._pacer.record_success(
+                                        model=model,
+                                        key_id=self._quota_key_id,
+                                        project_group=self._quota_project_group,
+                                    )
                                 probe_settled = True
             finally:
                 if acquired_permit is not None and self._pacer is not None:
-                    await self._pacer.release(acquired_permit, outcome=permit_outcome)
+                    release_outcome = (
+                        "cancelled_before_send" if not sent_to_transport else permit_outcome
+                    )
+                    await self._pacer.release(
+                        acquired_permit,
+                        outcome=release_outcome,
+                        actual_input_tokens=actual_input_tokens,
+                    )
                 if not probe_settled:
                     self._cooldown.release_probe_nowait(model)
             if should_break:
@@ -1117,7 +1238,14 @@ class LlmClient:
         if last_error is None and (deadline_expired or blocked_info is not None):
             if blocked_info is not None:
                 next_iso = _format_utc_iso(blocked_info.blocked_until)
-                is_quota = blocked_info.kind in ("rpd", "rpm", "tpm", "unknown")
+                is_quota = blocked_info.kind in (
+                    "rpd",
+                    "rpm",
+                    "tpm",
+                    "unknown",
+                    "rpd_exhausted",
+                    "rpd_reserved_for_required",
+                )
                 marker = ", 429/RESOURCE_EXHAUSTED" if is_quota else ""
                 raise LlmCallError(
                     f"Все модели заблокированы ({blocked_info.kind}{marker}); "
@@ -1148,7 +1276,14 @@ class LlmClient:
 
         if last_outcome == "auth_error":
             final_outcome = "auth_error"
-        elif deadline_expired and final_quota_kind in ("rpd", "rpm", "tpm", "unknown"):
+        elif deadline_expired and final_quota_kind in (
+            "rpd",
+            "rpm",
+            "tpm",
+            "unknown",
+            "rpd_exhausted",
+            "rpd_reserved_for_required",
+        ):
             final_outcome = "quota_blocked"
         elif deadline_expired:
             final_outcome = "deadline_expired"

@@ -126,6 +126,7 @@ class LlmConfig(BaseSettings):
     # без автоматического повышения нагрузки.
     quota_project_group: str = Field("default", alias="LLM_QUOTA_PROJECT_GROUP")
     quota_rpm_utilization: float = Field(0.8, alias="LLM_QUOTA_RPM_UTILIZATION", gt=0, le=1.0)
+    quota_tpm_utilization: float = Field(0.8, alias="LLM_QUOTA_TPM_UTILIZATION", gt=0, le=1.0)
     quota_global_max_inflight: int = Field(2, alias="LLM_QUOTA_GLOBAL_MAX_INFLIGHT", ge=1)
     quota_scarce_max_inflight: int = Field(1, alias="LLM_QUOTA_SCARCE_MAX_INFLIGHT", ge=1)
     quota_limits_json: str = Field("", alias="LLM_QUOTA_LIMITS_JSON")
@@ -233,6 +234,7 @@ class LlmConfig(BaseSettings):
         return build_pacing_policy_from_env(
             default_project_group=self.quota_project_group,
             rpm_utilization=self.quota_rpm_utilization,
+            tpm_utilization=self.quota_tpm_utilization,
             global_max_inflight=self.quota_global_max_inflight,
             scarce_max_inflight=self.quota_scarce_max_inflight,
             limits_json=self.quota_limits_json,

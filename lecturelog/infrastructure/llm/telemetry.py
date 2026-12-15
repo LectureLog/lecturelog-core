@@ -104,6 +104,14 @@ class RouterAttemptEvent:
     wait_ms: float | None = None
     queue_depth: int | None = None
     active_inflight: int | None = None
+    estimated_input_tokens: int | None = None
+    priority: str | None = None
+    quota_source: str | None = None
+    tpm_window_used: int | None = None
+    effective_tpm: int | None = None
+    daily_requests_used: int | None = None
+    daily_requests_limit: int | None = None
+    unconfigured_dimensions: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +145,14 @@ class RouterAttemptEvent:
             "wait_ms": self.wait_ms,
             "queue_depth": self.queue_depth,
             "active_inflight": self.active_inflight,
+            "estimated_input_tokens": self.estimated_input_tokens,
+            "priority": self.priority,
+            "quota_source": self.quota_source,
+            "tpm_window_used": self.tpm_window_used,
+            "effective_tpm": self.effective_tpm,
+            "daily_requests_used": self.daily_requests_used,
+            "daily_requests_limit": self.daily_requests_limit,
+            "unconfigured_dimensions": list(self.unconfigured_dimensions),
         }
 
 
@@ -162,6 +178,9 @@ class StageAttemptSummary:
     max_queue_depth: int = 0
     max_active_inflight: int = 0
     unconfigured_quota_scopes: tuple[str, ...] = ()
+    estimated_input_tokens: int = 0
+    provider_quota_events: int = 0
+    local_budget_blocks: int = 0
 
 
 @dataclass(frozen=True)
@@ -186,6 +205,9 @@ class TaskAttemptSummary:
     max_queue_depth: int = 0
     max_active_inflight: int = 0
     unconfigured_quota_scopes: tuple[str, ...] = ()
+    estimated_input_tokens: int = 0
+    provider_quota_events: int = 0
+    local_budget_blocks: int = 0
     by_stage: dict[str, StageAttemptSummary] = field(default_factory=dict)
 
 
@@ -234,6 +256,9 @@ class RouterTelemetryRegistry:
         self._pacing_queue_depth_max: dict[str, int] = {}
         self._pacing_active_inflight_max: dict[str, int] = {}
         self._unconfigured_scopes: Counter[str] = Counter()
+        self._estimated_input_tokens: Counter[tuple[str, str]] = Counter()
+        self._provider_quota_signals: Counter[tuple[str, str, str]] = Counter()
+        self._local_budget_blocks: Counter[tuple[str, str, str]] = Counter()
 
     def record(self, event: RouterAttemptEvent) -> None:
         bucket = self._events_by_task.get(event.task_id)
@@ -263,6 +288,13 @@ class RouterTelemetryRegistry:
             self._indeterminate_attempts[(event.stage, model, event.outcome)] += 1
         elif event.event_type == "operation_skipped":
             self._skipped_operations[(event.stage, event.outcome)] += 1
+        elif event.event_type == "quota_cooldown":
+            quota_kind = event.quota_kind or "unknown"
+            if event.quota_source == "local_forecast":
+                scope = event.quota_scope or "unknown"
+                self._local_budget_blocks[(event.stage, scope, quota_kind)] += 1
+            else:
+                self._provider_quota_signals[(event.stage, model, quota_kind)] += 1
         elif event.event_type == "quota_pacing":
             scope = event.quota_scope or "unknown"
             key = (event.stage, scope, event.outcome)
@@ -271,6 +303,12 @@ class RouterTelemetryRegistry:
                 self._pacing_wait_ms_sum.get(key, 0.0) + float(event.wait_ms or 0.0),
                 3,
             )
+            if event.outcome == "granted" and event.estimated_input_tokens:
+                self._estimated_input_tokens[(event.stage, scope)] += int(
+                    event.estimated_input_tokens
+                )
+            elif event.quota_source == "local_forecast" and event.outcome != "granted":
+                self._local_budget_blocks[(event.stage, scope, event.outcome)] += 1
             if event.queue_depth is not None:
                 self._pacing_queue_depth_max[scope] = max(
                     self._pacing_queue_depth_max.get(scope, 0), int(event.queue_depth)
@@ -319,6 +357,9 @@ class RouterTelemetryRegistry:
                     "max_queue_depth": 0,
                     "max_active_inflight": 0,
                     "unconfigured_quota_scopes": set(),
+                    "estimated_input_tokens": 0,
+                    "provider_quota_events": 0,
+                    "local_budget_blocks": 0,
                 },
             )
 
@@ -349,8 +390,17 @@ class RouterTelemetryRegistry:
             elif ev.event_type == "operation_skipped":
                 st["skipped_operations"] += 1
                 st["skipped_reasons"].append((ev.work_unit, ev.outcome))
+            elif ev.event_type == "quota_cooldown":
+                if ev.quota_source == "local_forecast":
+                    st["local_budget_blocks"] += 1
+                else:
+                    st["provider_quota_events"] += 1
             elif ev.event_type == "quota_pacing":
                 st["pacing_wait_ms"] = round(st["pacing_wait_ms"] + float(ev.wait_ms or 0.0), 3)
+                if ev.outcome == "granted" and ev.estimated_input_tokens:
+                    st["estimated_input_tokens"] += int(ev.estimated_input_tokens)
+                elif ev.quota_source == "local_forecast" and ev.outcome != "granted":
+                    st["local_budget_blocks"] += 1
                 if ev.queue_depth is not None:
                     st["max_queue_depth"] = max(st["max_queue_depth"], int(ev.queue_depth))
                 if ev.active_inflight is not None:
@@ -388,6 +438,9 @@ class RouterTelemetryRegistry:
                 max_queue_depth=vals["max_queue_depth"],
                 max_active_inflight=vals["max_active_inflight"],
                 unconfigured_quota_scopes=tuple(sorted(vals["unconfigured_quota_scopes"])),
+                estimated_input_tokens=vals["estimated_input_tokens"],
+                provider_quota_events=vals["provider_quota_events"],
+                local_budget_blocks=vals["local_budget_blocks"],
             )
             for name, vals in stage_acc.items()
         }
@@ -419,6 +472,9 @@ class RouterTelemetryRegistry:
             max_queue_depth=max((s.max_queue_depth for s in by_stage.values()), default=0),
             max_active_inflight=max((s.max_active_inflight for s in by_stage.values()), default=0),
             unconfigured_quota_scopes=tuple(all_unconf),
+            estimated_input_tokens=sum(s.estimated_input_tokens for s in by_stage.values()),
+            provider_quota_events=sum(s.provider_quota_events for s in by_stage.values()),
+            local_budget_blocks=sum(s.local_budget_blocks for s in by_stage.values()),
             by_stage=by_stage,
         )
 
@@ -546,6 +602,30 @@ class RouterTelemetryRegistry:
                 {
                     "metric": "quota_limit_unconfigured_total",
                     "labels": {"scope": scope},
+                    "value": value,
+                }
+            )
+        for (stage, scope), value in sorted(self._estimated_input_tokens.items()):
+            series.append(
+                {
+                    "metric": "quota_local_estimated_input_tokens_total",
+                    "labels": {"stage": stage, "scope": scope},
+                    "value": value,
+                }
+            )
+        for (stage, model, quota_kind), value in sorted(self._provider_quota_signals.items()):
+            series.append(
+                {
+                    "metric": "quota_provider_signals_total",
+                    "labels": {"stage": stage, "model": model, "quota_kind": quota_kind},
+                    "value": value,
+                }
+            )
+        for (stage, scope, reason), value in sorted(self._local_budget_blocks.items()):
+            series.append(
+                {
+                    "metric": "quota_local_budget_blocks_total",
+                    "labels": {"stage": stage, "scope": scope, "reason": reason},
                     "value": value,
                 }
             )
@@ -891,6 +971,12 @@ class ActiveOperation:
         retry_after_s: float,
         next_available_at: float | None = None,
         outcome: str = "cooldown_applied",
+        quota_source: str = "provider",
+        quota_scope: str | None = None,
+        estimated_input_tokens: int | None = None,
+        effective_tpm: int | None = None,
+        daily_requests_used: int | None = None,
+        daily_requests_limit: int | None = None,
         fallback_sink: RouterTelemetrySink | None = None,
     ) -> None:
         resolved_model = (
@@ -911,6 +997,12 @@ class ActiveOperation:
                 quota_kind=_safe_token(quota_kind),
                 retry_after_s=round(max(0.0, float(retry_after_s)), 3),
                 next_available_at=next_available_at,
+                quota_scope=_safe_token(quota_scope) if quota_scope else None,
+                estimated_input_tokens=estimated_input_tokens,
+                quota_source=_safe_token(quota_source),
+                effective_tpm=effective_tpm,
+                daily_requests_used=daily_requests_used,
+                daily_requests_limit=daily_requests_limit,
             ),
             fallback_sink=fallback_sink,
         )
@@ -924,6 +1016,13 @@ class ActiveOperation:
         queue_depth: int,
         active_inflight: int,
         outcome: str = "granted",
+        estimated_input_tokens: int | None = None,
+        priority: str | None = None,
+        quota_source: str = "local_forecast",
+        tpm_window_used: int | None = None,
+        effective_tpm: int | None = None,
+        daily_requests_used: int | None = None,
+        daily_requests_limit: int | None = None,
         fallback_sink: RouterTelemetrySink | None = None,
     ) -> None:
         resolved_model = (
@@ -945,6 +1044,13 @@ class ActiveOperation:
                 wait_ms=round(max(0.0, float(wait_ms)), 3),
                 queue_depth=max(0, int(queue_depth)),
                 active_inflight=max(0, int(active_inflight)),
+                estimated_input_tokens=estimated_input_tokens,
+                priority=_safe_token(priority) if priority else None,
+                quota_source=_safe_token(quota_source),
+                tpm_window_used=tpm_window_used,
+                effective_tpm=effective_tpm,
+                daily_requests_used=daily_requests_used,
+                daily_requests_limit=daily_requests_limit,
             ),
             fallback_sink=fallback_sink,
         )
@@ -954,6 +1060,7 @@ class ActiveOperation:
         *,
         model: str | None,
         quota_scope: str,
+        unconfigured_dimensions: tuple[str, ...] = (),
         fallback_sink: RouterTelemetrySink | None = None,
     ) -> None:
         resolved_model = (
@@ -972,6 +1079,8 @@ class ActiveOperation:
                 http_attempt=self.http_attempt,
                 outcome="unconfigured",
                 quota_scope=_safe_token(quota_scope),
+                quota_source="local_forecast",
+                unconfigured_dimensions=tuple(_safe_token(d) for d in unconfigured_dimensions),
             ),
             fallback_sink=fallback_sink,
         )

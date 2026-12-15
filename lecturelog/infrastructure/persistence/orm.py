@@ -2,7 +2,19 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    false,
+    true,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from lecturelog.domain.checkpoints import TaskCheckpoint
@@ -69,7 +81,7 @@ class YoutubeCookieRow(Base):
 
 
 class QuotaPacingStateRow(Base):
-    """Общее состояние темпа и блокировок для области квоты (project_group, model_group)."""
+    """Состояние темпа, бюджета и блокировок для области квоты (project_group, model_group)."""
 
     __tablename__ = "quota_pacing_state"
 
@@ -79,13 +91,27 @@ class QuotaPacingStateRow(Base):
     next_allowed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     blocked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     blocked_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Суточный бюджет (America/Los_Angeles) и персистентная проба восстановления после 503.
+    daily_day_key: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    daily_requests_used: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    daily_provider_exhausted_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    overload_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    overload_open_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    probe_holder_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    probe_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (Index("ix_quota_pacing_state_project_model", "project_group", "model_group"),)
 
 
 class QuotaPermitRow(Base):
-    """Временное разрешение на отправку HTTP-запроса и запись в скользящем окне RPM."""
+    """Временное разрешение на отправку HTTP-запроса и запись в окнах RPM/TPM."""
 
     __tablename__ = "quota_permits"
 
@@ -101,12 +127,35 @@ class QuotaPermitRow(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     outcome: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    estimated_input_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    actual_input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    counted_in_daily: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    is_probe: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    priority: Mapped[str] = mapped_column(String(16), default="required", server_default="required")
 
     __table_args__ = (
         Index("ix_quota_permits_scope_acquired_at", "scope_key", "acquired_at"),
         Index("ix_quota_permits_active", "released_at", "expires_at"),
         Index("ix_quota_permits_scope_active", "scope_key", "released_at", "expires_at"),
     )
+
+
+class QuotaTaskReservationRow(Base):
+    """Резерв обязательных суточных запросов начатой лекции в области квоты."""
+
+    __tablename__ = "quota_task_reservations"
+
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope_key: Mapped[str] = mapped_column(String(256), primary_key=True)
+    project_group: Mapped[str] = mapped_column(String(128))
+    model_group: Mapped[str] = mapped_column(String(128))
+    day_key: Mapped[str] = mapped_column(String(16))
+    reserved_requests: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    reserved_input_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_quota_task_reservations_scope_day", "scope_key", "day_key"),)
 
 
 class TaskCheckpointRow(Base):
