@@ -62,44 +62,57 @@ class ModelCooldown:
         self._unknown_strikes: dict[str, int] = defaultdict(int)
         self._lock = asyncio.Lock()
 
+    async def try_acquire(self, models: list[str]) -> tuple[str | None, CooldownBlock | None]:
+        """Атомарно выбрать свободную модель или вернуть ближайший CooldownBlock без сна."""
+        if not models:
+            # Пустой список моделей — ошибка вызывающего кода, а не повод
+            # падать необработанным IndexError глубоко внутри.
+            raise ValueError("models must not be empty")
+        async with self._lock:
+            now = self._time()
+            for m in models:
+                if now >= self._blocked_until[m]:
+                    return m, None
+
+            non_exhausted = [
+                m
+                for m in models
+                if not (
+                    self._blocked_kind.get(m) == "unknown"
+                    and self._unknown_strikes[m] >= self._max_unknown_probes
+                )
+            ]
+            pool = non_exhausted or models
+            soonest_model = pool[0]
+            soonest_at = float("inf")
+            for m in pool:
+                if self._blocked_until[m] < soonest_at:
+                    soonest_model = m
+                    soonest_at = self._blocked_until[m]
+            return None, CooldownBlock(
+                model=soonest_model,
+                kind=self._blocked_kind.get(soonest_model, "unknown"),
+                blocked_until=soonest_at,
+                remaining_seconds=max(0.0, soonest_at - now),
+            )
+
     async def acquire(self, models: list[str]) -> str:
         if not models:
             # Пустой список моделей — ошибка вызывающего кода, а не повод
             # падать необработанным IndexError глубоко внутри.
             raise ValueError("models must not be empty")
         while True:
-            async with self._lock:
-                now = self._time()
-                soonest_at = float("inf")
-                for m in models:
-                    if now >= self._blocked_until[m]:
-                        return m
-                    if self._blocked_until[m] < soonest_at:
-                        soonest_at = self._blocked_until[m]
-                wait = max(0.0, soonest_at - now)
+            model, block = await self.try_acquire(models)
+            if model is not None:
+                return model
+            assert block is not None
             sleep_fn = self._sleep or asyncio.sleep
-            await sleep_fn(wait)
+            await sleep_fn(block.remaining_seconds)
 
     async def next_available(self, models: list[str]) -> CooldownBlock | None:
         """Вернуть ближайшую разблокировку, если все модели заняты, иначе None."""
-        if not models:
-            raise ValueError("models must not be empty")
-        async with self._lock:
-            now = self._time()
-            soonest_model = models[0]
-            soonest_at = float("inf")
-            for m in models:
-                if now >= self._blocked_until[m]:
-                    return None
-                if self._blocked_until[m] < soonest_at:
-                    soonest_model = m
-                    soonest_at = self._blocked_until[m]
-            return CooldownBlock(
-                model=soonest_model,
-                kind=self._blocked_kind.get(soonest_model, "unknown"),
-                blocked_until=soonest_at,
-                remaining_seconds=max(0.0, soonest_at - now),
-            )
+        _model, block = await self.try_acquire(models)
+        return block
 
     async def seconds_until_free(self, models: list[str]) -> float:
         """Сколько ждать, пока освободится хотя бы одна модель списка (0 — уже есть)."""
@@ -119,8 +132,11 @@ class ModelCooldown:
             if kind == "unknown":
                 self._unknown_strikes[model] += 1
                 strikes = self._unknown_strikes[model]
-                base = max(float(ttl), self._unknown_base_ttl_s)
-                effective_ttl = min(self._unknown_max_ttl_s, base * (2 ** (strikes - 1)))
+                exp_ttl = min(
+                    self._unknown_max_ttl_s,
+                    self._unknown_base_ttl_s * (2 ** min(strikes - 1, 20)),
+                )
+                effective_ttl = max(float(ttl), exp_ttl)
             else:
                 if kind in ("rpm", "tpm", "rpd"):
                     self._unknown_strikes[model] = 0

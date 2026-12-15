@@ -324,7 +324,11 @@ class LlmClient:
                     last_reason = "истёк срок операции"
                 break
 
-            block = await self._cooldown.next_available(safe_models)
+            if hasattr(self._cooldown, "try_acquire"):
+                model, block = await self._cooldown.try_acquire(safe_models)
+            else:
+                block = await self._cooldown.next_available(safe_models)
+                model = None if block is not None else await self._cooldown.acquire(safe_models)
             if block is not None:
                 if block.kind == "unknown":
                     all_unknown_exhausted = True
@@ -380,7 +384,7 @@ class LlmClient:
                 await self._wait(block.remaining_seconds)
                 continue
 
-            model = await self._cooldown.acquire(safe_models)
+            assert model is not None
             # Повторная проверка срока после acquire: ожидание или отмена до
             # отправки не расходуют попытку.
             remaining_s = op.remaining_seconds(self._clock())
@@ -772,7 +776,7 @@ class LlmClient:
             )
             return text
 
-        if deadline_expired and last_error is None:
+        if last_error is None and (deadline_expired or blocked_info is not None):
             if blocked_info is not None:
                 next_iso = _format_utc_iso(blocked_info.blocked_until)
                 is_quota = blocked_info.kind in ("rpd", "rpm", "tpm", "unknown")
