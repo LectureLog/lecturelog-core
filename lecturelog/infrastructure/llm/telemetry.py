@@ -43,6 +43,7 @@ EventType = Literal[
     "quota_pacing",
     "quota_limit_unconfigured",
     "operation_skipped",
+    "checkpoint_hit",
     "operation_finished",
 ]
 
@@ -149,6 +150,7 @@ class StageAttemptSummary:
     indeterminate_attempts: int = 0
     skipped_operations: int = 0
     skipped_reasons: tuple[tuple[str, str], ...] = ()
+    checkpoint_hits: int = 0
     prompt_tokens: int = 0
     output_tokens: int = 0
     sent_prompt_chars: int = 0
@@ -172,6 +174,7 @@ class TaskAttemptSummary:
     rejected_results: int = 0
     indeterminate_attempts: int = 0
     skipped_operations: int = 0
+    checkpoint_hits: int = 0
     prompt_tokens: int = 0
     output_tokens: int = 0
     sent_prompt_chars: int = 0
@@ -223,6 +226,7 @@ class RouterTelemetryRegistry:
         self._rejected_results: Counter[tuple[str, str, str]] = Counter()
         self._indeterminate_attempts: Counter[tuple[str, str, str]] = Counter()
         self._skipped_operations: Counter[tuple[str, str]] = Counter()
+        self._checkpoint_hits: Counter[tuple[str, str]] = Counter()
         self._prompt_tokens: Counter[tuple[str, str]] = Counter()
         self._output_tokens: Counter[tuple[str, str]] = Counter()
         self._pacing_acquires: Counter[tuple[str, str, str]] = Counter()
@@ -278,6 +282,8 @@ class RouterTelemetryRegistry:
         elif event.event_type == "quota_limit_unconfigured":
             scope = event.quota_scope or "unknown"
             self._unconfigured_scopes[scope] += 1
+        elif event.event_type == "checkpoint_hit":
+            self._checkpoint_hits[(event.stage, model)] += 1
 
     def events_for(self, task_id: str) -> tuple[RouterAttemptEvent, ...]:
         return tuple(self._events_by_task.get(task_id, ()))
@@ -301,6 +307,7 @@ class RouterTelemetryRegistry:
                     "indeterminate_attempts": 0,
                     "skipped_operations": 0,
                     "skipped_reasons": [],
+                    "checkpoint_hits": 0,
                     "prompt_tokens": 0,
                     "output_tokens": 0,
                     "sent_prompt_chars": 0,
@@ -352,6 +359,10 @@ class RouterTelemetryRegistry:
                     )
             elif ev.event_type == "quota_limit_unconfigured" and ev.quota_scope:
                 st["unconfigured_quota_scopes"].add(ev.quota_scope)
+            elif ev.event_type == "checkpoint_hit":
+                st["checkpoint_hits"] += 1
+                if ev.model:
+                    st["models_and_efforts"].add((ev.model, ev.effort))
 
         by_stage = {
             name: StageAttemptSummary(
@@ -363,6 +374,7 @@ class RouterTelemetryRegistry:
                 indeterminate_attempts=vals["indeterminate_attempts"],
                 skipped_operations=vals["skipped_operations"],
                 skipped_reasons=tuple(vals["skipped_reasons"]),
+                checkpoint_hits=vals["checkpoint_hits"],
                 prompt_tokens=vals["prompt_tokens"],
                 output_tokens=vals["output_tokens"],
                 sent_prompt_chars=vals["sent_prompt_chars"],
@@ -395,6 +407,7 @@ class RouterTelemetryRegistry:
             rejected_results=sum(s.rejected_results for s in by_stage.values()),
             indeterminate_attempts=sum(s.indeterminate_attempts for s in by_stage.values()),
             skipped_operations=sum(s.skipped_operations for s in by_stage.values()),
+            checkpoint_hits=sum(s.checkpoint_hits for s in by_stage.values()),
             prompt_tokens=sum(s.prompt_tokens for s in by_stage.values()),
             output_tokens=sum(s.output_tokens for s in by_stage.values()),
             sent_prompt_chars=sum(s.sent_prompt_chars for s in by_stage.values()),
@@ -469,6 +482,14 @@ class RouterTelemetryRegistry:
                 {
                     "metric": "router_skipped_operations_total",
                     "labels": {"stage": stage, "reason": reason},
+                    "value": value,
+                }
+            )
+        for (stage, model), value in sorted(self._checkpoint_hits.items()):
+            series.append(
+                {
+                    "metric": "router_checkpoint_hits_total",
+                    "labels": {"stage": stage, "model": model},
                     "value": value,
                 }
             )
@@ -1006,6 +1027,47 @@ def record_skipped_operation(
             work_unit=_safe_token(work_unit),
             timestamp=ts,
             outcome=_safe_token(reason),
+        )
+    )
+
+
+def record_checkpoint_hit(
+    *,
+    stage: str,
+    work_unit: str,
+    model: str | None = None,
+    effort: str | None = None,
+    outcome: str = "checkpoint_hit",
+    transcript_representation: str | None = None,
+    representation_fingerprint: str | None = None,
+    task_id: str | None = None,
+    sink: RouterTelemetrySink | None = None,
+    wall_clock: Callable[[], float] | None = None,
+) -> None:
+    """Зафиксировать попадание в чекпоинт без HTTP-отправки к маршрутизатору."""
+    resolved_sink = sink or _current_sink.get()
+    if resolved_sink is None:
+        return
+    resolved_task_id = task_id if task_id is not None else _current_task_id.get()
+    ts = (wall_clock or time.time)()
+    resolved_sink.record(
+        RouterAttemptEvent(
+            event_type="checkpoint_hit",
+            operation_id=uuid4().hex[:16],
+            task_id=resolved_task_id,
+            stage=_safe_token(stage),
+            work_unit=_safe_token(work_unit),
+            timestamp=ts,
+            model=_safe_token(model) if model else None,
+            effort=_safe_token(effort) if effort else None,
+            outcome=_safe_token(outcome),
+            transcript_representation=(
+                _safe_token(transcript_representation) if transcript_representation else None
+            ),
+            representation_fingerprint=(
+                _safe_token(representation_fingerprint) if representation_fingerprint else None
+            ),
+            result_accepted=True,
         )
     )
 

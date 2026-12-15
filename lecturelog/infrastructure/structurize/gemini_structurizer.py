@@ -5,8 +5,19 @@ import json
 import logging
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from lecturelog.domain.checkpoints import (
+    DEFAULT_QUALITY_POLICY_VERSION,
+    compute_plan_id,
+    compute_section_plan_fingerprint,
+    compute_topic_subsplit_fingerprint,
+    compute_topics_plan_fingerprint,
+    sha256_text,
+    validate_plan_boundaries,
+    validate_topic_sections,
+    validate_topics_data,
+)
 from lecturelog.domain.exceptions import LlmOutputError
 from lecturelog.domain.models import Section, Topic
 from lecturelog.domain.ports import ProgressCallback, Structurizer, UsageCallback
@@ -22,7 +33,7 @@ from lecturelog.domain.slides import (
 )
 from lecturelog.infrastructure.concurrency import run_bounded_stage
 from lecturelog.infrastructure.llm.llm_client import LlmClient
-from lecturelog.infrastructure.llm.telemetry import llm_operation
+from lecturelog.infrastructure.llm.telemetry import llm_operation, record_checkpoint_hit
 from lecturelog.infrastructure.slides.alignment.anchoring import anchor_assignment
 from lecturelog.infrastructure.slides.alignment.catalog import (
     detect_boilerplate_lines,
@@ -51,10 +62,18 @@ from lecturelog.infrastructure.srt import (
 from lecturelog.infrastructure.structurize.slide_backfill import backfill_missing_slides
 from lecturelog.infrastructure.structurize.slide_mapping import normalize_slide_mapping
 
+if TYPE_CHECKING:
+    from lecturelog.application.checkpoints import TaskCheckpointSession
+
 logger = logging.getLogger(__name__)
 
 
-def _repair_section_timeline(topics_sections: list[list[dict[str, Any]]], srt_content: str) -> None:
+def _repair_section_timeline(
+    topics_sections: list[list[dict[str, Any]]],
+    srt_content: str,
+    *,
+    default_end: float | None = None,
+) -> None:
     """Чинит секции, у которых сплиттер выдал end <= start или не выдал end вовсе.
 
     Битая граница обходится дорого: ffmpeg падает на нарезке («-to value smaller
@@ -79,15 +98,13 @@ def _repair_section_timeline(topics_sections: list[list[dict[str, Any]]], srt_co
         if not end_missing and parse_srt_time(str(raw_end)) > start:
             continue
 
+        fallback_candidates = (
+            (*(parse_srt_time(str(item["start"])) for item in flat[index + 1 :]),)
+            + ((default_end,) if default_end is not None else ())
+            + (transcript_end,)
+        )
         repaired = next(
-            (
-                candidate
-                for candidate in (
-                    *(parse_srt_time(str(item["start"])) for item in flat[index + 1 :]),
-                    transcript_end,
-                )
-                if candidate > start
-            ),
+            (candidate for candidate in fallback_candidates if candidate > start),
             start + 1.0,
         )
         if end_missing:
@@ -204,6 +221,7 @@ class GeminiStructurizer(Structurizer):
         document_alignment_mode: str = "legacy",
         document_alignment_tuning: AlignmentTuning = AlignmentTuning(),
         compact_transcript: bool = False,
+        quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
     ) -> None:
         self._gemini = gemini_client
         self._split_models = split_models
@@ -218,6 +236,7 @@ class GeminiStructurizer(Structurizer):
         self._effort_slide_match = effort_slide_match
         self._document_alignment_mode = document_alignment_mode
         self._compact_transcript = compact_transcript
+        self._quality_policy_version = quality_policy_version
         shared_slide_models = slide_match_models or subsplit_models
         self._slide_match_legacy_pass1_models = (
             slide_match_legacy_pass1_models or shared_slide_models
@@ -243,7 +262,7 @@ class GeminiStructurizer(Structurizer):
     def _resolve_prompt_filename(self, raw_filename: str, compact_filename: str) -> str:
         return compact_filename if self._compact_transcript else raw_filename
 
-    async def _split_topic_into_sections(
+    async def _split_topic_into_sections_with_meta(
         self,
         topic_index: int,
         topic_data: dict[str, Any],
@@ -252,14 +271,31 @@ class GeminiStructurizer(Structurizer):
         on_usage: UsageCallback | None = None,
         ordered_cues: Sequence[TranscriptBlock] | None = None,
         representation: TranscriptRepresentationInfo | None = None,
-    ) -> tuple[int, list[dict[str, Any]]]:
-        """Разбивает одну тему на подтемы по 3-5 минут."""
+        fragment: str | None = None,
+        capture_model_from_usage: bool = False,
+    ) -> tuple[int, list[dict[str, Any]], str | None, str | None, bool]:
+        """Разбивает одну тему на подтемы по 3-5 минут и возвращает метаданные модели/effort."""
         start = str(topic_data["start"])
         end = str(topic_data["end"])
-        if self._compact_transcript and ordered_cues is not None:
-            fragment = extract_compact_planning_fragment(ordered_cues, start, end)
-        else:
-            fragment = extract_srt_fragment(srt_content, start, end)
+        if fragment is None:
+            if self._compact_transcript and ordered_cues is not None:
+                fragment = extract_compact_planning_fragment(ordered_cues, start, end)
+            else:
+                fragment = extract_srt_fragment(srt_content, start, end)
+
+        captured_model: str | None = None
+
+        async def _capture_usage(payload: dict) -> None:
+            nonlocal captured_model
+            model_val = payload.get("model")
+            if isinstance(model_val, str) and model_val.strip():
+                captured_model = model_val.strip()
+            if on_usage is not None:
+                maybe = on_usage(payload)
+                if inspect.isawaitable(maybe):
+                    await maybe
+
+        effective_on_usage = _capture_usage if capture_model_from_usage else on_usage
 
         with llm_operation(
             stage="subsplit",
@@ -270,9 +306,15 @@ class GeminiStructurizer(Structurizer):
             raw = await self._gemini.call(
                 prompt=f"{split_prompt_template}\n{fragment}",
                 models=self._subsplit_models,
-                on_usage=on_usage,
+                on_usage=effective_on_usage,
                 effort=self._effort_subsplit,
             )
+            actual_model = (
+                captured_model
+                or op.current_model
+                or (self._subsplit_models[0] if self._subsplit_models else None)
+            )
+            actual_effort = op.effort or self._effort_subsplit
             try:
                 sections = _parse_json(raw)
                 if not isinstance(sections, list) or not sections:
@@ -289,9 +331,34 @@ class GeminiStructurizer(Structurizer):
                 )
                 return (
                     topic_index,
-                    [{"title": topic_data["title"], "start": start, "end": end}],
+                    [{"title": str(topic_data["title"]), "start": start, "end": end}],
+                    actual_model,
+                    actual_effort,
+                    True,
                 )
-        return (topic_index, sections)
+        return (topic_index, sections, actual_model, actual_effort, False)
+
+    async def _split_topic_into_sections(
+        self,
+        topic_index: int,
+        topic_data: dict[str, Any],
+        srt_content: str,
+        split_prompt_template: str,
+        on_usage: UsageCallback | None = None,
+        ordered_cues: Sequence[TranscriptBlock] | None = None,
+        representation: TranscriptRepresentationInfo | None = None,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Разбивает одну тему на подтемы по 3-5 минут."""
+        idx, sections, _, _, _ = await self._split_topic_into_sections_with_meta(
+            topic_index=topic_index,
+            topic_data=topic_data,
+            srt_content=srt_content,
+            split_prompt_template=split_prompt_template,
+            on_usage=on_usage,
+            ordered_cues=ordered_cues,
+            representation=representation,
+        )
+        return (idx, sections)
 
     async def _match_slides_for_topic(
         self,
@@ -430,6 +497,7 @@ class GeminiStructurizer(Structurizer):
         on_progress: ProgressCallback | None = None,
         on_usage: UsageCallback | None = None,
         slide_images: list[Path] | None = None,
+        checkpoints: TaskCheckpointSession | None = None,
     ) -> StructurizeResult:
         if slide_assets is None:
             slide_assets = [
@@ -446,6 +514,7 @@ class GeminiStructurizer(Structurizer):
         output_dir.mkdir(parents=True, exist_ok=True)
         srt_content = srt_path.read_text(encoding="utf-8")
         ordered_cues = parse_ordered_cues(srt_content)
+        cue_count = len(ordered_cues)
         split_topics_prompt_file = self._resolve_prompt_filename(
             "split_topics_v1.md", "split_topics_compact_v1.md"
         )
@@ -459,52 +528,187 @@ class GeminiStructurizer(Structurizer):
                 "render": render_prompt_file,
             },
             srt_content=srt_content,
-            cue_count=len(ordered_cues),
+            cue_count=cue_count,
         )
+        srt_sha256 = representation.source_srt_sha256
         slide_bytes = [asset.path.read_bytes() for asset in slide_assets]
 
         # ── Этап 1: Topic split (0% → 10%) ─────────────────────────
-        await _emit_progress(on_progress, 2)
-        split_topics_input = (
-            format_compact_planning_transcript(ordered_cues)
-            if self._compact_transcript
-            else srt_content
+        split_topics_template = self._read_prompt(split_topics_prompt_file)
+        topics_plan_fp = compute_topics_plan_fingerprint(
+            srt_sha256=srt_sha256,
+            cue_count=cue_count,
+            compact_transcript=self._compact_transcript,
+            representation_version=representation.version,
+            prompt_file=split_topics_prompt_file,
+            prompt_sha256=sha256_text(split_topics_template),
+            effort=self._effort_split,
+            models=self._split_models,
+            quality_policy_version=self._quality_policy_version,
         )
-        split_topics_prompt = f"{self._read_prompt(split_topics_prompt_file)}\n{split_topics_input}"
-        with llm_operation(
-            stage="split_topics",
-            work_unit="lecture",
-            transcript_representation=representation.version,
-            representation_fingerprint=representation.fingerprint,
-        ) as op:
-            split_raw = await self._gemini.call(
-                prompt=split_topics_prompt,
-                models=self._split_models,
-                on_usage=on_usage,
-                effort=self._effort_split,
+        loaded_topics_plan = (
+            await checkpoints.load_topics_plan(
+                fingerprint=topics_plan_fp,
+                srt_sha256=srt_sha256,
+                allowed_models=self._split_models,
             )
-            topics_data = _parse_json(split_raw)
-            if not isinstance(topics_data, list):
-                op.reject("schema_error")
-                raise LlmOutputError(
-                    "Ответ split_topics должен быть JSON-массивом",
-                    reason="schema_error",
+            if checkpoints is not None
+            else None
+        )
+        if loaded_topics_plan is not None:
+            topics_data: list[dict[str, Any]] = [dict(t) for t in loaded_topics_plan.topics_data]
+            plan_id = loaded_topics_plan.plan_id
+            record_checkpoint_hit(
+                stage="split_topics",
+                work_unit="lecture",
+                model=loaded_topics_plan.ref.model,
+                effort=loaded_topics_plan.ref.effort,
+                transcript_representation=representation.version,
+                representation_fingerprint=representation.fingerprint,
+            )
+            await _emit_progress(on_progress, 10)
+        else:
+            await _emit_progress(on_progress, 2)
+            split_topics_input = (
+                format_compact_planning_transcript(ordered_cues)
+                if self._compact_transcript
+                else srt_content
+            )
+            split_topics_prompt = f"{split_topics_template}\n{split_topics_input}"
+            split_captured_model: str | None = None
+
+            async def _capture_split_usage(payload: dict) -> None:
+                nonlocal split_captured_model
+                model_val = payload.get("model")
+                if isinstance(model_val, str) and model_val.strip():
+                    split_captured_model = model_val.strip()
+                if on_usage is not None:
+                    maybe = on_usage(payload)
+                    if inspect.isawaitable(maybe):
+                        await maybe
+
+            with llm_operation(
+                stage="split_topics",
+                work_unit="lecture",
+                transcript_representation=representation.version,
+                representation_fingerprint=representation.fingerprint,
+            ) as op:
+                split_raw = await self._gemini.call(
+                    prompt=split_topics_prompt,
+                    models=self._split_models,
+                    on_usage=_capture_split_usage if checkpoints is not None else on_usage,
+                    effort=self._effort_split,
                 )
-            op.accept()
-        # Конец темы нужен уже для нарезки фрагмента под subsplit.
-        _repair_section_timeline([topics_data], srt_content)
-        await _emit_progress(on_progress, 10)
+                split_actual_model = (
+                    split_captured_model
+                    or op.current_model
+                    or (self._split_models[0] if self._split_models else None)
+                )
+                split_actual_effort = op.effort or self._effort_split
+                topics_data = _parse_json(split_raw)
+                if not isinstance(topics_data, list):
+                    op.reject("schema_error")
+                    raise LlmOutputError(
+                        "Ответ split_topics должен быть JSON-массивом",
+                        reason="schema_error",
+                    )
+                if checkpoints is not None and not topics_data:
+                    op.reject("schema_error")
+                    raise LlmOutputError(
+                        "Ответ split_topics должен быть непустым JSON-массивом",
+                        reason="schema_error",
+                    )
+                op.accept()
+            # Конец темы нужен уже для нарезки фрагмента под subsplit.
+            _repair_section_timeline([topics_data], srt_content)
+            if checkpoints is not None:
+                validated_topics = validate_topics_data(topics_data)
+                topics_data = [dict(t) for t in validated_topics]
+                plan_id = compute_plan_id(topics_plan_fp, topics_data)
+                await checkpoints.save_topics_plan(
+                    plan_id=plan_id,
+                    fingerprint=topics_plan_fp,
+                    srt_sha256=srt_sha256,
+                    topics_data=topics_data,
+                    model=split_actual_model,
+                    effort=split_actual_effort,
+                    quality_policy_version=self._quality_policy_version,
+                    stage_progress_pct=10,
+                )
+            else:
+                plan_id = compute_plan_id(topics_plan_fp, topics_data) if topics_data else ""
+                await _emit_progress(on_progress, 10)
 
         # ── Этап 2: Subsplit (10% → 30%) ───────────────────────────
         split_section_prompt = self._read_prompt(subsplit_prompt_file)
-        subsplit_items = list(enumerate(topics_data))
-        subsplit_done = 0
+        subsplit_prompt_sha256 = sha256_text(split_section_prompt)
+        resolved_subsplits: dict[int, list[dict[str, Any]]] = {}
+        subsplit_deps: dict[int, tuple[int, str, str]] = {}
+        pending_subsplit_items: list[tuple[int, dict[str, Any], str, str]] = []
+
+        for topic_idx, topic in enumerate(topics_data):
+            start = str(topic["start"])
+            end = str(topic["end"])
+            if self._compact_transcript:
+                fragment = extract_compact_planning_fragment(ordered_cues, start, end)
+            else:
+                fragment = extract_srt_fragment(srt_content, start, end)
+            subsplit_fp = compute_topic_subsplit_fingerprint(
+                plan_id=plan_id,
+                plan_fingerprint=topics_plan_fp,
+                topic_index=topic_idx,
+                topic_title=str(topic["title"]),
+                topic_start=start,
+                topic_end=end,
+                fragment_sha256=sha256_text(fragment),
+                srt_sha256=srt_sha256,
+                compact_transcript=self._compact_transcript,
+                representation_version=representation.version,
+                prompt_file=subsplit_prompt_file,
+                prompt_sha256=subsplit_prompt_sha256,
+                effort=self._effort_subsplit,
+                models=self._subsplit_models,
+                quality_policy_version=self._quality_policy_version,
+            )
+            loaded_subsplit = (
+                await checkpoints.load_topic_subsplit(
+                    plan_id=plan_id,
+                    topic_index=topic_idx,
+                    fingerprint=subsplit_fp,
+                    srt_sha256=srt_sha256,
+                    allowed_models=self._subsplit_models,
+                )
+                if checkpoints is not None
+                else None
+            )
+            if loaded_subsplit is not None:
+                resolved_subsplits[topic_idx] = [dict(s) for s in loaded_subsplit.sections]
+                subsplit_deps[topic_idx] = (
+                    topic_idx,
+                    subsplit_fp,
+                    loaded_subsplit.ref.artifact.sha256,
+                )
+                record_checkpoint_hit(
+                    stage="subsplit",
+                    work_unit=f"topic:{topic_idx}",
+                    model=loaded_subsplit.ref.model,
+                    effort=loaded_subsplit.ref.effort,
+                    transcript_representation=representation.version,
+                    representation_fingerprint=representation.fingerprint,
+                )
+            else:
+                pending_subsplit_items.append((topic_idx, topic, subsplit_fp, fragment))
+
+        total_topics = max(len(topics_data), 1)
+        subsplit_done = len(resolved_subsplits)
+        if subsplit_done > 0 and not pending_subsplit_items:
+            await _emit_progress(on_progress, 30)
 
         async def _subsplit_worker(
-            item: tuple[int, dict[str, Any]],
-        ) -> tuple[int, list[dict[str, Any]]]:
-            topic_idx, topic = item
-            return await self._split_topic_into_sections(
+            item: tuple[int, dict[str, Any], str, str],
+        ) -> tuple[int, list[dict[str, Any]], str | None, str | None, bool]:
+            topic_idx, topic, _subsplit_fp, fragment = item
+            return await self._split_topic_into_sections_with_meta(
                 topic_index=topic_idx,
                 topic_data=topic,
                 srt_content=srt_content,
@@ -512,29 +716,120 @@ class GeminiStructurizer(Structurizer):
                 on_usage=on_usage,
                 ordered_cues=ordered_cues,
                 representation=representation,
+                fragment=fragment,
+                capture_model_from_usage=checkpoints is not None,
             )
 
         async def _on_subsplit_done(
-            _item: tuple[int, dict[str, Any]],
-            _res: tuple[int, list[dict[str, Any]]],
+            item: tuple[int, dict[str, Any], str, str],
+            res: tuple[int, list[dict[str, Any]], str | None, str | None, bool],
         ) -> None:
             nonlocal subsplit_done
+            topic_idx, topic, subsplit_fp, _fragment = item
+            idx, sections, used_model, used_effort, fallback_used = res
             subsplit_done += 1
-            await _emit_progress(
-                on_progress, 10 + int((subsplit_done / max(len(subsplit_items), 1)) * 20)
+            pct = 10 + int((subsplit_done / total_topics) * 20)
+            if checkpoints is not None:
+                repaired = [dict(s) for s in sections]
+                topic_end_s: float | None = None
+                try:
+                    topic_end_s = parse_srt_time(str(topic["end"]))
+                except (ValueError, TypeError):
+                    topic_end_s = None
+                _repair_section_timeline([repaired], srt_content, default_end=topic_end_s)
+                try:
+                    validated_sections = validate_topic_sections(repaired)
+                except ValueError as err:
+                    logger.warning(
+                        "subsplit темы #%d не прошёл валидацию (%s), fallback в одну секцию",
+                        topic_idx,
+                        err,
+                    )
+                    validated_sections = validate_topic_sections(
+                        [
+                            {
+                                "title": str(topic["title"]),
+                                "start": str(topic["start"]),
+                                "end": str(topic["end"]),
+                            }
+                        ]
+                    )
+                    fallback_used = True
+                ref = await checkpoints.save_topic_subsplit(
+                    plan_id=plan_id,
+                    topic_index=idx,
+                    fingerprint=subsplit_fp,
+                    srt_sha256=srt_sha256,
+                    sections=validated_sections,
+                    model=used_model,
+                    effort=used_effort,
+                    quality_policy_version=self._quality_policy_version,
+                    fallback_used=fallback_used,
+                    stage_progress_pct=pct,
+                )
+                resolved_subsplits[idx] = [dict(s) for s in validated_sections]
+                subsplit_deps[idx] = (idx, subsplit_fp, ref.artifact.sha256)
+            else:
+                resolved_subsplits[idx] = sections
+                await _emit_progress(on_progress, pct)
+
+        if pending_subsplit_items:
+            await run_bounded_stage(
+                pending_subsplit_items,
+                _subsplit_worker,
+                concurrency=self._concurrency_subsplit,
+                on_item_done=_on_subsplit_done,
             )
 
-        subsplit_results = await run_bounded_stage(
-            subsplit_items,
-            _subsplit_worker,
-            concurrency=self._concurrency_subsplit,
-            on_item_done=_on_subsplit_done,
-        )
-        subsplit_results.sort(key=lambda x: x[0])
-
-        topics_sections: list[list[dict[str, Any]]] = [sections for _, sections in subsplit_results]
-        _repair_section_timeline(topics_sections, srt_content)
-        cue_ranges = snap_sections_to_cues(topics_sections, srt_content)
+        if checkpoints is not None:
+            section_plan_fp = compute_section_plan_fingerprint(
+                plan_id=plan_id,
+                plan_fingerprint=topics_plan_fp,
+                srt_sha256=srt_sha256,
+                cue_count=cue_count,
+                subsplit_deps=[subsplit_deps[i] for i in range(len(topics_data))],
+            )
+            loaded_section_plan = await checkpoints.load_section_plan(
+                plan_id=plan_id,
+                fingerprint=section_plan_fp,
+                srt_sha256=srt_sha256,
+                cue_count=cue_count,
+                expected_topic_count=len(topics_data),
+            )
+            if loaded_section_plan is not None:
+                topics_sections: list[list[dict[str, Any]]] = [
+                    [dict(s) for s in secs] for secs in loaded_section_plan.topics_sections
+                ]
+                cue_ranges = loaded_section_plan.cue_ranges
+                record_checkpoint_hit(
+                    stage="section_plan",
+                    work_unit="lecture",
+                    model=None,
+                    effort=None,
+                    transcript_representation=representation.version,
+                    representation_fingerprint=representation.fingerprint,
+                )
+            else:
+                topics_sections = [
+                    [dict(s) for s in resolved_subsplits[i]] for i in range(len(topics_data))
+                ]
+                _repair_section_timeline(topics_sections, srt_content)
+                cue_ranges = snap_sections_to_cues(topics_sections, srt_content)
+                validated_plan = validate_plan_boundaries(topics_sections, cue_ranges, cue_count)
+                await checkpoints.save_section_plan(
+                    plan_id=plan_id,
+                    fingerprint=section_plan_fp,
+                    srt_sha256=srt_sha256,
+                    topics_sections=validated_plan,
+                    cue_ranges=cue_ranges,
+                    cue_count=cue_count,
+                    stage_progress_pct=30,
+                )
+                topics_sections = [[dict(s) for s in secs] for secs in validated_plan]
+        else:
+            topics_sections = [resolved_subsplits[i] for i in range(len(topics_data))]
+            _repair_section_timeline(topics_sections, srt_content)
+            cue_ranges = snap_sections_to_cues(topics_sections, srt_content)
 
         v2_assignments: tuple[SlideAssignment, ...] = ()
         v2_catalog: dict[int, SlideCatalogEntry] = {}

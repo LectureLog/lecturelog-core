@@ -1,0 +1,905 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import copy
+import hashlib
+import json
+import logging
+import os
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+
+from lecturelog.application.durable_inputs import _is_storage_not_found
+from lecturelog.application.progress_plan import ProgressPlan
+from lecturelog.application.usage_accumulator import UsageAccumulator
+from lecturelog.domain.checkpoints import (
+    CHECKPOINTS_SCHEMA_VERSION,
+    DEFAULT_QUALITY_POLICY_VERSION,
+    SECTION_PLAN_PROCESSING_VERSION,
+    TOPIC_SUBSPLIT_PROCESSING_VERSION,
+    TOPICS_PLAN_PROCESSING_VERSION,
+    TRANSCRIPT_PROCESSING_VERSION,
+    SectionPlanCheckpointRef,
+    TaskCheckpoints,
+    TopicsPlanCheckpointRef,
+    TopicSubsplitCheckpointRef,
+    TranscriptCheckpointRef,
+    compute_plan_id,
+    is_model_allowed,
+    is_valid_checkpoint_key,
+    parse_task_checkpoints,
+    section_plan_checkpoint_key,
+    sha256_text,
+    task_checkpoints_prefix,
+    topic_subsplit_checkpoint_key,
+    topics_plan_checkpoint_key,
+    transcript_checkpoint_key,
+    validate_plan_boundaries,
+    validate_topic_sections,
+    validate_topics_data,
+)
+from lecturelog.domain.durable_inputs import StoredArtifactRef
+from lecturelog.domain.enums import PipelineStage
+from lecturelog.domain.exceptions import TaskOwnershipLost
+from lecturelog.domain.models import Task, TaskLease
+from lecturelog.domain.ports import Storage, TaskRepository
+from lecturelog.infrastructure.srt import parse_ordered_cues
+
+logger = logging.getLogger(__name__)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _is_transient_db_error(exc: BaseException) -> bool:
+    if isinstance(exc, (OperationalError, InterfaceError, OSError, TimeoutError)):
+        return True
+    return isinstance(exc, DBAPIError) and bool(getattr(exc, "connection_invalidated", False))
+
+
+def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class LoadedTranscript:
+    srt_path: Path
+    srt_content: str
+    ref: TranscriptCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedTopicsPlan:
+    plan_id: str
+    topics_data: list[dict[str, str]]
+    ref: TopicsPlanCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedTopicSubsplit:
+    topic_index: int
+    sections: list[dict[str, str]]
+    ref: TopicSubsplitCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedSectionPlan:
+    plan_id: str
+    topics_sections: list[list[dict[str, str]]]
+    cue_ranges: list[tuple[int, int]] | None
+    ref: SectionPlanCheckpointRef
+
+
+class TaskCheckpointSession:
+    """Координатор двухфазного атомарного сохранения и чтения чекпоинтов текущей задачи.
+
+    Протокол записи:
+    1. Проверка действующей аренды владельца (`_ensure_lease_active`).
+    2. Проверка полноты и инвариантов результата.
+    3. Запись целого неизменяемого объекта в Storage под `tasks/<task_id>/checkpoints/`.
+    4. Под `asyncio.Lock` атомарный `update_fenced` в БД (ссылка `checkpoints` +
+       монотонный `progress_pct` + `usage` + fencing владельца).
+
+    При временной недоступности БД повторяется только фиксация в БД (без повторной
+    генерации и повторной заливки в Storage). При `TaskOwnershipLost` состояние
+    мгновенно откатывается в памяти без повторов, а при удалённой задаче
+    подчищаются stray-объекты.
+    """
+
+    def __init__(
+        self,
+        *,
+        task: Task,
+        repository: TaskRepository,
+        storage: Storage,
+        work_dir: Path,
+        usage_accumulator: UsageAccumulator,
+        progress_plan: ProgressPlan | None = None,
+        lease: TaskLease | None = None,
+        clock: Callable[[], datetime] = _utcnow,
+        db_retry_attempts: int = 4,
+        db_retry_base_delay_s: float = 0.2,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._task = task
+        self._repo = repository
+        self._storage = storage
+        self._work_dir = work_dir
+        self._staging_dir = work_dir / ".checkpoint_tmp"
+        self._usage_acc = usage_accumulator
+        self._progress_plan = progress_plan
+        self._lease = lease
+        self._clock = clock
+        self._db_retry_attempts = max(1, int(db_retry_attempts))
+        self._db_retry_base_delay_s = max(0.0, float(db_retry_base_delay_s))
+        self._sleep = sleep
+        self._state: TaskCheckpoints = parse_task_checkpoints(task.checkpoints)
+        self._commit_lock = asyncio.Lock()
+
+    @property
+    def state(self) -> TaskCheckpoints:
+        return self._state.model_copy(deep=True)
+
+    def diagnostic_dict(self) -> dict[str, object]:
+        return self._state.diagnostic_dict()
+
+    def _now_iso(self) -> str:
+        return self._clock().astimezone(UTC).isoformat()
+
+    def _resolve_progress_pct(
+        self,
+        *,
+        stage: PipelineStage | None,
+        progress_pct: int | None,
+        stage_progress_pct: int | None,
+    ) -> int | None:
+        if progress_pct is not None:
+            return progress_pct
+        if stage_progress_pct is not None and stage is not None and self._progress_plan is not None:
+            return self._progress_plan.scale(stage, stage_progress_pct)
+        return stage_progress_pct
+
+    def _sync_usage(self) -> None:
+        if any(k != "total" for k in self._usage_acc.usage) or not self._task.usage:
+            self._usage_acc.compute_total()
+            self._task.usage = copy.deepcopy(self._usage_acc.usage)
+
+    async def _ensure_lease_active(self) -> None:
+        if self._lease is None or not hasattr(self._repo, "is_lease_active"):
+            return
+        active = False
+        for attempt in range(1, self._db_retry_attempts + 1):
+            try:
+                active = await self._repo.is_lease_active(
+                    self._task.task_id,
+                    owner_id=self._lease.owner_id,
+                    lease_token=self._lease.lease_token,
+                    now=self._clock(),
+                )
+                break
+            except Exception as exc:
+                if not _is_transient_db_error(exc) or attempt >= self._db_retry_attempts:
+                    raise
+                delay = self._db_retry_base_delay_s * (2 ** (attempt - 1))
+                logger.warning(
+                    "Временная недоступность БД при проверке аренды task=%s "
+                    "(попытка %d/%d, повтор через %.2fс): %s",
+                    self._task.task_id,
+                    attempt,
+                    self._db_retry_attempts,
+                    delay,
+                    exc,
+                )
+                await self._sleep(delay)
+        if not active:
+            raise TaskOwnershipLost(
+                self._task.task_id,
+                self._lease.owner_id,
+                self._lease.lease_token,
+            )
+
+    async def _persist_once(self) -> None:
+        if self._lease is not None and hasattr(self._repo, "update_fenced"):
+            ok = await self._repo.update_fenced(
+                self._task,
+                owner_id=self._lease.owner_id,
+                lease_token=self._lease.lease_token,
+                now=self._clock(),
+            )
+            if not ok:
+                raise TaskOwnershipLost(
+                    self._task.task_id,
+                    self._lease.owner_id,
+                    self._lease.lease_token,
+                )
+            return
+        await self._repo.update(self._task)
+
+    async def _persist_with_retry(self) -> None:
+        for attempt in range(1, self._db_retry_attempts + 1):
+            try:
+                await self._persist_once()
+                return
+            except TaskOwnershipLost:
+                raise
+            except Exception as exc:
+                if not _is_transient_db_error(exc) or attempt >= self._db_retry_attempts:
+                    raise
+                delay = self._db_retry_base_delay_s * (2 ** (attempt - 1))
+                logger.warning(
+                    "Временная недоступность БД при фиксации чекпоинта task=%s "
+                    "(попытка %d/%d, повтор через %.2fс без перегенерации): %s",
+                    self._task.task_id,
+                    attempt,
+                    self._db_retry_attempts,
+                    delay,
+                    exc,
+                )
+                await self._sleep(delay)
+
+    async def _cleanup_stray_if_deleted(self) -> None:
+        try:
+            existing = await self._repo.get(self._task.task_id)
+        except Exception:  # noqa: BLE001
+            return
+        if existing is not None:
+            # Задачу перехватил другой владелец — его чекпоинты не трогаем.
+            return
+        with contextlib.suppress(Exception):
+            await self._storage.delete_prefix(task_checkpoints_prefix(self._task.task_id))
+
+    async def _upload_bytes(self, key: str, data: bytes) -> tuple[str, int]:
+        if not is_valid_checkpoint_key(self._task.task_id, key):
+            raise ValueError(f"недопустимый ключ чекпоинта: {key!r}")
+        digest = hashlib.sha256(data).hexdigest()
+        size = len(data)
+        self._staging_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._staging_dir / f"up-{uuid4().hex}.tmp"
+        try:
+            await asyncio.to_thread(tmp_path.write_bytes, data)
+            await self._storage.upload_file(tmp_path, key)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return digest, size
+
+    async def _download_and_verify_bytes(
+        self,
+        ref: StoredArtifactRef,
+        *,
+        label: str,
+    ) -> bytes | None:
+        if not is_valid_checkpoint_key(self._task.task_id, ref.key):
+            logger.warning(
+                "Отклонён ключ чекпоинта %s вне пространства task=%s",
+                label,
+                self._task.task_id,
+            )
+            return None
+        self._staging_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._staging_dir / f"dl-{uuid4().hex}.tmp"
+        try:
+            try:
+                await self._storage.download_file(ref.key, tmp_path)
+            except Exception as exc:
+                if _is_storage_not_found(exc):
+                    logger.warning(
+                        "Объект чекпоинта %s для task=%s не найден (404), пересобираем",
+                        label,
+                        self._task.task_id,
+                    )
+                    return None
+                # Недоступность хранилища (не 404) не разрешает бесконтрольную перегенерацию.
+                raise
+            data = await asyncio.to_thread(tmp_path.read_bytes)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        if len(data) != ref.size_bytes or hashlib.sha256(data).hexdigest() != ref.sha256:
+            logger.warning(
+                "Повреждённый чекпоинт %s для task=%s (несовпадение SHA-256/размера), пересобираем",
+                label,
+                self._task.task_id,
+            )
+            return None
+        return data
+
+    async def _download_and_verify_json(
+        self,
+        ref: StoredArtifactRef,
+        *,
+        label: str,
+        expected_kind: str,
+        expected_fingerprint: str,
+        expected_srt_sha256: str,
+        expected_plan_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        data = await self._download_and_verify_bytes(ref, label=label)
+        if data is None:
+            return None
+        try:
+            payload = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Повреждённый JSON чекпоинта %s для task=%s (%s), пересобираем",
+                label,
+                self._task.task_id,
+                exc,
+            )
+            return None
+        if not isinstance(payload, dict):
+            logger.warning(
+                "Чекпоинт %s для task=%s не является JSON-объектом", label, self._task.task_id
+            )
+            return None
+        if payload.get("schema_version") != CHECKPOINTS_SCHEMA_VERSION:
+            return None
+        if payload.get("kind") != expected_kind:
+            return None
+        if payload.get("task_id") != self._task.task_id:
+            logger.warning(
+                "Несовпадение task_id внутри чекпоинта %s для task=%s, отклоняем",
+                label,
+                self._task.task_id,
+            )
+            return None
+        if payload.get("fingerprint") != expected_fingerprint:
+            return None
+        if payload.get("srt_sha256") != expected_srt_sha256:
+            return None
+        if expected_plan_id is not None and payload.get("plan_id") != expected_plan_id:
+            return None
+        return payload
+
+    async def _commit_state(
+        self,
+        mutate_fn: Callable[[TaskCheckpoints], None],
+        *,
+        stage: PipelineStage | None = None,
+        progress_pct: int | None = None,
+        stage_progress_pct: int | None = None,
+    ) -> None:
+        target_progress = self._resolve_progress_pct(
+            stage=stage,
+            progress_pct=progress_pct,
+            stage_progress_pct=stage_progress_pct,
+        )
+        async with self._commit_lock:
+            prev_state = self._state.model_copy(deep=True)
+            prev_checkpoints = copy.deepcopy(self._task.checkpoints)
+            prev_progress = self._task.progress_pct
+            prev_stage = self._task.stage
+            prev_usage = copy.deepcopy(self._task.usage)
+
+            try:
+                mutate_fn(self._state)
+                self._task.checkpoints = self._state.model_dump(mode="json")
+                if stage is not None:
+                    self._task.stage = stage
+                if target_progress is not None:
+                    self._task.progress_pct = max(self._task.progress_pct, target_progress)
+                self._sync_usage()
+                await self._persist_with_retry()
+            except TaskOwnershipLost:
+                self._state = prev_state
+                self._task.checkpoints = prev_checkpoints
+                self._task.progress_pct = prev_progress
+                self._task.stage = prev_stage
+                self._task.usage = prev_usage
+                await self._cleanup_stray_if_deleted()
+                raise
+            except BaseException:
+                self._state = prev_state
+                self._task.checkpoints = prev_checkpoints
+                self._task.progress_pct = prev_progress
+                self._task.stage = prev_stage
+                self._task.usage = prev_usage
+                raise
+
+    # ── Transcript ────────────────────────────────────────────────────────
+
+    async def load_transcript(
+        self,
+        *,
+        fingerprint: str,
+        target_path: Path,
+        processing_version: str = TRANSCRIPT_PROCESSING_VERSION,
+    ) -> LoadedTranscript | None:
+        ref = self._state.transcript
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.fingerprint != fingerprint
+        ):
+            return None
+        data = await self._download_and_verify_bytes(ref.artifact, label="transcript")
+        if data is None:
+            return None
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            logger.warning("Повреждённая UTF-8 кодировка транскрипта task=%s", self._task.task_id)
+            return None
+        if not text.strip():
+            return None
+        if sha256_text(text) != ref.srt_sha256:
+            return None
+        if len(parse_ordered_cues(text)) != ref.cue_count:
+            return None
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_target = target_path.parent / f".{target_path.name}.{uuid4().hex}.tmp"
+        try:
+            await asyncio.to_thread(tmp_target.write_text, text, encoding="utf-8")
+            await asyncio.to_thread(os.replace, tmp_target, target_path)
+        except BaseException:
+            tmp_target.unlink(missing_ok=True)
+            raise
+        return LoadedTranscript(srt_path=target_path, srt_content=text, ref=ref)
+
+    async def save_transcript(
+        self,
+        *,
+        srt_path: Path,
+        fingerprint: str,
+        transcribe_provider: str | None = None,
+        transcribe_model: str | None = None,
+        processing_version: str = TRANSCRIPT_PROCESSING_VERSION,
+        stage: PipelineStage | None = PipelineStage.TRANSCRIBE,
+        progress_pct: int | None = None,
+        stage_progress_pct: int | None = 100,
+    ) -> TranscriptCheckpointRef:
+        await self._ensure_lease_active()
+        if not srt_path.is_file():
+            raise ValueError("файл транскрипта отсутствует перед сохранением чекпоинта")
+        text = await asyncio.to_thread(srt_path.read_text, encoding="utf-8")
+        if not text.strip():
+            raise ValueError("пустой транскрипт не может быть сохранён как чекпоинт")
+        data = text.encode("utf-8")
+        srt_sha256 = hashlib.sha256(data).hexdigest()
+        cue_count = len(parse_ordered_cues(text))
+        key = transcript_checkpoint_key(self._task.task_id, srt_sha256)
+        digest, size = await self._upload_bytes(key, data)
+        ref = TranscriptCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            fingerprint=fingerprint,
+            srt_sha256=srt_sha256,
+            cue_count=cue_count,
+            transcribe_provider=transcribe_provider,
+            transcribe_model=transcribe_model,
+            artifact=StoredArtifactRef(
+                key=key,
+                filename="transcript.srt",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            prev_srt_sha = state.transcript.srt_sha256 if state.transcript is not None else None
+            state.transcript = ref
+            if (prev_srt_sha is not None and prev_srt_sha != srt_sha256) or (
+                state.topics_plan is not None and state.topics_plan.srt_sha256 != srt_sha256
+            ):
+                state.topics_plan = None
+                state.topic_subsplits = {}
+                state.section_plan = None
+
+        await self._commit_state(
+            _mutate,
+            stage=stage,
+            progress_pct=progress_pct,
+            stage_progress_pct=stage_progress_pct,
+        )
+        return ref
+
+    # ── Topics Plan (Stage 1) ─────────────────────────────────────────────
+
+    async def load_topics_plan(
+        self,
+        *,
+        fingerprint: str,
+        srt_sha256: str,
+        allowed_models: Sequence[str],
+        processing_version: str = TOPICS_PLAN_PROCESSING_VERSION,
+    ) -> LoadedTopicsPlan | None:
+        ref = self._state.topics_plan
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.fingerprint != fingerprint
+            or ref.srt_sha256 != srt_sha256
+            or not is_model_allowed(ref.model, allowed_models)
+        ):
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label="topics_plan",
+            expected_kind="topics_plan",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=srt_sha256,
+            expected_plan_id=ref.plan_id,
+        )
+        if payload is None:
+            return None
+        if not is_model_allowed(payload.get("model"), allowed_models):
+            return None
+        try:
+            topics_data = validate_topics_data(payload.get("topics"))
+        except ValueError as exc:
+            logger.warning(
+                "Невалидный topics_plan task=%s (%s), пересобираем", self._task.task_id, exc
+            )
+            return None
+        if len(topics_data) != ref.topic_count:
+            return None
+        if compute_plan_id(fingerprint, topics_data) != ref.plan_id:
+            return None
+        return LoadedTopicsPlan(plan_id=ref.plan_id, topics_data=topics_data, ref=ref)
+
+    async def save_topics_plan(
+        self,
+        *,
+        plan_id: str,
+        fingerprint: str,
+        srt_sha256: str,
+        topics_data: Sequence[dict[str, Any]],
+        model: str | None = None,
+        effort: str | None = None,
+        quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+        processing_version: str = TOPICS_PLAN_PROCESSING_VERSION,
+        stage: PipelineStage | None = PipelineStage.STRUCTURIZE,
+        progress_pct: int | None = None,
+        stage_progress_pct: int | None = 10,
+    ) -> TopicsPlanCheckpointRef:
+        await self._ensure_lease_active()
+        validated = validate_topics_data(list(topics_data))
+        expected_plan_id = compute_plan_id(fingerprint, validated)
+        if plan_id != expected_plan_id:
+            raise ValueError(
+                f"plan_id ({plan_id}) не соответствует отпечатку и темам ({expected_plan_id})"
+            )
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "topics_plan",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "plan_id": plan_id,
+            "fingerprint": fingerprint,
+            "srt_sha256": srt_sha256,
+            "model": model,
+            "effort": effort,
+            "quality_policy_version": quality_policy_version,
+            "topics": validated,
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = topics_plan_checkpoint_key(self._task.task_id, plan_id, payload_sha)
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = TopicsPlanCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            plan_id=plan_id,
+            fingerprint=fingerprint,
+            srt_sha256=srt_sha256,
+            topic_count=len(validated),
+            model=model,
+            effort=effort,
+            quality_policy_version=quality_policy_version,
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            state.topics_plan = ref
+            state.topic_subsplits = {
+                idx_key: item
+                for idx_key, item in state.topic_subsplits.items()
+                if item.plan_id == plan_id
+            }
+            if state.section_plan is not None and state.section_plan.plan_id != plan_id:
+                state.section_plan = None
+
+        await self._commit_state(
+            _mutate,
+            stage=stage,
+            progress_pct=progress_pct,
+            stage_progress_pct=stage_progress_pct,
+        )
+        return ref
+
+    # ── Topic Subsplit (Stage 2 per topic) ────────────────────────────────
+
+    async def load_topic_subsplit(
+        self,
+        *,
+        plan_id: str,
+        topic_index: int,
+        fingerprint: str,
+        srt_sha256: str,
+        allowed_models: Sequence[str],
+        processing_version: str = TOPIC_SUBSPLIT_PROCESSING_VERSION,
+    ) -> LoadedTopicSubsplit | None:
+        ref = self._state.topic_subsplits.get(str(topic_index))
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.plan_id != plan_id
+            or ref.topic_index != topic_index
+            or ref.fingerprint != fingerprint
+            or ref.srt_sha256 != srt_sha256
+            or not is_model_allowed(ref.model, allowed_models)
+        ):
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label=f"topic_subsplit[{topic_index}]",
+            expected_kind="topic_subsplit",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=srt_sha256,
+            expected_plan_id=plan_id,
+        )
+        if payload is None:
+            return None
+        if payload.get("topic_index") != topic_index:
+            return None
+        if not is_model_allowed(payload.get("model"), allowed_models):
+            return None
+        try:
+            sections = validate_topic_sections(payload.get("sections"))
+        except ValueError as exc:
+            logger.warning(
+                "Невалидный topic_subsplit[%d] task=%s (%s), пересобираем",
+                topic_index,
+                self._task.task_id,
+                exc,
+            )
+            return None
+        if len(sections) != ref.section_count:
+            return None
+        return LoadedTopicSubsplit(topic_index=topic_index, sections=sections, ref=ref)
+
+    async def save_topic_subsplit(
+        self,
+        *,
+        plan_id: str,
+        topic_index: int,
+        fingerprint: str,
+        srt_sha256: str,
+        sections: Sequence[dict[str, Any]],
+        model: str | None = None,
+        effort: str | None = None,
+        quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+        fallback_used: bool = False,
+        processing_version: str = TOPIC_SUBSPLIT_PROCESSING_VERSION,
+        stage: PipelineStage | None = PipelineStage.STRUCTURIZE,
+        progress_pct: int | None = None,
+        stage_progress_pct: int | None = None,
+    ) -> TopicSubsplitCheckpointRef:
+        await self._ensure_lease_active()
+        validated = validate_topic_sections(list(sections))
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "topic_subsplit",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "plan_id": plan_id,
+            "topic_index": int(topic_index),
+            "fingerprint": fingerprint,
+            "srt_sha256": srt_sha256,
+            "model": model,
+            "effort": effort,
+            "quality_policy_version": quality_policy_version,
+            "fallback_used": bool(fallback_used),
+            "sections": validated,
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = topic_subsplit_checkpoint_key(self._task.task_id, plan_id, topic_index, payload_sha)
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = TopicSubsplitCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            plan_id=plan_id,
+            topic_index=int(topic_index),
+            fingerprint=fingerprint,
+            srt_sha256=srt_sha256,
+            section_count=len(validated),
+            model=model,
+            effort=effort,
+            quality_policy_version=quality_policy_version,
+            fallback_used=bool(fallback_used),
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"topic_{topic_index}_{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            if state.topics_plan is not None and state.topics_plan.plan_id != plan_id:
+                raise ValueError(
+                    f"несовместимый plan_id={plan_id} при плане {state.topics_plan.plan_id}"
+                )
+            state.topic_subsplits[str(topic_index)] = ref
+            state.section_plan = None
+
+        await self._commit_state(
+            _mutate,
+            stage=stage,
+            progress_pct=progress_pct,
+            stage_progress_pct=stage_progress_pct,
+        )
+        return ref
+
+    # ── Verified Section Plan (after snap + boundary validation) ──────────
+
+    async def load_section_plan(
+        self,
+        *,
+        plan_id: str,
+        fingerprint: str,
+        srt_sha256: str,
+        cue_count: int,
+        expected_topic_count: int | None = None,
+        processing_version: str = SECTION_PLAN_PROCESSING_VERSION,
+    ) -> LoadedSectionPlan | None:
+        ref = self._state.section_plan
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.plan_id != plan_id
+            or ref.fingerprint != fingerprint
+            or ref.srt_sha256 != srt_sha256
+            or ref.cue_count != cue_count
+        ):
+            return None
+        if expected_topic_count is not None and ref.topic_count != expected_topic_count:
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label="section_plan",
+            expected_kind="section_plan",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=srt_sha256,
+            expected_plan_id=plan_id,
+        )
+        if payload is None:
+            return None
+        if payload.get("cue_count") != cue_count:
+            return None
+
+        raw_ranges = payload.get("cue_ranges")
+        cue_ranges: list[tuple[int, int]] | None
+        if raw_ranges is None:
+            cue_ranges = None
+        elif isinstance(raw_ranges, list):
+            try:
+                cue_ranges = [(int(pair[0]), int(pair[1])) for pair in raw_ranges]
+            except (TypeError, ValueError, IndexError):
+                return None
+        else:
+            return None
+
+        try:
+            validated_topics_sections = validate_plan_boundaries(
+                payload.get("topics_sections"),
+                cue_ranges,
+                cue_count,
+            )
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "Невалидный section_plan task=%s (%s), пересобираем",
+                self._task.task_id,
+                exc,
+            )
+            return None
+        if len(validated_topics_sections) != ref.topic_count:
+            return None
+        if sum(len(sections) for sections in validated_topics_sections) != ref.section_count:
+            return None
+        return LoadedSectionPlan(
+            plan_id=plan_id,
+            topics_sections=validated_topics_sections,
+            cue_ranges=cue_ranges,
+            ref=ref,
+        )
+
+    async def save_section_plan(
+        self,
+        *,
+        plan_id: str,
+        fingerprint: str,
+        srt_sha256: str,
+        topics_sections: Sequence[Sequence[dict[str, Any]]],
+        cue_ranges: Sequence[tuple[int, int]] | None,
+        cue_count: int,
+        processing_version: str = SECTION_PLAN_PROCESSING_VERSION,
+        stage: PipelineStage | None = PipelineStage.STRUCTURIZE,
+        progress_pct: int | None = None,
+        stage_progress_pct: int | None = 30,
+    ) -> SectionPlanCheckpointRef:
+        await self._ensure_lease_active()
+        validated = validate_plan_boundaries(topics_sections, cue_ranges, cue_count)
+        serialized_ranges = (
+            [[int(first), int(last)] for first, last in cue_ranges]
+            if cue_ranges is not None
+            else None
+        )
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "section_plan",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "plan_id": plan_id,
+            "fingerprint": fingerprint,
+            "srt_sha256": srt_sha256,
+            "cue_count": int(cue_count),
+            "topics_sections": validated,
+            "cue_ranges": serialized_ranges,
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = section_plan_checkpoint_key(self._task.task_id, plan_id, payload_sha)
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = SectionPlanCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            plan_id=plan_id,
+            fingerprint=fingerprint,
+            srt_sha256=srt_sha256,
+            topic_count=len(validated),
+            section_count=sum(len(sections) for sections in validated),
+            cue_count=int(cue_count),
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            if state.topics_plan is not None and state.topics_plan.plan_id != plan_id:
+                raise ValueError(
+                    f"несовместимый plan_id={plan_id} при плане {state.topics_plan.plan_id}"
+                )
+            state.section_plan = ref
+
+        await self._commit_state(
+            _mutate,
+            stage=stage,
+            progress_pct=progress_pct,
+            stage_progress_pct=stage_progress_pct,
+        )
+        return ref

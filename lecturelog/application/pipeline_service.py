@@ -11,15 +11,18 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
+from lecturelog.application.checkpoints import TaskCheckpointSession
 from lecturelog.application.durable_inputs import (
     TaskInputStore,
     parse_manifest,
+    sha256_file,
     verify_local_artifact,
 )
 from lecturelog.application.error_classifier import classify_error, primary_exception
 from lecturelog.application.factories import cutter_factory
 from lecturelog.application.progress_plan import ProgressPlan
 from lecturelog.application.usage_accumulator import UsageAccumulator
+from lecturelog.domain.checkpoints import compute_transcript_fingerprint
 from lecturelog.domain.durable_inputs import safe_input_filename, task_artifacts_prefix
 from lecturelog.domain.enums import PipelineStage, TaskStatus
 from lecturelog.domain.exceptions import MediaIngestError, TaskOwnershipLost
@@ -54,8 +57,14 @@ from lecturelog.infrastructure.export.structure import build_structure, result_k
 from lecturelog.infrastructure.export.zip_utils import zip_dir
 from lecturelog.infrastructure.frames.binding import bind_frames_to_sections
 from lecturelog.infrastructure.frames.placement import place_slides_in_sections
-from lecturelog.infrastructure.llm.telemetry import RouterTelemetrySink, bind_task_telemetry
+from lecturelog.infrastructure.llm.telemetry import (
+    RouterTelemetrySink,
+    bind_task_telemetry,
+    record_checkpoint_hit,
+)
 from lecturelog.infrastructure.slides.document_provider import DocumentSlideProvider
+from lecturelog.infrastructure.transcribe.deepgram_transcriber import DeepgramTranscriber
+from lecturelog.infrastructure.transcribe.groq_transcriber import WHISPER_MODEL, GroqTranscriber
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +74,26 @@ _TERMINAL = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def _transcribe_settings_for(transcriber: Transcriber) -> dict[str, object]:
+    """Извлечь влияющие на текст настройки транскрибера для отпечатка чекпоинта."""
+    cached_settings = getattr(transcriber, "_settings", None)
+    if isinstance(cached_settings, dict):
+        return dict(cached_settings)
+    if isinstance(transcriber, GroqTranscriber):
+        return {"provider": "groq", "model": WHISPER_MODEL}
+    if isinstance(transcriber, DeepgramTranscriber):
+        detect = bool(getattr(transcriber, "_detect_language", True))
+        lang = getattr(transcriber, "_language", "auto")
+        return {
+            "provider": "deepgram",
+            "model": getattr(transcriber, "_model", None),
+            "language": "auto" if detect else lang,
+            "detect_language": detect,
+            "utt_split": getattr(transcriber, "_utt_split", None),
+        }
+    return {}
 
 
 class PipelineService:
@@ -249,11 +278,12 @@ class PipelineService:
         is_video = is_video_source(source)
         plan = ProgressPlan.for_video() if is_video else self._plan_factory()
 
-        # Накопитель расхода: source-ось известна сразу; slides_origin уточняется
-        # после того, как определится фактически отработавший провайдер слайдов.
-        acc = UsageAccumulator()
+        # Накопитель расхода: восстанавливаем ранее учтённый расход без удвоения;
+        # source-ось известна сразу, slides_origin уточняется после выбора провайдера слайдов.
+        acc = UsageAccumulator.from_existing(task.usage)
         acc.set_mode(source="video" if is_video else "audio", slides_origin="none")
         terminal_state: dict[str, bool] = {"published": False}
+        transcribe_meta: dict[str, object] = {}
 
         def sync_usage_if_applicable() -> None:
             # Не затираем ранее сохранённый расход предыдущей попытки пустым acc.usage
@@ -264,6 +294,7 @@ class PipelineService:
 
         # Нейтральное зерно от провайдеров; стадию навешивают эти closure'ы.
         async def transcribe_usage(payload: dict):
+            transcribe_meta.update(payload)
             acc.record_transcribe(payload)
 
         async def structurize_usage(payload: dict):
@@ -272,6 +303,20 @@ class PipelineService:
         try:
             manifest = parse_manifest(task.input_manifest)
             input_store = TaskInputStore(self._storage) if self._storage is not None else None
+            checkpoints = (
+                TaskCheckpointSession(
+                    task=task,
+                    repository=self._repo,
+                    storage=self._storage,
+                    work_dir=work_dir,
+                    usage_accumulator=acc,
+                    progress_plan=plan,
+                    lease=lease,
+                    clock=self._clock,
+                )
+                if self._storage is not None
+                else None
+            )
 
             # Проверка целостности приложенной колоды (если есть в манифесте).
             if (
@@ -324,15 +369,20 @@ class PipelineService:
 
             # Видео: источник аудио для транскрибации — извлечённая дорожка,
             # источник для нарезки — скачанное/локальное видео. Для аудио оба = source.path.
+            transcribe_settings = _transcribe_settings_for(self._transcriber)
+            transcript_fp: str | None = None
+            srt_path: Path | None = None
+
             if is_video:
-                await self._set(
-                    task,
-                    status=TaskStatus.PROCESSING,
-                    stage=PipelineStage.VIDEO_INGEST,
-                    progress=0,
-                    error=None,
-                    lease=lease,
-                )
+                if task.status != TaskStatus.PROCESSING or task.stage is None:
+                    await self._set(
+                        task,
+                        status=TaskStatus.PROCESSING,
+                        stage=PipelineStage.VIDEO_INGEST,
+                        progress=0,
+                        error=None,
+                        lease=lease,
+                    )
                 if (
                     isinstance(source, VideoUrlSource)
                     and manifest is not None
@@ -380,53 +430,138 @@ class PipelineService:
                         manifest = parse_manifest(task.input_manifest)
                         _ = captured_ref
 
-                await self._set(
-                    task,
-                    stage=PipelineStage.AUDIO_EXTRACT,
-                    progress=plan.stage_start(PipelineStage.AUDIO_EXTRACT),
-                    lease=lease,
-                )
-                audio_for_transcribe = await self._ingestor.extract_audio(
-                    local_video, output_dir=work_dir / "extracted_audio"
-                )
                 cut_source = local_video
                 cut_stage = PipelineStage.VIDEO_CUT
+
+                if checkpoints is not None:
+                    media_sha256: str | None = None
+                    if manifest is not None and manifest.media_artifact is not None:
+                        media_sha256 = manifest.media_artifact.sha256
+                    elif local_video.is_file():
+                        media_sha256, _ = await asyncio.to_thread(sha256_file, local_video)
+                    if media_sha256 is not None:
+                        transcript_fp = compute_transcript_fingerprint(
+                            media_sha256=media_sha256,
+                            transcribe_settings=transcribe_settings,
+                        )
+                        loaded_transcript = await checkpoints.load_transcript(
+                            fingerprint=transcript_fp,
+                            target_path=work_dir / "transcribe" / "transcript.srt",
+                        )
+                        if loaded_transcript is not None:
+                            srt_path = loaded_transcript.srt_path
+                            record_checkpoint_hit(
+                                stage="transcribe",
+                                work_unit="lecture",
+                                model=loaded_transcript.ref.transcribe_model,
+                                effort=None,
+                            )
+                            if task.progress_pct < plan.scale(PipelineStage.TRANSCRIBE, 100):
+                                await self._set(
+                                    task,
+                                    stage=task.stage or PipelineStage.TRANSCRIBE,
+                                    progress=plan.scale(PipelineStage.TRANSCRIBE, 100),
+                                    lease=lease,
+                                )
+
+                if srt_path is None:
+                    await self._set(
+                        task,
+                        stage=PipelineStage.AUDIO_EXTRACT,
+                        progress=plan.stage_start(PipelineStage.AUDIO_EXTRACT),
+                        lease=lease,
+                    )
+                    audio_for_transcribe = await self._ingestor.extract_audio(
+                        local_video, output_dir=work_dir / "extracted_audio"
+                    )
             else:
-                await self._set(
-                    task,
-                    status=TaskStatus.PROCESSING,
-                    stage=PipelineStage.TRANSCRIBE,
-                    progress=0,
-                    error=None,
-                    lease=lease,
-                )
                 audio_for_transcribe = source.path
                 cut_source = source.path
                 cut_stage = PipelineStage.AUDIO_CUT
 
-            await self._set(
-                task,
-                stage=PipelineStage.TRANSCRIBE,
-                progress=plan.stage_start(PipelineStage.TRANSCRIBE),
-                lease=lease,
-            )
+                if checkpoints is not None:
+                    media_sha256 = None
+                    if manifest is not None and manifest.media_artifact is not None:
+                        media_sha256 = manifest.media_artifact.sha256
+                    elif source.path.is_file():
+                        media_sha256, _ = await asyncio.to_thread(sha256_file, source.path)
+                    if media_sha256 is not None:
+                        transcript_fp = compute_transcript_fingerprint(
+                            media_sha256=media_sha256,
+                            transcribe_settings=transcribe_settings,
+                        )
+                        loaded_transcript = await checkpoints.load_transcript(
+                            fingerprint=transcript_fp,
+                            target_path=work_dir / "transcribe" / "transcript.srt",
+                        )
+                        if loaded_transcript is not None:
+                            srt_path = loaded_transcript.srt_path
+                            record_checkpoint_hit(
+                                stage="transcribe",
+                                work_unit="lecture",
+                                model=loaded_transcript.ref.transcribe_model,
+                                effort=None,
+                            )
+                            if (
+                                task.status != TaskStatus.PROCESSING
+                                or task.progress_pct < plan.scale(PipelineStage.TRANSCRIBE, 100)
+                            ):
+                                await self._set(
+                                    task,
+                                    status=TaskStatus.PROCESSING,
+                                    stage=task.stage or PipelineStage.TRANSCRIBE,
+                                    progress=plan.scale(PipelineStage.TRANSCRIBE, 100),
+                                    lease=lease,
+                                )
 
-            async def transcribe_progress(pct: int):
+                if srt_path is None:
+                    await self._set(
+                        task,
+                        status=TaskStatus.PROCESSING,
+                        stage=PipelineStage.TRANSCRIBE,
+                        progress=0,
+                        error=None,
+                        lease=lease,
+                    )
+
+            if srt_path is None:
                 await self._set(
                     task,
                     stage=PipelineStage.TRANSCRIBE,
-                    progress=plan.scale(PipelineStage.TRANSCRIBE, pct),
+                    progress=plan.stage_start(PipelineStage.TRANSCRIBE),
                     lease=lease,
                 )
 
-            srt_path = await self._transcriber.transcribe(
-                audio_path=audio_for_transcribe,
-                output_dir=work_dir / "transcribe",
-                on_progress=transcribe_progress,
-                on_usage=transcribe_usage,
-            )
-            # Инкрементальный персист: transcribe доезжает ДО появления structurize.
-            await self._persist_usage(task, acc, lease=lease)
+                async def transcribe_progress(pct: int):
+                    await self._set(
+                        task,
+                        stage=PipelineStage.TRANSCRIBE,
+                        progress=plan.scale(PipelineStage.TRANSCRIBE, pct),
+                        lease=lease,
+                    )
+
+                srt_path = await self._transcriber.transcribe(
+                    audio_path=audio_for_transcribe,
+                    output_dir=work_dir / "transcribe",
+                    on_progress=transcribe_progress,
+                    on_usage=transcribe_usage,
+                )
+                if checkpoints is not None and transcript_fp is not None and srt_path.is_file():
+                    raw_provider = transcribe_meta.get("provider") or transcribe_settings.get(
+                        "provider"
+                    )
+                    raw_model = transcribe_meta.get("model") or transcribe_settings.get("model")
+                    await checkpoints.save_transcript(
+                        srt_path=srt_path,
+                        fingerprint=transcript_fp,
+                        transcribe_provider=str(raw_provider) if raw_provider else None,
+                        transcribe_model=str(raw_model) if raw_model else None,
+                        stage=PipelineStage.TRANSCRIBE,
+                        stage_progress_pct=100,
+                    )
+                else:
+                    # Инкрементальный персист: transcribe доезжает ДО появления structurize.
+                    await self._persist_usage(task, acc, lease=lease)
 
             # Стадия кадров из видео: только когда нет документа (документ приоритетнее)
             # и источник — видео. Кадры НЕ влияют на структуризацию (дизайн §4):
@@ -522,6 +657,8 @@ class PipelineService:
                 )
             else:  # transitional compatibility for third-party/test adapters
                 structurize_kwargs["slide_images"] = [asset.path for asset in slide_items]
+            if checkpoints is not None and "checkpoints" in structurize_parameters:
+                structurize_kwargs["checkpoints"] = checkpoints
             raw_structurize_result = await self._structurizer.structurize(**structurize_kwargs)
             structurize_result = (
                 raw_structurize_result

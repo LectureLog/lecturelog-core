@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import shutil
 from pathlib import Path, PurePosixPath
@@ -31,13 +32,14 @@ from lecturelog.api.schemas import (
     UploadUrlRequest,
     UploadUrlResponse,
 )
-from lecturelog.application.durable_inputs import TaskInputStore
+from lecturelog.application.durable_inputs import TaskInputStore, sha256_file
 from lecturelog.application.use_cases.create_task import CreateTaskUseCase
 from lecturelog.application.use_cases.delete_task import DeleteTaskUseCase
 from lecturelog.application.use_cases.get_result import GetResultUseCase
 from lecturelog.application.use_cases.get_status import GetStatusUseCase
 from lecturelog.application.use_cases.get_transcript import GetTranscriptUseCase
 from lecturelog.application.worker import PipelineJob
+from lecturelog.domain.checkpoints import is_valid_checkpoint_key, parse_task_checkpoints
 from lecturelog.domain.durable_inputs import task_artifacts_prefix
 from lecturelog.domain.enums import TaskStatus
 from lecturelog.domain.exceptions import (
@@ -376,6 +378,44 @@ async def get_task_transcript(
                 media_type="text/plain; charset=utf-8",
                 headers={"Content-Disposition": 'attachment; filename="transcript.txt"'},
             )
+
+    if not result.ready and task.checkpoints:
+        # Фоллбэк при потере локального work_dir (рестарт/перезапуск воркера):
+        # читаем проверенный транскрипт из чекпоинта текущей задачи.
+        task_checkpoints = parse_task_checkpoints(task.checkpoints)
+        transcript_ref = task_checkpoints.transcript
+        if transcript_ref is not None and is_valid_checkpoint_key(
+            task_id, transcript_ref.artifact.key
+        ):
+            tmp_dir = work_dir / "results_tmp" / task_id / uuid4().hex
+            srt_path = tmp_dir / "transcript.srt"
+            try:
+                await storage.download_file(transcript_ref.artifact.key, srt_path)
+                digest, size = await asyncio.to_thread(sha256_file, srt_path)
+                if (
+                    size != transcript_ref.artifact.size_bytes
+                    or digest != transcript_ref.artifact.sha256
+                ):
+                    raise ValueError("transcript checkpoint checksum mismatch")
+            except Exception:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            else:
+                if format == "srt":
+                    return FileResponse(
+                        path=srt_path,
+                        filename="transcript.srt",
+                        media_type="application/x-subrip",
+                        background=BackgroundTask(
+                            lambda: shutil.rmtree(tmp_dir, ignore_errors=True)
+                        ),
+                    )
+                content = srt_to_plain_text(srt_path.read_text(encoding="utf-8"))
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return Response(
+                    content=content,
+                    media_type="text/plain; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="transcript.txt"'},
+                )
 
     if not result.ready and task.status == TaskStatus.FAILED:
         # Упавшая задача транскрипт не получит: не маскируем под in_progress.
