@@ -69,6 +69,26 @@ class LlmOutputError(DomainError):
         self.reason = reason
 
 
+class LlmCallError(RuntimeError):
+    """Типизированный отказ вызова LLM с явной причиной для вызывающей стадии."""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        outcome: str,
+        attempts_used: int = 0,
+        indeterminate: bool = False,
+        tried_models: tuple[str, ...] = (),
+    ):
+        super().__init__(detail)
+        self.detail = detail
+        self.outcome = outcome
+        self.attempts_used = attempts_used
+        self.indeterminate = indeterminate
+        self.tried_models = tried_models
+
+
 class MediaIngestReason(StrEnum):
     NOT_FOUND = "not_found"
     AUTH_REQUIRED = "auth_required"

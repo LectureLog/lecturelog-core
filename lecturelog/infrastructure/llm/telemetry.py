@@ -388,6 +388,7 @@ class ActiveOperation:
         self.current_model: str | None = None
         self.next_route_change_reason: str | None = None
         self.transport_recorded_current: bool = False
+        self.indeterminate_recorded_current: bool = False
         self.has_response_with_usage: bool = False
         self.has_response_for_current_attempt: bool = False
         self.accepted: bool = False
@@ -467,6 +468,7 @@ class ActiveOperation:
         self.current_model = _safe_token(model)
         self.attempt_http_sends = 0
         self.transport_recorded_current = False
+        self.indeterminate_recorded_current = False
         self.has_response_for_current_attempt = False
         self._rejected_current = False
 
@@ -517,6 +519,7 @@ class ActiveOperation:
             fallback_sink=fallback_sink,
         )
         if indeterminate:
+            self.indeterminate_recorded_current = True
             self.emit(
                 RouterAttemptEvent(
                     event_type="attempt_indeterminate",
@@ -536,6 +539,38 @@ class ActiveOperation:
                 ),
                 fallback_sink=fallback_sink,
             )
+
+    def mark_indeterminate(
+        self,
+        reason: str,
+        *,
+        model: str | None = None,
+        duration_ms: float | None = None,
+        fallback_sink: RouterTelemetrySink | None = None,
+    ) -> None:
+        """Зафиксировать неопределённый исход, если обрыв случился после получения заголовков."""
+        if self.indeterminate_recorded_current:
+            return
+        self.indeterminate_recorded_current = True
+        resolved_model = _safe_token(model or self.current_model)
+        self.last_outcome = _safe_token(reason)
+        self.emit(
+            RouterAttemptEvent(
+                event_type="attempt_indeterminate",
+                operation_id=self.operation_id,
+                task_id=self.task_id,
+                stage=self.stage,
+                work_unit=self.work_unit,
+                timestamp=self._wall_clock(),
+                model=resolved_model,
+                attempt=max(self.attempt, 1),
+                http_attempt=self.http_attempt,
+                duration_ms=duration_ms,
+                outcome=self.last_outcome,
+                indeterminate=True,
+            ),
+            fallback_sink=fallback_sink,
+        )
 
     def record_response_with_usage(
         self,

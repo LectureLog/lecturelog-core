@@ -22,6 +22,7 @@ from typing import Any
 import openai
 
 from lecturelog.config.model_policy import BYOK_PROVIDER, sanitize_stage_models
+from lecturelog.domain.exceptions import LlmCallError
 from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
 from lecturelog.infrastructure.llm.rate_limit import parse_cooldown_ttl
 from lecturelog.infrastructure.llm.telemetry import (
@@ -311,6 +312,8 @@ class LlmClient:
         # Причина попадает в текст итоговой ошибки, а по нему error_classifier
         # выбирает error_code задачи — поэтому она всегда от последней ошибки.
         last_reason = "ни одной попытки"
+        last_outcome = "budget_exhausted"
+        last_indeterminate = False
         tried: list[str] = []
         deadline_expired = False
 
@@ -368,7 +371,10 @@ class LlmClient:
             op.begin_attempt(attempt_no, model)
             attempt_started = self._clock()
             try:
-                resp = await self._client.chat.completions.create(**kwargs)
+                resp = await asyncio.wait_for(
+                    self._client.chat.completions.create(**kwargs),
+                    timeout=attempt_timeout,
+                )
             except openai.RateLimitError as error:
                 if not op.transport_recorded_current:
                     op.record_http_attempt(
@@ -381,6 +387,8 @@ class LlmClient:
                 op.set_next_route_change_reason("rate_limit_429")
                 last_error = error
                 last_reason = "429/RESOURCE_EXHAUSTED"
+                last_outcome = "rate_limit"
+                last_indeterminate = False
                 raw = _extract_rate_limit_raw(error)
                 ttl, _kind = parse_cooldown_ttl(
                     raw, seconds_to_midnight=self._cooldown.seconds_to_midnight()
@@ -403,6 +411,8 @@ class LlmClient:
                 op.set_next_route_change_reason("byok_auth_error")
                 last_error = error
                 last_reason = "401: BYOK-ключ отклонён"
+                last_outcome = "auth_error"
+                last_indeterminate = False
                 logger.warning(
                     "Google BYOK credential rejected for %s; trying next model",
                     model,
@@ -436,6 +446,8 @@ class LlmClient:
                 )
                 last_error = error
                 last_reason = f"HTTP {status_code} апстрима"
+                last_outcome = "gateway_timeout" if is_gateway_timeout else "upstream_unavailable"
+                last_indeterminate = is_gateway_timeout
                 await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
                 if op.remaining_attempts is not None and op.remaining_attempts <= 0:
                     break
@@ -459,22 +471,33 @@ class LlmClient:
                 )
                 await asyncio.sleep(wait)
                 continue
-            except (openai.APITimeoutError, openai.APIConnectionError) as error:
-                is_timeout = isinstance(error, openai.APITimeoutError)
+            except (openai.APITimeoutError, openai.APIConnectionError, TimeoutError) as error:
+                is_timeout = isinstance(error, (openai.APITimeoutError, TimeoutError))
+                outcome_name = "timeout" if is_timeout else "network_error"
+                elapsed_ms = round((self._clock() - attempt_started) * 1000.0, 3)
                 if not op.transport_recorded_current:
                     op.record_http_attempt(
                         model=model,
                         http_status=None,
-                        outcome="timeout" if is_timeout else "network_error",
-                        duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                        outcome=outcome_name,
+                        duration_ms=elapsed_ms,
                         indeterminate=True,
                         fallback_sink=self._telemetry,
                     )
-                op.set_next_route_change_reason("timeout" if is_timeout else "network_error")
+                else:
+                    op.mark_indeterminate(
+                        outcome_name,
+                        model=model,
+                        duration_ms=elapsed_ms,
+                        fallback_sink=self._telemetry,
+                    )
+                op.set_next_route_change_reason(outcome_name)
                 # Сетевой флап (не 429): модель не виновата, cooldown не трогаем —
                 # ждём с нарастающим бэк-оффом в пределах срока и бюджета.
                 last_error = error
                 last_reason = "таймаут запроса" if is_timeout else "сетевые ошибки"
+                last_outcome = outcome_name
+                last_indeterminate = True
                 if op.remaining_attempts is not None and op.remaining_attempts <= 0:
                     break
                 remaining_after = op.remaining_seconds(self._clock())
@@ -518,6 +541,8 @@ class LlmClient:
                     f"ответ модели {model} пришёл без choices (error={resp_error})"
                 )
                 last_reason = "ответы апстрима без choices"
+                last_outcome = "empty_choices"
+                last_indeterminate = False
                 logger.warning("%s; пробуем следующую модель", last_error)
                 await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
                 continue
@@ -545,6 +570,8 @@ class LlmClient:
                     f"(native_finish_reason={raw_native_finish}, error={choice_error})"
                 )
                 last_reason = "оборванные ответы апстрима"
+                last_outcome = reject_reason
+                last_indeterminate = False
                 logger.warning("%s; пробуем следующую модель", last_error)
                 await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
                 continue
@@ -557,6 +584,8 @@ class LlmClient:
                     f"(finish_reason={raw_finish}, native_finish_reason={raw_native_finish})"
                 )
                 last_reason = "ограничение длины ответа (max_tokens/length)"
+                last_outcome = "length_limit"
+                last_indeterminate = False
                 logger.warning("%s; пробуем следующую модель", last_error)
                 await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
                 continue
@@ -568,6 +597,8 @@ class LlmClient:
                 op.set_next_route_change_reason("empty_content")
                 last_error = RuntimeError(f"Пустой ответ от модели {model}")
                 last_reason = "пустой ответ модели"
+                last_outcome = "empty_content"
+                last_indeterminate = False
                 logger.warning("%s; пробуем следующую модель", last_error)
                 await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
                 continue
@@ -589,10 +620,19 @@ class LlmClient:
             return text
 
         if deadline_expired and last_error is None:
-            raise RuntimeError(
-                f"Истёк срок операции LLM до отправки (использовано попыток: {op.attempts_used})"
+            raise LlmCallError(
+                f"Истёк срок операции LLM до отправки (использовано попыток: {op.attempts_used})",
+                outcome="deadline_expired",
+                attempts_used=op.attempts_used,
+                indeterminate=False,
+                tried_models=tuple(tried),
             )
-        raise RuntimeError(
+        final_outcome = "deadline_expired" if deadline_expired else last_outcome
+        raise LlmCallError(
             f"OpenRouter не дал ответ за {op.attempts_used} попыток ({last_reason}), "
-            f"модели: {', '.join(tried)}: {last_error}"
+            f"модели: {', '.join(tried)}: {last_error}",
+            outcome=final_outcome,
+            attempts_used=op.attempts_used,
+            indeterminate=last_indeterminate,
+            tried_models=tuple(tried),
         )

@@ -528,7 +528,13 @@ class GeminiStructurizer(Structurizer):
             for i in range(len(topics_data)):
                 raw_list = rough_mapping.get(str(i), rough_mapping.get(i, []))
                 if isinstance(raw_list, list):
-                    topic_slides.append([int(x) for x in raw_list])
+                    try:
+                        topic_slides.append([int(x) for x in raw_list])
+                    except (TypeError, ValueError) as exc:
+                        raise LlmOutputError(
+                            f"Некорректный индекс слайда в ответе slide_match_topics: {exc}",
+                            reason="schema_error",
+                        ) from exc
                 else:
                     topic_slides.append([])
 
