@@ -13,10 +13,15 @@ class UsageAccumulator:
     Деньги/кредиты/цены и пер-call записи сознательно не хранятся.
     """
 
-    def __init__(self) -> None:
-        self.usage: dict = {}
-        self._source: str = "audio"
-        self._slides_origin: str = "none"
+    def __init__(self, initial: dict | None = None) -> None:
+        self.usage: dict = copy.deepcopy(initial) if isinstance(initial, dict) else {}
+        total = self.usage.get("total")
+        if isinstance(total, dict):
+            self._source = str(total.get("source", "audio"))
+            self._slides_origin = str(total.get("slides_origin", "none"))
+        else:
+            self._source = "audio"
+            self._slides_origin = "none"
 
     @classmethod
     def from_existing(cls, existing: dict | None) -> UsageAccumulator:

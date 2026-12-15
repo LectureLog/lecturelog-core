@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+from datetime import UTC, datetime
 import json
 import logging
 from collections.abc import Sequence
@@ -9,7 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 
-from lecturelog.domain.durable_inputs import StoredArtifactRef
+from lecturelog.domain.durable_inputs import StoredArtifactRef, safe_input_filename
 
 logger = logging.getLogger(__name__)
 
@@ -490,3 +492,54 @@ def parse_task_checkpoints(raw: dict | None) -> TaskCheckpoints:
         )
         return TaskCheckpoints()
     return parsed
+
+
+VIDEO_CHECKPOINT_SCHEMA_VERSION = 1
+
+_SAFE_SEGMENT_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(tz=UTC)
+
+
+def _safe_key_segment(raw: str, *, default: str = "item") -> str:
+    cleaned = _SAFE_SEGMENT_RE.sub("-", raw.strip()).strip("-.")
+    return cleaned[:96] or default
+
+
+def task_checkpoint_artifact_key(
+    task_id: str,
+    stage: str,
+    unit_key: str,
+    sha256_hex: str,
+) -> str:
+    """Неизменяемый ключ JSON-артефакта контрольной точки внутри tasks/<task_id>/."""
+    safe_stage = _safe_key_segment(stage, default="stage")
+    safe_unit = _safe_key_segment(unit_key, default="unit")
+    short_hash = _safe_key_segment(sha256_hex[:16], default="0" * 16)
+    return f"tasks/{task_id}/checkpoints/{safe_stage}/{safe_unit}-{short_hash}.json"
+
+
+def task_frame_image_key(task_id: str, filename: str, sha256_hex: str) -> str:
+    """Неизменяемый ключ сохранённого видеокадра внутри tasks/<task_id>/frames/."""
+    safe_name = safe_input_filename(filename, default="frame.jpg")
+    short_hash = _safe_key_segment(sha256_hex[:16], default="0" * 16)
+    return f"tasks/{task_id}/frames/rendered/{short_hash}-{safe_name}"
+
+
+class TaskCheckpoint(BaseModel):
+    """Зафиксированная контрольная точка единицы работы в PostgreSQL."""
+
+    task_id: str
+    stage: str
+    unit_key: str
+    schema_version: int = VIDEO_CHECKPOINT_SCHEMA_VERSION
+    fingerprint: str
+    artifact_key: str
+    artifact_sha256: str
+    artifact_size_bytes: int
+    model: str | None = None
+    effort: str | None = None
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)

@@ -56,6 +56,7 @@ from lecturelog.domain.slides import (
 from lecturelog.infrastructure.export.structure import build_structure, result_key
 from lecturelog.infrastructure.export.zip_utils import zip_dir
 from lecturelog.infrastructure.frames.binding import bind_frames_to_sections
+from lecturelog.infrastructure.frames.checkpoints import VideoFrameCheckpointStore
 from lecturelog.infrastructure.frames.placement import place_slides_in_sections
 from lecturelog.infrastructure.llm.telemetry import (
     RouterTelemetrySink,
@@ -583,11 +584,41 @@ class PipelineService:
                     acc.record_llm("video_slides", payload)
 
                 frames_provider = video_slide_provider_factory(local_video, srt_path)
+                if (
+                    self._storage is not None
+                    and hasattr(self._repo, "save_checkpoint_fenced")
+                    and hasattr(frames_provider, "attach_checkpoint_store")
+                ):
+
+                    def _snapshot_usage() -> dict:
+                        acc.compute_total()
+                        task.usage = acc.usage
+                        return task.usage
+
+                    frames_provider.attach_checkpoint_store(
+                        VideoFrameCheckpointStore(
+                            task_id=task.task_id,
+                            repository=self._repo,
+                            storage=self._storage,
+                            work_dir=work_dir / "frames",
+                            video_sha256=(
+                                manifest.media_artifact.sha256
+                                if (manifest is not None and manifest.media_artifact is not None)
+                                else None
+                            ),
+                            lease=lease,
+                            clock=self._clock,
+                            usage_provider=_snapshot_usage,
+                        )
+                    )
                 try:
                     video_frames = await frames_provider.get_slides(
                         output_dir=work_dir / "frames",
                         on_usage=frames_usage,
                     )
+                except TaskOwnershipLost:
+                    await self._cleanup_stray_artifacts_if_deleted(task.task_id)
+                    raise
                 except Exception as frames_error:  # noqa: BLE001 — стадия кадров
                     # никогда не роняет задачу (философия no_slides, дизайн §10)
                     logger.warning(

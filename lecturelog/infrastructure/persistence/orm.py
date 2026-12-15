@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, CheckConstraint, DateTime, Index, Integer, String, Text
+from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from lecturelog.domain.checkpoints import TaskCheckpoint
 from lecturelog.domain.enums import ErrorCode, PipelineStage, TaskStatus
 from lecturelog.domain.models import Task
 
@@ -38,7 +39,7 @@ class TaskRow(Base):
     usage: Mapped[dict] = mapped_column(JSON, default=dict)
     # Версионированный манифест долговечных входов (nullable для совместимости со старыми строками).
     input_manifest: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
-    # Версионированный реестр чекпоинтов транскрипта и плана (добавочная миграция 0008).
+    # Версионированный реестр чекпоинтов транскрипта и плана (добавочная миграция 0010).
     checkpoints: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # Поля исключительного владения и жизненного цикла задачи (добавочная миграция 0007).
     owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -108,6 +109,27 @@ class QuotaPermitRow(Base):
     )
 
 
+class TaskCheckpointRow(Base):
+    """Контрольная точка единицы работы задачи (добавочная миграция 0010)."""
+
+    __tablename__ = "task_checkpoints"
+
+    task_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("tasks.task_id", ondelete="CASCADE"), primary_key=True
+    )
+    stage: Mapped[str] = mapped_column(String(64), primary_key=True)
+    unit_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    schema_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    artifact_key: Mapped[str] = mapped_column(String(1024))
+    artifact_sha256: Mapped[str] = mapped_column(String(64))
+    artifact_size_bytes: Mapped[int] = mapped_column(Integer)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    effort: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 def task_to_row(task: Task) -> TaskRow:
     return TaskRow(
         task_id=task.task_id,
@@ -153,6 +175,40 @@ def row_to_task(row: TaskRow) -> Task:
         attempt_count=row.attempt_count or 0,
         deadline_at=_as_utc(row.deadline_at),
         deleted_at=_as_utc(row.deleted_at),
+        created_at=_as_utc(row.created_at) or datetime.now(tz=UTC),
+        updated_at=_as_utc(row.updated_at) or datetime.now(tz=UTC),
+    )
+
+
+def checkpoint_to_row(cp: TaskCheckpoint) -> TaskCheckpointRow:
+    return TaskCheckpointRow(
+        task_id=cp.task_id,
+        stage=cp.stage,
+        unit_key=cp.unit_key,
+        schema_version=cp.schema_version,
+        fingerprint=cp.fingerprint,
+        artifact_key=cp.artifact_key,
+        artifact_sha256=cp.artifact_sha256,
+        artifact_size_bytes=cp.artifact_size_bytes,
+        model=cp.model,
+        effort=cp.effort,
+        created_at=_as_utc(cp.created_at) or datetime.now(tz=UTC),
+        updated_at=_as_utc(cp.updated_at) or datetime.now(tz=UTC),
+    )
+
+
+def row_to_checkpoint(row: TaskCheckpointRow) -> TaskCheckpoint:
+    return TaskCheckpoint(
+        task_id=row.task_id,
+        stage=row.stage,
+        unit_key=row.unit_key,
+        schema_version=row.schema_version,
+        fingerprint=row.fingerprint,
+        artifact_key=row.artifact_key,
+        artifact_sha256=row.artifact_sha256,
+        artifact_size_bytes=row.artifact_size_bytes,
+        model=row.model,
+        effort=row.effort,
         created_at=_as_utc(row.created_at) or datetime.now(tz=UTC),
         updated_at=_as_utc(row.updated_at) or datetime.now(tz=UTC),
     )

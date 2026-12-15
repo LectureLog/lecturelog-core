@@ -6,6 +6,7 @@ fallback-списке. Ошибки VLM НЕ пробрасываются пол
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from collections.abc import Callable
@@ -15,8 +16,17 @@ from typing import Any
 import cv2
 import numpy as np
 
-from lecturelog.domain.exceptions import LlmOutputError
+from lecturelog.domain.exceptions import LlmOutputError, TaskOwnershipLost
 from lecturelog.domain.ports import SlideImage
+from lecturelog.infrastructure.frames.checkpoints import (
+    VideoFrameCheckpointStore,
+    classify_batch_fingerprint,
+    prompt_fingerprint,
+    qc_batch_fingerprint,
+    sha256_bytes,
+    sha256_file_sync,
+    tuning_fingerprint,
+)
 from lecturelog.infrastructure.frames.types import FramesTuning, Regime
 from lecturelog.infrastructure.llm.telemetry import (
     llm_operation,
@@ -85,6 +95,9 @@ async def classify_regimes(
     tuning: FramesTuning,
     on_usage: Any = None,
     prompts_dir: Path = _PROMPTS_DIR,
+    *,
+    checkpoint_store: VideoFrameCheckpointStore | None = None,
+    video_sha256: str | None = None,
 ) -> list[Regime]:
     """VLM уточняет/перебивает предварительный тип из сегментации.
 
@@ -96,21 +109,67 @@ async def classify_regimes(
     середине не оставляет частичных VLM-мутаций (provider тогда деградирует
     до чистых сигнатур сегментации B)."""
     prompt = (prompts_dir / "frames_classify_v1.md").read_text(encoding="utf-8")
+    tuning_fp = tuning_fingerprint(tuning) if checkpoint_store is not None else ""
+    prompt_fp = (
+        prompt_fingerprint("frames_classify_v1.md", prompt) if checkpoint_store is not None else ""
+    )
     pending: dict[int, dict] = {}  # глобальный индекс режима → вердикт VLM
     for start in range(0, len(regimes), tuning.vlm_batch):
         batch = regimes[start : start + tuning.vlm_batch]
+        end = start + len(batch) - 1
         images = [_encode_jpeg(f) for f in rep_frames[start : start + tuning.vlm_batch]]
-        work_unit = f"batch:{start}:{start + len(batch) - 1}"
+        work_unit = f"batch:{start}:{end}"
+        batch_fp = ""
+        if checkpoint_store is not None:
+            regime_entries = [
+                {
+                    "start_s": round(r.start_s, 6),
+                    "end_s": round(r.end_s, 6),
+                    "kind": r.kind,
+                    "micro_rate": round(micro_rate[start + idx], 6),
+                    "rep_sha256": sha256_bytes(images[idx]),
+                }
+                for idx, r in enumerate(batch)
+            ]
+            batch_fp = classify_batch_fingerprint(
+                video_sha256=video_sha256 or "",
+                tuning_fp=tuning_fp,
+                prompt_fp=prompt_fp,
+                start=start,
+                end=end,
+                total_regimes=len(regimes),
+                regime_entries=regime_entries,
+            )
+            cached = await checkpoint_store.load_classify_batch(work_unit, batch_fp)
+            if cached is not None:
+                for offset in range(len(batch)):
+                    v = cached.get(offset + 1)
+                    if v is not None:
+                        pending[start + offset] = v
+                continue
+
+        used_model: list[str | None] = [None]
+
+        async def _track_usage(payload: dict, _used: list[str | None] = used_model) -> None:
+            if isinstance(payload, dict) and payload.get("model"):
+                _used[0] = str(payload["model"])
+            if on_usage is not None:
+                res = on_usage(payload)
+                if inspect.isawaitable(res):
+                    await res
+
         with llm_operation(stage="frames_classify", work_unit=work_unit, optional=True) as op:
             try:
                 raw = await llm.call(
                     prompt=prompt,
                     models=models,
                     images=images,
-                    on_usage=on_usage,
+                    on_usage=_track_usage,
                     response_json=True,
                     effort=effort,
                 )
+            except TaskOwnershipLost:
+                raise
             except Exception as error:
                 skip_reason = _skip_reason_for(error)
                 for rem_start in range(start + tuning.vlm_batch, len(regimes), tuning.vlm_batch):
@@ -130,10 +189,20 @@ async def classify_regimes(
                 )
             op.accept()
         by_idx = {int(v.get("idx", 0)): v for v in verdicts if isinstance(v, dict)}
+        batch_verdicts: dict[int, dict] = {}
         for offset in range(len(batch)):
             v = by_idx.get(offset + 1)
             if v is not None:
+                batch_verdicts[offset + 1] = v
                 pending[start + offset] = v
+        if checkpoint_store is not None:
+            await checkpoint_store.save_classify_batch(
+                work_unit,
+                batch_fp,
+                batch_verdicts,
+                model=used_model[0] or (models[0] if models else None),
+                effort=effort,
+            )
     # Все батчи прошли успешно — только теперь применяем вердикты
     for i, v in pending.items():
         regime = regimes[i]
@@ -163,57 +232,119 @@ async def qc_frames(
     tuning: FramesTuning,
     on_usage: Any = None,
     prompts_dir: Path = _PROMPTS_DIR,
+    *,
+    checkpoint_store: VideoFrameCheckpointStore | None = None,
+    video_sha256: str | None = None,
+    frame_hashes: dict[Path, str] | None = None,
 ) -> list[SlideImage]:
     """QC + подписи (дизайн §5.F): keep/drop, caption, группы семантических
     дублей (из группы остаётся первый keep). Ошибка парсинга батча —
     деградация: батч возвращается как есть, без подписей."""
     base_prompt = (prompts_dir / "frames_qc_v1.md").read_text(encoding="utf-8")
+    tuning_fp = tuning_fingerprint(tuning) if checkpoint_store is not None else ""
+    prompt_fp = (
+        prompt_fingerprint("frames_qc_v1.md", base_prompt) if checkpoint_store is not None else ""
+    )
     result: list[SlideImage] = []
     for start in range(0, len(items), tuning.vlm_batch):
         batch = items[start : start + tuning.vlm_batch]
-        legend = "\n".join(
-            f"{i + 1}. ts={item.timestamp:.0f}с; реплика: «{srt_text_at(item.timestamp)}»"
-            for i, item in enumerate(batch)
-        )
-        images = [_encode_jpeg(cv2.imread(str(item.path))) for item in batch]
-        work_unit = f"batch:{start}:{start + len(batch) - 1}"
-        with llm_operation(stage="frames_qc", work_unit=work_unit, optional=True) as op:
-            try:
-                raw = await llm.call(
-                    prompt=f"{base_prompt}\n\nКадры:\n{legend}",
-                    models=models,
-                    images=images,
-                    on_usage=on_usage,
-                    response_json=True,
+        end = start + len(batch) - 1
+        work_unit = f"batch:{start}:{end}"
+        srt_texts = [srt_text_at(item.timestamp) for item in batch]
+
+        by_idx: dict[int, dict] | None = None
+        batch_fp = ""
+        if checkpoint_store is not None:
+            frame_entries = []
+            for item, srt_text in zip(batch, srt_texts, strict=True):
+                img_sha = (frame_hashes or {}).get(item.path)
+                if img_sha is None:
+                    img_sha, _ = sha256_file_sync(item.path)
+                frame_entries.append(
+                    {
+                        "timestamp": round(item.timestamp or 0.0, 6),
+                        "filename": item.path.name,
+                        "image_sha256": img_sha,
+                        "srt_text": srt_text,
+                    }
+                )
+            batch_fp = qc_batch_fingerprint(
+                video_sha256=video_sha256 or "",
+                tuning_fp=tuning_fp,
+                prompt_fp=prompt_fp,
+                start=start,
+                end=end,
+                frame_entries=frame_entries,
+            )
+            by_idx = await checkpoint_store.load_qc_batch(work_unit, batch_fp)
+
+        if by_idx is None:
+            legend = "\n".join(
+                f"{i + 1}. ts={item.timestamp:.0f}с; реплика: «{text}»"
+                for i, (item, text) in enumerate(zip(batch, srt_texts, strict=True))
+            )
+            images = [_encode_jpeg(cv2.imread(str(item.path))) for item in batch]
+            used_model: list[str | None] = [None]
+
+            async def _track_usage(payload: dict, _used: list[str | None] = used_model) -> None:
+                if isinstance(payload, dict) and payload.get("model"):
+                    _used[0] = str(payload["model"])
+                if on_usage is not None:
+                    res = on_usage(payload)
+                    if inspect.isawaitable(res):
+                        await res
+
+            with llm_operation(stage="frames_qc", work_unit=work_unit, optional=True) as op:
+                try:
+                    raw = await llm.call(
+                        prompt=f"{base_prompt}\n\nКадры:\n{legend}",
+                        models=models,
+                        images=images,
+                        on_usage=_track_usage,
+                        response_json=True,
+                        effort=effort,
+                    )
+                except TaskOwnershipLost:
+                    raise
+                except Exception as error:  # noqa: BLE001 — деградация при недоступности LLM
+                    skip_reason = _skip_reason_for(error)
+                    logger.warning(
+                        "QC-стадия недоступна (%s): оставшиеся кадры сохраняются без подписей",
+                        error,
+                    )
+                    for rem_start in range(start + tuning.vlm_batch, len(items), tuning.vlm_batch):
+                        rem_end = min(rem_start + tuning.vlm_batch, len(items)) - 1
+                        record_skipped_operation(
+                            stage="frames_qc",
+                            work_unit=f"batch:{rem_start}:{rem_end}",
+                            reason=skip_reason,
+                        )
+                    result.extend(items[start:])
+                    break
+                try:
+                    verdicts = _parse_verdicts(raw)
+                    if not isinstance(verdicts, list):
+                        raise TypeError("verdicts must be a list")
+                    by_idx = {int(v["idx"]): v for v in verdicts if isinstance(v, dict)}
+                    op.accept()
+                except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
+                    reason = (
+                        "invalid_json"
+                        if isinstance(error, json.JSONDecodeError)
+                        else "schema_error"
+                    )
+                    op.reject(reason)
+                    logger.warning("QC-батч не распарсен (%s): кадры остаются без QC", error)
+                    result.extend(batch)
+                    continue
+            if checkpoint_store is not None:
+                await checkpoint_store.save_qc_batch(
+                    work_unit,
+                    batch_fp,
+                    by_idx,
+                    model=used_model[0] or (models[0] if models else None),
                     effort=effort,
                 )
-            except Exception as error:  # noqa: BLE001 — деградация при недоступности LLM
-                skip_reason = _skip_reason_for(error)
-                logger.warning(
-                    "QC-стадия недоступна (%s): оставшиеся кадры сохраняются без подписей",
-                    error,
-                )
-                for rem_start in range(start + tuning.vlm_batch, len(items), tuning.vlm_batch):
-                    rem_end = min(rem_start + tuning.vlm_batch, len(items)) - 1
-                    record_skipped_operation(
-                        stage="frames_qc",
-                        work_unit=f"batch:{rem_start}:{rem_end}",
-                        reason=skip_reason,
-                    )
-                result.extend(items[start:])
-                break
-            try:
-                verdicts = _parse_verdicts(raw)
-                by_idx = {int(v["idx"]): v for v in verdicts if isinstance(v, dict)}
-                op.accept()
-            except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
-                reason = (
-                    "invalid_json" if isinstance(error, json.JSONDecodeError) else "schema_error"
-                )
-                op.reject(reason)
-                logger.warning("QC-батч не распарсен (%s): кадры остаются без QC", error)
-                result.extend(batch)
-                continue
         seen_groups: set[int] = set()
         for i, item in enumerate(batch):
             v = by_idx.get(i + 1)

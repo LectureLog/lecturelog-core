@@ -7,10 +7,19 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from lecturelog.domain.checkpoints import TaskCheckpoint
 from lecturelog.domain.enums import TaskStatus
 from lecturelog.domain.models import Task
 from lecturelog.domain.ports import TaskRepository
-from lecturelog.infrastructure.persistence.orm import TaskRow, _as_utc, row_to_task, task_to_row
+from lecturelog.infrastructure.persistence.orm import (
+    TaskCheckpointRow,
+    TaskRow,
+    _as_utc,
+    checkpoint_to_row,
+    row_to_checkpoint,
+    row_to_task,
+    task_to_row,
+)
 
 _TERMINAL_VALUES = (
     TaskStatus.DONE.value,
@@ -357,8 +366,103 @@ class PostgresTaskRepository(TaskRepository):
             await session.commit()
             return result.rowcount or 0
 
+    async def get_checkpoint(
+        self, task_id: str, stage: str, unit_key: str
+    ) -> TaskCheckpoint | None:
+        async with self._session_factory() as session:
+            stmt = (
+                select(TaskCheckpointRow)
+                .join(TaskRow, TaskCheckpointRow.task_id == TaskRow.task_id)
+                .where(
+                    TaskCheckpointRow.task_id == task_id,
+                    TaskCheckpointRow.stage == stage,
+                    TaskCheckpointRow.unit_key == unit_key,
+                    TaskRow.deleted_at.is_(None),
+                )
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            return row_to_checkpoint(row) if row is not None else None
+
+    async def list_checkpoints(
+        self, task_id: str, stage: str | None = None
+    ) -> list[TaskCheckpoint]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(TaskCheckpointRow)
+                .join(TaskRow, TaskCheckpointRow.task_id == TaskRow.task_id)
+                .where(
+                    TaskCheckpointRow.task_id == task_id,
+                    TaskRow.deleted_at.is_(None),
+                )
+                .order_by(TaskCheckpointRow.stage.asc(), TaskCheckpointRow.unit_key.asc())
+            )
+            if stage is not None:
+                stmt = stmt.where(TaskCheckpointRow.stage == stage)
+            rows = (await session.execute(stmt)).scalars().all()
+            return [row_to_checkpoint(row) for row in rows]
+
+    async def save_checkpoint_fenced(
+        self,
+        checkpoint: TaskCheckpoint,
+        *,
+        owner_id: str | None = None,
+        lease_token: int | None = None,
+        usage: dict | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Атомарно зафиксировать контрольную точку и (опционально) usage с проверкой владельца."""
+        current = _as_utc(now) or _utcnow()
+        task_values: dict[str, object] = {"updated_at": current}
+        if usage is not None:
+            task_values["usage"] = usage
+
+        where_clauses = [
+            TaskRow.task_id == checkpoint.task_id,
+            TaskRow.deleted_at.is_(None),
+        ]
+        if owner_id is not None and lease_token is not None:
+            where_clauses.extend(
+                [
+                    TaskRow.status.not_in(_TERMINAL_VALUES),
+                    TaskRow.owner_id == owner_id,
+                    TaskRow.lease_token == lease_token,
+                ]
+            )
+
+        async with self._session_factory() as session:
+            res = await session.execute(
+                sa_update(TaskRow).where(*where_clauses).values(**task_values)
+            )
+            if (res.rowcount or 0) != 1:
+                await session.rollback()
+                return False
+
+            existing = await session.get(
+                TaskCheckpointRow, (checkpoint.task_id, checkpoint.stage, checkpoint.unit_key)
+            )
+            if existing is None:
+                fresh = checkpoint_to_row(checkpoint)
+                fresh.created_at = current
+                fresh.updated_at = current
+                session.add(fresh)
+            else:
+                existing.schema_version = checkpoint.schema_version
+                existing.fingerprint = checkpoint.fingerprint
+                existing.artifact_key = checkpoint.artifact_key
+                existing.artifact_sha256 = checkpoint.artifact_sha256
+                existing.artifact_size_bytes = checkpoint.artifact_size_bytes
+                existing.model = checkpoint.model
+                existing.effort = checkpoint.effort
+                existing.updated_at = current
+
+            await session.commit()
+            return True
+
     async def delete(self, task_id: str) -> None:
         # Идемпотентно: DELETE ... WHERE по отсутствующей строке — 0 строк, не ошибка.
         async with self._session_factory() as session:
+            await session.execute(
+                sa_delete(TaskCheckpointRow).where(TaskCheckpointRow.task_id == task_id)
+            )
             await session.execute(sa_delete(TaskRow).where(TaskRow.task_id == task_id))
             await session.commit()
