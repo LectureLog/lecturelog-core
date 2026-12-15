@@ -498,11 +498,13 @@ async def test_live_mode_requires_explicit_opt_in_and_confirmed_byok_preflight(t
         errors=(),
     )
     from lecturelog.benchmarks.experiment_runner import build_default_mock_transport
+    from lecturelog.infrastructure.llm.quota_store import InMemoryQuotaStore
 
     state_live = await run_experiment(
         cfg_live,
         preflight_report=confirmed_report,
         live_api_key="sk-or-v1-test-live-key",
+        quota_store=InMemoryQuotaStore(),
         transport_factory=lambda _l, _v: build_default_mock_transport(),
     )
     assert state_live.series_status == "completed"

@@ -1476,9 +1476,12 @@ async def run_experiment(
             from lecturelog.config.settings import DatabaseConfig
 
             db_cfg = DatabaseConfig()
-            owned_pg_engine = create_async_engine(db_cfg.url, pool_pre_ping=True)
-            session_factory = async_sessionmaker(owned_pg_engine, expire_on_commit=False)
-            inner_store = PostgresQuotaStore(session_factory=session_factory)
+            if db_cfg.url.lower().startswith("postgresql"):
+                owned_pg_engine = create_async_engine(db_cfg.url, pool_pre_ping=True)
+                session_factory = async_sessionmaker(owned_pg_engine, expire_on_commit=False)
+                inner_store = PostgresQuotaStore(session_factory=session_factory)
+            else:
+                inner_store = InMemoryQuotaStore()
         except Exception:  # noqa: BLE001
             inner_store = InMemoryQuotaStore()
     else:
