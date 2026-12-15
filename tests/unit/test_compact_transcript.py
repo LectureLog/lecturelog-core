@@ -138,3 +138,17 @@ def test_representation_info_distinguishes_versions_and_rollback() -> None:
     assert rollback_info == raw_info
     assert raw_info.source_srt_sha256 == compact_info.source_srt_sha256
     assert raw_info.cue_count == 4
+
+
+def test_compact_fragment_includes_boundary_cue_with_subsecond_start() -> None:
+    srt = (
+        "1\n00:05:10,200 --> 00:05:11,900\nПервая реплика.\n\n"
+        "2\n00:05:12,400 --> 00:05:14,100\nПоследняя реплика на границе.\n"
+    )
+    cues = parse_ordered_cues(srt)
+
+    planning = extract_compact_planning_fragment(cues, "05:10", "05:12")
+    render = extract_compact_render_fragment(cues, "05:10", "05:12")
+
+    assert "[2 05:12] Последняя реплика на границе." in planning
+    assert "Последняя реплика на границе." in render

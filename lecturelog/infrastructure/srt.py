@@ -115,15 +115,29 @@ def format_compact_planning_transcript(cues: Sequence[TranscriptBlock]) -> str:
     )
 
 
+def _select_cues_in_range(
+    cues: Sequence[TranscriptBlock],
+    start: str,
+    end: str,
+) -> list[TranscriptBlock]:
+    start_clean = start.strip()
+    end_clean = end.strip()
+    start_sec = parse_srt_time(start_clean)
+    end_sec = parse_srt_time(end_clean)
+    end_has_fraction = "," in end_clean or "." in end_clean
+    if end_has_fraction:
+        return [cue for cue in cues if cue.end_s >= start_sec and cue.start_s <= end_sec]
+    # Короткий ориентир округлён вниз до целой секунды: включаем реплики той же секунды.
+    return [cue for cue in cues if cue.end_s >= start_sec and cue.start_s < end_sec + 1.0]
+
+
 def extract_compact_planning_fragment(
     cues: Sequence[TranscriptBlock],
     start: str,
     end: str,
 ) -> str:
     """Вырезает компактный фрагмент для subsplit, сохраняя исходные стабильные номера реплик."""
-    start_sec = parse_srt_time(start.replace(".", ",") if "," not in start else start)
-    end_sec = parse_srt_time(end.replace(".", ",") if "," not in end else end)
-    selected = [cue for cue in cues if cue.end_s >= start_sec and cue.start_s <= end_sec]
+    selected = _select_cues_in_range(cues, start, end)
     return format_compact_planning_transcript(selected)
 
 
@@ -146,9 +160,7 @@ def extract_compact_render_fragment(
     end: str,
 ) -> str:
     """Fallback-фрагмент компактной речи по таймкодам, когда cue_range недоступен."""
-    start_sec = parse_srt_time(start.replace(".", ",") if "," not in start else start)
-    end_sec = parse_srt_time(end.replace(".", ",") if "," not in end else end)
-    selected = [cue for cue in cues if cue.end_s >= start_sec and cue.start_s <= end_sec]
+    selected = _select_cues_in_range(cues, start, end)
     return "\n".join(cue.text for cue in selected)
 
 

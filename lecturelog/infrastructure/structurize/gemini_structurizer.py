@@ -241,9 +241,7 @@ class GeminiStructurizer(Structurizer):
         return (self._prompts_dir / filename).read_text(encoding="utf-8")
 
     def _resolve_prompt_filename(self, raw_filename: str, compact_filename: str) -> str:
-        if self._compact_transcript and (self._prompts_dir / compact_filename).is_file():
-            return compact_filename
-        return raw_filename
+        return compact_filename if self._compact_transcript else raw_filename
 
     async def _split_topic_into_sections(
         self,
