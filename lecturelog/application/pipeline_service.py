@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import json
@@ -18,6 +19,7 @@ from lecturelog.application.error_classifier import classify_error
 from lecturelog.application.factories import cutter_factory
 from lecturelog.application.progress_plan import ProgressPlan
 from lecturelog.application.usage_accumulator import UsageAccumulator
+from lecturelog.domain.durable_inputs import safe_input_filename
 from lecturelog.domain.enums import PipelineStage, TaskStatus
 from lecturelog.domain.exceptions import MediaIngestError
 from lecturelog.domain.media_source import (
@@ -187,7 +189,8 @@ class PipelineService:
                 and manifest.deck_artifact is not None
                 and isinstance(slide_provider, DocumentSlideProvider)
             ):
-                verify_local_artifact(
+                await asyncio.to_thread(
+                    verify_local_artifact,
                     slide_provider.slides_path,
                     manifest.deck_artifact,
                     label="deck",
@@ -196,11 +199,19 @@ class PipelineService:
             # Граница S3-вход: при наличии зафиксированного снапшота в манифесте всегда
             # читаем именно его с проверкой SHA-256 (независимо от очистки uploads/).
             if isinstance(source, S3ObjectSource):
-                if manifest is not None and manifest.media_artifact is not None:
+                if (
+                    manifest is not None
+                    and manifest.media_artifact is not None
+                    and input_store is not None
+                ):
+                    safe_name = safe_input_filename(
+                        manifest.media_artifact.filename, default="media.bin"
+                    )
                     local_src = await input_store.download_verified_artifact(
                         manifest.media_artifact,
-                        work_dir / "src" / manifest.media_artifact.filename,
+                        work_dir / "src" / safe_name,
                         label="media",
+                        task_id=task.task_id,
                     )
                 else:
                     local_src = work_dir / "src" / Path(source.key).name
@@ -214,7 +225,12 @@ class PipelineService:
                 and manifest is not None
                 and manifest.media_artifact is not None
             ):
-                verify_local_artifact(source.path, manifest.media_artifact, label="media")
+                await asyncio.to_thread(
+                    verify_local_artifact,
+                    source.path,
+                    manifest.media_artifact,
+                    label="media",
+                )
 
             # Видео: источник аудио для транскрибации — извлечённая дорожка,
             # источник для нарезки — скачанное/локальное видео. Для аудио оба = source.path.
@@ -233,10 +249,14 @@ class PipelineService:
                     and input_store is not None
                 ):
                     # Видео по ссылке уже зафиксировано в хранилище — повторно по URL не качаем.
+                    safe_video_name = safe_input_filename(
+                        manifest.media_artifact.filename, default="video.mp4"
+                    )
                     local_video = await input_store.download_verified_artifact(
                         manifest.media_artifact,
-                        work_dir / "video_src" / manifest.media_artifact.filename,
+                        work_dir / "video_src" / safe_video_name,
                         label="media",
+                        task_id=task.task_id,
                     )
                     source = VideoFileSource(path=local_video)
                 else:
@@ -246,11 +266,14 @@ class PipelineService:
                     if isinstance(source, VideoUrlSource) and input_store is not None:
                         # До извлечения аудио и первой генерации фиксируем скачанное видео
                         # в долговечном хранилище с SHA-256 и обновляем манифест в БД.
+                        prev_manifest = task.input_manifest
                         captured_ref = await input_store.capture_video_url_media(task, local_video)
                         try:
                             await self._repo.update(task)
                         except Exception:
-                            # Не маскируем исходный сбой БД при очистке захваченного видео.
+                            # Откатываем in-memory манифест, чтобы except-ветка не сохранила
+                            # ссылку на удалённый captured-объект при восстановлении БД.
+                            task.input_manifest = prev_manifest
                             with contextlib.suppress(Exception):
                                 await self._storage.delete_prefix(
                                     f"tasks/{task.task_id}/inputs/captured/"

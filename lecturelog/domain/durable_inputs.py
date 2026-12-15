@@ -14,8 +14,8 @@ SlidesMode = Literal["disabled", "document", "video_frames", "none"]
 
 
 def safe_input_filename(filename: str | None, *, default: str) -> str:
-    """Оставить только безопасный basename без traversal-сегментов и разделителей."""
-    raw = (filename or "").replace("\\", "/").strip()
+    """Оставить только безопасный basename без traversal-сегментов, NUL и разделителей."""
+    raw = (filename or "").replace("\x00", "").replace("\\", "/").strip()
     name = PurePosixPath(raw).name if raw else ""
     if not name or name in {".", ".."}:
         return default
@@ -35,8 +35,9 @@ def sanitize_video_url(url: str) -> str:
         port = parsed.port
     except ValueError:
         port = None
+    host_part = f"[{host}]" if ":" in host and not host.startswith("[") else host
     default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
-    netloc = host if (port is None or default_port) else f"{host}:{port}"
+    netloc = host_part if (port is None or default_port) else f"{host_part}:{port}"
     path = parsed.path or "/"
     return urlunsplit((scheme, netloc, path, "", ""))
 

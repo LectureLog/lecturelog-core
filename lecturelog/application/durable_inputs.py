@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Protocol
+from typing import Any, Protocol
 
 from pydantic import ValidationError
 
@@ -23,6 +24,7 @@ from lecturelog.domain.durable_inputs import (
     media_input_key,
     safe_input_filename,
     sanitize_video_url,
+    task_inputs_prefix,
     video_source_descriptor_key,
 )
 from lecturelog.domain.exceptions import InputIntegrityError, InvalidSource
@@ -64,6 +66,11 @@ def sha256_file(path: Path) -> tuple[str, int]:
     return hasher.hexdigest(), size
 
 
+def _write_and_hash_chunk(fh: Any, hasher: Any, chunk: bytes) -> None:
+    fh.write(chunk)
+    hasher.update(chunk)
+
+
 async def _write_upload_with_sha256(upload: UploadStream, target: Path) -> tuple[str, int]:
     """Потоково сохранить UploadFile на диск, одновременно считая SHA-256 и размер."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -74,8 +81,7 @@ async def _write_upload_with_sha256(upload: UploadStream, target: Path) -> tuple
             chunk = await upload.read(_STREAM_CHUNK_BYTES)
             if not chunk:
                 break
-            f.write(chunk)
-            hasher.update(chunk)
+            await asyncio.to_thread(_write_and_hash_chunk, f, hasher, chunk)
             size += len(chunk)
     return hasher.hexdigest(), size
 
@@ -205,7 +211,7 @@ class TaskInputStore:
                 if _is_storage_not_found(exc):
                     raise InvalidSource("Исходный объект не найден в хранилище") from exc
                 raise
-            digest, size = sha256_file(local_media)
+            digest, size = await asyncio.to_thread(sha256_file, local_media)
             snapshot_key = media_input_key(task_id, safe_name)
             await self._storage.upload_file(local_media, snapshot_key)
             media_artifact = StoredArtifactRef(
@@ -322,7 +328,7 @@ class TaskInputStore:
         """Зафиксировать скачанное видео по ссылке в долговечном хранилище ДО генерации."""
         if not local_video.is_file():
             raise InputIntegrityError("скачанный видеофайл отсутствует для фиксации")
-        digest, size = sha256_file(local_video)
+        digest, size = await asyncio.to_thread(sha256_file, local_video)
         manifest = parse_manifest(task.input_manifest)
         if manifest is not None and manifest.media_artifact is not None:
             existing = manifest.media_artifact
@@ -365,8 +371,13 @@ class TaskInputStore:
         target_path: Path,
         *,
         label: str = "input",
+        task_id: str | None = None,
     ) -> Path:
         """Скачать артефакт из долговечного хранилища и проверить его SHA-256."""
+        if ".." in PurePosixPath(ref.key).parts:
+            raise InputIntegrityError(f"недопустимый ключ артефакта ({label})")
+        if task_id is not None and not ref.key.startswith(task_inputs_prefix(task_id)):
+            raise InputIntegrityError(f"ключ артефакта выходит за границы задачи ({label})")
         target_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             await self._storage.download_file(ref.key, target_path)
@@ -376,7 +387,7 @@ class TaskInputStore:
                 raise InputIntegrityError(f"отсутствует объект в хранилище ({label})") from exc
             raise
         try:
-            verify_local_artifact(target_path, ref, label=label)
+            await asyncio.to_thread(verify_local_artifact, target_path, ref, label=label)
         except InputIntegrityError:
             target_path.unlink(missing_ok=True)
             raise
@@ -405,6 +416,7 @@ class TaskInputStore:
                 manifest.media_artifact,
                 task_dir / "inputs" / "media" / safe_name,
                 label="media",
+                task_id=task.task_id,
             )
             if manifest.media_kind == "video":
                 source = VideoFileSource(path=media_path)
@@ -417,6 +429,7 @@ class TaskInputStore:
                 manifest.video_source.descriptor_artifact,
                 task_dir / "inputs" / "source" / "video-url.json",
                 label="video_source",
+                task_id=task.task_id,
             )
             try:
                 payload = json.loads(desc_path.read_text(encoding="utf-8"))
@@ -441,6 +454,7 @@ class TaskInputStore:
                 manifest.deck_artifact,
                 task_dir / "inputs" / "deck" / safe_deck,
                 label="deck",
+                task_id=task.task_id,
             )
             slide_provider = DocumentSlideProvider(slides_path=deck_path)
 
