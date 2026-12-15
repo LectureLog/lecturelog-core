@@ -545,3 +545,274 @@ async def test_paired_render_both_invalid_lite_escalates_to_flash_and_records_te
     quality_events = [e for e in sink.events if e.event_type == "render_quality_signal"]
     assert len(quality_events) >= 2
     assert all(e.outcome == "escalated_to_flash" for e in quality_events)
+
+
+@pytest.mark.parametrize("acronym", ["KKT", "SQL", "ANF", "AST", "CFG", "SSA"])
+def test_validate_paired_response_catches_short_glossary_acronym_leak(acronym: str) -> None:
+    import json
+
+    from lecturelog.domain.paired_render import (
+        PairedSectionInput,
+        validate_paired_render_response,
+    )
+
+    sec_a = PairedSectionInput(
+        section_id="sec_0",
+        title="Архитектура компиляторов",
+        start="00:00:00",
+        end="00:02:00",
+        fragment="Лектор описывает лексический анализ исходного кода программы.",
+        slide_context="\n## Написания имён и терминов из презентации\n\nСправочник.\n\nLexer\n",
+    )
+    sec_b = PairedSectionInput(
+        section_id="sec_1",
+        title="Оптимизация и проверка",
+        start="00:02:00",
+        end="00:04:00",
+        fragment=f"Разбирается специальный метод {acronym} для анализа ограничений.",
+        slide_context=(
+            f"\n## Написания имён и терминов из презентации\n\nСправочник.\n\n{acronym}\n"
+        ),
+    )
+    raw = json.dumps(
+        {
+            "sections": [
+                {
+                    "section_id": "sec_0",
+                    "markdown": f"Лексический анализ строит токены и затем применяет {acronym}.",
+                },
+                {
+                    "section_id": "sec_1",
+                    "markdown": f"Метод {acronym} проверяет необходимые условия оптимальности.",
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+    res = validate_paired_render_response(raw, sec_a, sec_b, uses_lite=False)
+    assert res.status == "both_invalid"
+    assert res.pair_error == "glossary_cross_contamination"
+
+
+def test_validate_paired_response_short_acronym_no_false_positive_on_lowercase_or_own_speech() -> (
+    None
+):
+    import json
+
+    from lecturelog.domain.paired_render import (
+        PairedSectionInput,
+        validate_paired_render_response,
+    )
+
+    # Строчное слово 'sql'/'in' в тексте раздела А не должно срабатывать на 'SQL'/'IN'
+    sec_a = PairedSectionInput(
+        section_id="sec_0",
+        title="Веб-сервисы",
+        start="00:00:00",
+        end="00:02:00",
+        fragment="Лектор объясняет запросы и работу контроллера в приложении.",
+        slide_context="\n## Написания имён и терминов из презентации\n\nСправочник.\n\nFastAPI\n",
+    )
+    sec_b = PairedSectionInput(
+        section_id="sec_1",
+        title="Реляционные базы",
+        start="00:02:00",
+        end="00:04:00",
+        fragment="Запросы к реляционной базе пишутся на языке SQL.",
+        slide_context="\n## Написания имён и терминов из презентации\n\nСправочник.\n\nSQL, IN\n",
+    )
+    raw_lowercase = json.dumps(
+        {
+            "sections": [
+                {
+                    "section_id": "sec_0",
+                    "markdown": "Контроллер FastAPI принимает запросы in memory и пишет sql-лог.",
+                },
+                {
+                    "section_id": "sec_1",
+                    "markdown": "Запросы к таблицам выполняются на языке SQL.",
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+    res_lower = validate_paired_render_response(raw_lowercase, sec_a, sec_b, uses_lite=False)
+    assert res_lower.status == "both_valid"
+
+    # Если аббревиатура упомянута в собственной речи раздела А, это не утечка
+    sec_a_with_sql = PairedSectionInput(
+        section_id="sec_0",
+        title="Веб-сервисы",
+        start="00:00:00",
+        end="00:02:00",
+        fragment="Контроллер FastAPI обращается к базе данных через SQL запросы.",
+        slide_context="\n## Написания имён и терминов из презентации\n\nСправочник.\n\nFastAPI\n",
+    )
+    raw_own_speech = json.dumps(
+        {
+            "sections": [
+                {
+                    "section_id": "sec_0",
+                    "markdown": "Контроллер FastAPI выполняет SQL запросы к базе.",
+                },
+                {
+                    "section_id": "sec_1",
+                    "markdown": "Реляционная модель опирается на язык SQL.",
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+    res_own = validate_paired_render_response(
+        raw_own_speech, sec_a_with_sql, sec_b, uses_lite=False
+    )
+    assert res_own.status == "both_valid"
+
+
+def test_validate_paired_response_glossary_entries_ending_with_dot_are_extracted() -> None:
+    import json
+
+    from lecturelog.domain.paired_render import (
+        PairedSectionInput,
+        validate_paired_render_response,
+    )
+
+    sec_a = PairedSectionInput(
+        section_id="sec_0",
+        title="Сетевые сокеты",
+        start="00:00:00",
+        end="00:02:00",
+        fragment="Лектор описывает работу неблокирующих сокетов и цикла событий.",
+        slide_context=(
+            "\n## Написания имён и терминов из презентации\n\nСправочник.\n\nNginx, Acme Inc.\n"
+        ),
+    )
+    sec_b = PairedSectionInput(
+        section_id="sec_1",
+        title="Реляционная алгебра",
+        start="00:02:00",
+        end="00:04:00",
+        fragment="Нормальные формы были предложены в классической статье Кодда.",
+        slide_context=(
+            "\n## Написания имён и терминов из презентации\n\nСправочник.\n\nCodd et al.\n"
+        ),
+    )
+    # Утечка 'Codd et al.' (с точкой на конце строки справочника!) в раздел А должна ловиться
+    raw_leak = json.dumps(
+        {
+            "sections": [
+                {
+                    "section_id": "sec_0",
+                    "markdown": "Неблокирующие сокеты Nginx описаны у Codd et al.",
+                },
+                {
+                    "section_id": "sec_1",
+                    "markdown": "Нормальные формы введены в работе Codd et al.",
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+    res_leak = validate_paired_render_response(raw_leak, sec_a, sec_b, uses_lite=False)
+    assert res_leak.status == "both_invalid"
+    assert res_leak.pair_error == "glossary_cross_contamination"
+
+
+def test_validate_paired_response_catches_paraphrased_swap_and_allows_related_siblings() -> None:
+    import json
+
+    from lecturelog.domain.paired_render import (
+        PairedSectionInput,
+        validate_paired_render_response,
+    )
+
+    sec_a = PairedSectionInput(
+        section_id="sec_0",
+        title="Балансировка красно-чёрных деревьев",
+        start="00:00:00",
+        end="00:02:00",
+        fragment=(
+            "Красно-чёрные деревья поддерживают логарифмическую высоту с помощью "
+            "перекрашивания вершин и поворотов поддеревьев при вставке узлов."
+        ),
+    )
+    sec_b = PairedSectionInput(
+        section_id="sec_1",
+        title="Криптографические хеш-функции и подписи",
+        start="00:02:00",
+        end="00:04:00",
+        fragment=(
+            "Электронные подписи опираются на стойкость хеширования к коллизиям, "
+            "приватные ключи и проверку сертификатов удостоверяющим центром."
+        ),
+    )
+    # Перефразированный обмен темами (без дословных 5-грамм)
+    swapped_raw = json.dumps(
+        {
+            "sections": [
+                {
+                    "section_id": "sec_0",
+                    "markdown": (
+                        "Криптографические подписи используют приватные ключи, стойкость к "
+                        "коллизиям при хешировании и валидацию сертификатов."
+                    ),
+                },
+                {
+                    "section_id": "sec_1",
+                    "markdown": (
+                        "При вставке узлов красно-чёрное дерево сохраняет баланс за счёт "
+                        "поворотов поддеревьев и перекрашивания вершин."
+                    ),
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+    res_swapped = validate_paired_render_response(swapped_raw, sec_a, sec_b, uses_lite=False)
+    assert res_swapped.status == "both_invalid"
+    assert res_swapped.pair_error == "swapped_section_content"
+
+    # Смежные родственные разделы одной темы НЕ должны давать ложное срабатывание
+    rel_a = PairedSectionInput(
+        section_id="sec_0",
+        title="Механизм транзакций и уровни изоляции",
+        start="00:00:00",
+        end="00:02:00",
+        fragment=(
+            "Транзакции обеспечивают атомарность и изоляцию. "
+            "Уровень изоляции предотвращает грязное чтение данных."
+        ),
+    )
+    rel_b = PairedSectionInput(
+        section_id="sec_1",
+        title="Блокировки и журнал предзаписи транзакций",
+        start="00:02:00",
+        end="00:04:00",
+        fragment=(
+            "Для изоляции транзакций применяются блокировки строк и журнал предзаписи, "
+            "который фиксирует изменения на диске."
+        ),
+    )
+    related_ok = json.dumps(
+        {
+            "sections": [
+                {
+                    "section_id": "sec_0",
+                    "markdown": (
+                        "Транзакции гарантируют атомарность; уровни изоляции защищают "
+                        "от грязного чтения и аномалий."
+                    ),
+                },
+                {
+                    "section_id": "sec_1",
+                    "markdown": (
+                        "Изоляция транзакций реализуется через блокировки строк, а журнал "
+                        "предзаписи фиксирует изменения на диске."
+                    ),
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+    res_related = validate_paired_render_response(related_ok, rel_a, rel_b, uses_lite=False)
+    assert res_related.status == "both_valid"

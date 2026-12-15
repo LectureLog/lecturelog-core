@@ -22,6 +22,7 @@ from lecturelog.domain.render_routing import (
     RenderQualityReport,
     SectionRenderRoute,
     evaluate_rendered_section_quality,
+    extract_glossary_entries,
     extract_plain_speech_text,
 )
 
@@ -221,6 +222,73 @@ PAIRED_RENDER_RESPONSE_SCHEMA: dict[str, Any] = {
 }
 
 _WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+")
+_CONTENT_WORD_RE = re.compile(r"[a-zа-я]{4,}")
+_SWAP_STOPWORDS = frozenset(
+    {
+        "этом",
+        "этой",
+        "этих",
+        "было",
+        "были",
+        "будет",
+        "будут",
+        "очень",
+        "также",
+        "через",
+        "после",
+        "перед",
+        "между",
+        "более",
+        "менее",
+        "когда",
+        "чтобы",
+        "таким",
+        "образом",
+        "может",
+        "могут",
+        "нужно",
+        "можно",
+        "раздел",
+        "раздела",
+        "разделе",
+        "разделу",
+        "лектор",
+        "лекции",
+        "тема",
+        "темы",
+        "теме",
+        "пример",
+        "примере",
+        "примером",
+        "первом",
+        "втором",
+        "первый",
+        "второй",
+        "далее",
+        "затем",
+        "здесь",
+        "который",
+        "которая",
+        "которые",
+        "которого",
+        "которой",
+        "которых",
+        "this",
+        "that",
+        "with",
+        "from",
+        "have",
+        "been",
+        "were",
+        "will",
+        "into",
+        "about",
+        "section",
+        "lecture",
+        "first",
+        "second",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -293,19 +361,26 @@ def _strip_json_fences(raw_text: str) -> str:
 
 
 def _extract_glossary_terms(slide_context: str) -> list[str]:
-    if not slide_context.strip():
-        return []
-    non_empty = [line.strip() for line in slide_context.splitlines() if line.strip()]
-    if not non_empty:
-        return []
-    candidates_line = non_empty[-1]
-    if candidates_line.startswith("#") or candidates_line.endswith("."):
-        return []
-    return [term.strip() for term in candidates_line.split(",") if term.strip()]
+    return extract_glossary_entries(slide_context)
+
+
+def _is_short_glossary_acronym(term: str) -> bool:
+    """Короткая уникальная аббревиатура (2–3 символа в верхнем регистре с буквой: KKT, SQL)."""
+    if not (2 <= len(term) <= 3):
+        return False
+    if any(ch.isspace() for ch in term):
+        return False
+    has_alpha = any(ch.isalpha() for ch in term)
+    return has_alpha and all(not ch.isalpha() or ch.isupper() for ch in term)
 
 
 def _tokenize_words(text: str) -> list[str]:
     return [tok.lower() for tok in _WORD_RE.findall(text)]
+
+
+def _content_stems(text: str) -> set[str]:
+    normalized = text.lower().replace("ё", "е")
+    return {tok[:4] for tok in _CONTENT_WORD_RE.findall(normalized) if tok not in _SWAP_STOPWORDS}
 
 
 def _word_ngrams(words: Sequence[str], n: int) -> set[tuple[str, ...]]:
@@ -314,8 +389,9 @@ def _word_ngrams(words: Sequence[str], n: int) -> set[tuple[str, ...]]:
     return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
 
 
-def _contains_whole_term(text: str, term: str) -> bool:
-    pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
+def _contains_whole_term(text: str, term: str, *, case_sensitive: bool = False) -> bool:
+    flags = 0 if case_sensitive else re.IGNORECASE
+    pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", flags)
     return pattern.search(text) is not None
 
 
@@ -339,19 +415,21 @@ def _detect_cross_contamination(
     terms_second_lower = {t.lower() for t in terms_second}
 
     for term in terms_second:
-        if len(term) < 4 or term.lower() in terms_first_lower:
+        is_short_acronym = _is_short_glossary_acronym(term)
+        if (len(term) < 4 and not is_short_acronym) or term.lower() in terms_first_lower:
             continue
         if _contains_whole_term(plain_first, term) or _contains_whole_term(first.title, term):
             continue
-        if _contains_whole_term(md_first, term):
+        if _contains_whole_term(md_first, term, case_sensitive=is_short_acronym):
             return "glossary_cross_contamination"
 
     for term in terms_first:
-        if len(term) < 4 or term.lower() in terms_second_lower:
+        is_short_acronym = _is_short_glossary_acronym(term)
+        if (len(term) < 4 and not is_short_acronym) or term.lower() in terms_second_lower:
             continue
         if _contains_whole_term(plain_second, term) or _contains_whole_term(second.title, term):
             continue
-        if _contains_whole_term(md_second, term):
+        if _contains_whole_term(md_second, term, case_sensitive=is_short_acronym):
             return "glossary_cross_contamination"
 
     # 3. Дублирование текста одного раздела в другом.
@@ -386,6 +464,27 @@ def _detect_cross_contamination(
     md_ng_b = _word_ngrams(words_md_second, 5)
     if (exclusive_src_b & md_ng_a) or (exclusive_src_a & md_ng_b):
         return "speech_cross_contamination"
+
+    # 5. Перефразированный обмен темами между двумя разделами пары.
+    stems_src_a = _content_stems(f"{first.title} {plain_first}")
+    stems_src_b = _content_stems(f"{second.title} {plain_second}")
+    excl_a = stems_src_a - stems_src_b
+    excl_b = stems_src_b - stems_src_a
+    if len(excl_a) >= 3 and len(excl_b) >= 3:
+        stems_md_a = _content_stems(md_first)
+        stems_md_b = _content_stems(md_second)
+        a_own = len(stems_md_a & excl_a)
+        a_cross = len(stems_md_a & excl_b)
+        b_own = len(stems_md_b & excl_b)
+        b_cross = len(stems_md_b & excl_a)
+        if (
+            a_cross >= 2
+            and b_cross >= 2
+            and a_cross > a_own
+            and b_cross > b_own
+            and (a_cross + b_cross) >= (a_own + b_own) + 3
+        ):
+            return "swapped_section_content"
 
     return None
 

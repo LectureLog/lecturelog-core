@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel, Field, ValidationError
 
 from lecturelog.domain.durable_inputs import StoredArtifactRef, safe_input_filename
+from lecturelog.domain.render_routing import detect_unclosed_markdown_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -640,31 +641,10 @@ def validate_rendered_section_content(content: Any) -> str:
     if not _SLIDE_MARKER_RE.sub("", cleaned).strip():
         raise ValueError("раздел содержит только маркеры слайдов без текста")
 
-    fence_char: str | None = None
-    fence_len = 0
-    in_display_math = False
-    for raw_line in cleaned.splitlines():
-        stripped = raw_line.lstrip()
-        if fence_char is None:
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                ch = stripped[0]
-                run_len = len(stripped) - len(stripped.lstrip(ch))
-                fence_char = ch
-                fence_len = run_len
-                continue
-            if stripped.strip() == "$$":
-                in_display_math = not in_display_math
-        else:
-            if (
-                stripped.startswith(fence_char * fence_len)
-                and stripped.strip(fence_char).strip() == ""
-            ):
-                fence_char = None
-                fence_len = 0
-
-    if fence_char is not None:
+    unclosed_code_fence, unclosed_math_block = detect_unclosed_markdown_blocks(cleaned)
+    if unclosed_code_fence:
         raise ValueError("обрывок раздела: незакрытый блок кода")
-    if in_display_math:
+    if unclosed_math_block:
         raise ValueError("обрывок раздела: незакрытый блок формул")
     return cleaned
 

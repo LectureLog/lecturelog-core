@@ -10,7 +10,9 @@ from lecturelog.infrastructure.structurize.unified_plan import (
     DEFAULT_MAX_SECTION_DURATION_S,
     UnifiedPlanFatalError,
     build_section_timeline_from_cue_ranges,
+    infer_topic_cue_bounds,
     parse_and_validate_unified_plan,
+    snap_repaired_topic_sections_to_cues,
 )
 
 
@@ -458,3 +460,119 @@ async def test_unified_plan_resume_from_topics_plan_preserves_neighbor_bounds_on
     assert res_sections[1][0]["end"] == "00:00:40,000"
     assert res_sections[2][0]["start"] == "00:00:40,000"
     assert res_sections[2][0]["end"] == "00:01:00,000"
+
+
+def test_overlapping_cues_preserve_tail_in_topics_sections_and_partial_sections() -> None:
+    # Реплика 1 перекрывается с репликой 2 (12с > 10с), реплика 2 с репликой 3 (24с > 20с)
+    cues = (
+        TranscriptBlock(1, 0.0, 12.0, "Реплика 1 с длинным хвостом"),
+        TranscriptBlock(2, 10.0, 24.0, "Реплика 2 с хвостом"),
+        TranscriptBlock(3, 20.0, 35.0, "Реплика 3"),
+        TranscriptBlock(4, 35.0, 45.0, "Реплика 4"),
+    )
+    raw_valid = [
+        {
+            "title": "Первая тема",
+            "sections": [
+                {"title": "Первый раздел", "start_cue": 1},
+                {"title": "Второй раздел", "start_cue": 2},
+            ],
+        },
+        {
+            "title": "Вторая тема",
+            "sections": [
+                {"title": "Третий раздел", "start_cue": 3},
+            ],
+        },
+    ]
+
+    result = parse_and_validate_unified_plan(raw_valid, cues)
+    assert result.defective_topics == {}
+    # Конец темы 0 и её разделов не обрезан по start_s следующей реплики (10с / 20с)
+    assert result.topics_data[0]["end"] == "00:00:24,000"
+    assert result.topics_sections[0][0]["end"] == "00:00:12,000"
+    assert result.topics_sections[0][1]["end"] == "00:00:24,000"
+    assert result.topics_sections[1][0]["start"] == "00:00:20,000"
+    assert result.topics_sections[1][0]["end"] == "00:00:45,000"
+
+    # Проверка build_section_timeline_from_cue_ranges напрямую
+    built_sections, _ = build_section_timeline_from_cue_ranges(
+        [[{"title": "А"}, {"title": "Б"}], [{"title": "В"}]],
+        [[(1, 1), (2, 2)], [(3, 4)]],
+        cues,
+    )
+    assert built_sections[0][0]["end"] == "00:00:12,000"
+    assert built_sections[0][1]["end"] == "00:00:24,000"
+
+    # Проверка ветки partial_sections (тема 1 дефектна, тема 0 валидна)
+    raw_partial = [
+        {
+            "title": "Первая тема",
+            "sections": [
+                {"title": "Первый раздел", "start_cue": 1},
+                {"title": "Второй раздел", "start_cue": 2},
+            ],
+        },
+        {
+            "title": "Вторая тема",
+            "start_cue": 3,
+            "sections": [{"title": "English Title", "start_cue": 3}],
+        },
+    ]
+    partial_result = parse_and_validate_unified_plan(raw_partial, cues)
+    assert set(partial_result.defective_topics.keys()) == {1}
+    assert partial_result.topics_sections[0] is not None
+    assert partial_result.topics_sections[0][0]["end"] == "00:00:12,000"
+    assert partial_result.topics_sections[0][1]["end"] == "00:00:24,000"
+
+
+def test_overlapping_cues_infer_and_snap_without_drift_and_same_start_s() -> None:
+    # Реплики 1..4 с перекрытиями, реплики 4 и 5 с одинаковым start_s=30.0
+    cues = (
+        TranscriptBlock(1, 0.0, 15.0, "Реплика 1"),
+        TranscriptBlock(2, 10.0, 25.0, "Реплика 2"),
+        TranscriptBlock(3, 20.0, 35.0, "Реплика 3"),
+        TranscriptBlock(4, 30.0, 34.0, "Реплика 4"),
+        TranscriptBlock(5, 30.0, 40.0, "Реплика 5"),
+        TranscriptBlock(6, 40.0, 50.0, "Реплика 6"),
+    )
+    topics_data = [
+        {"title": "Тема 1", "start": "00:00:00,000", "end": "00:00:15,000"},
+        {"title": "Тема 2", "start": "00:00:10,000", "end": "00:00:25,000"},
+        {"title": "Тема 3", "start": "00:00:20,000", "end": "00:00:50,000"},
+    ]
+    # Точное попадание в start_s=10.0 и 20.0 не должно дрейфовать в предыдущую реплику
+    bounds = infer_topic_cue_bounds(topics_data, cues)
+    assert bounds == [(1, 1), (2, 2), (3, 6)]
+
+    # snap_repaired_topic_sections_to_cues:
+    # - точное попадание в 30.0 для двух секций на репликах 4 и 5 с одинаковым start_s=30.0
+    repaired = [
+        {"title": "Раздел А", "start": "00:00:20,000", "end": "00:00:35,000"},
+        {"title": "Раздел Б", "start": "00:00:30,000", "end": "00:00:34,000"},
+        {"title": "Раздел В", "start": "00:00:30,000", "end": "00:00:50,000"},
+    ]
+    kept, ranges = snap_repaired_topic_sections_to_cues(
+        repaired,
+        topic_first_cue=3,
+        topic_last_cue=6,
+        ordered_cues=cues,
+        fallback_title="Тема 3",
+    )
+    assert [s["title"] for s in kept] == ["Раздел А", "Раздел Б", "Раздел В"]
+    assert ranges == [(3, 3), (4, 4), (5, 6)]
+
+
+def test_infer_topic_cue_bounds_legacy_mid_cue_checkpoint_compatibility() -> None:
+    # Старый чекпоинт с границей, попавшей не в точный start_s, а в середину предыдущей реплики
+    cues = (
+        TranscriptBlock(1, 0.0, 10.0, "Реплика 1"),
+        TranscriptBlock(2, 10.0, 20.0, "Реплика 2"),
+        TranscriptBlock(3, 20.0, 30.0, "Реплика 3"),
+    )
+    topics_data = [
+        {"title": "Тема 1", "start": "00:00:00,000", "end": "00:00:12,000"},
+        {"title": "Тема 2", "start": "00:00:12,000", "end": "00:00:30,000"},
+    ]
+    bounds = infer_topic_cue_bounds(topics_data, cues)
+    assert bounds == [(1, 1), (2, 3)]

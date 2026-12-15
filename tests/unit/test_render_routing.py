@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import pytest
 
+from lecturelog.domain.checkpoints import validate_rendered_section_content
 from lecturelog.domain.render_routing import (
     assess_section_complexity,
+    detect_unclosed_markdown_blocks,
     evaluate_rendered_section_quality,
+    extract_glossary_entries,
     extract_plain_speech_text,
     select_section_render_route,
 )
@@ -223,3 +226,65 @@ def test_quality_validation_registers_suspicious_compression():
     report = evaluate_rendered_section_quality(tiny_summary, source_fragment=source)
     assert "suspicious_compression" in report.signals
     assert report.needs_escalation is True
+
+
+def test_extract_glossary_entries_keeps_trailing_dot_terms_and_ignores_instructions():
+    block_with_dots = (
+        "\n## Написания имён и терминов из презентации\n\n"
+        "Это справочник написаний, а не источник содержания.\n\n"
+        "Acme Inc., Codd et al., OpenAI\n"
+    )
+    assert extract_glossary_entries(block_with_dots) == ["Acme Inc.", "Codd et al.", "OpenAI"]
+
+    block_single_dot = "## Написания имён и терминов из презентации\n\nCodd et al.\n"
+    assert extract_glossary_entries(block_single_dot) == ["Codd et al."]
+
+    # Заголовок, «Справочник.», маркер инструкции или длинная инструкция с двоеточием -> []
+    assert extract_glossary_entries("## Написания имён и терминов из презентации\n") == []
+    assert extract_glossary_entries("## Написания\n\nСправочник.\n") == []
+    assert (
+        extract_glossary_entries("Это справочник написаний, а не источник содержания конспекта.")
+        == []
+    )
+    assert (
+        extract_glossary_entries(
+            "Важно: используй эти термины только если лектор явно произносит их в речи раздела."
+        )
+        == []
+    )
+
+
+def test_unclosed_single_line_display_math_rejected_in_quality_and_checkpoints():
+    broken = "Выводим соотношение энергии:\n$$ E = mc^2 + p^2"
+    unclosed_code, unclosed_math = detect_unclosed_markdown_blocks(broken)
+    assert unclosed_code is False
+    assert unclosed_math is True
+
+    report = evaluate_rendered_section_quality(broken, source_fragment="Энергия и импульс.")
+    assert report.passed is False
+    assert "unclosed_math_block" in report.hard_defects
+
+    with pytest.raises(ValueError, match="незакрытый блок формул"):
+        validate_rendered_section_content(broken)
+
+
+@pytest.mark.parametrize(
+    "valid_markdown",
+    [
+        "Однострочная формула: $$ E = mc^2 $$ — закон эквивалентности.",
+        "Многострочная формула:\n$$\nE = mc^2\n$$\nПояснение.",
+        "Блок кода с двойными долларами:\n```bash\necho $$\n```\nПосле блока.",
+        "Инлайн-код с маркером `$$` не считается формулой.",
+        r"Экранированные маркеры \$$ и \$\$ в обычном тексте.",
+        "Стоимость составляет $5, а переменная $x$ положительна.",
+    ],
+)
+def test_valid_markdown_with_math_and_dollars_passes_quality_and_checkpoints(valid_markdown):
+    unclosed_code, unclosed_math = detect_unclosed_markdown_blocks(valid_markdown)
+    assert unclosed_code is False
+    assert unclosed_math is False
+
+    report = evaluate_rendered_section_quality(valid_markdown, source_fragment="Текст раздела.")
+    assert "unclosed_math_block" not in report.hard_defects
+    assert "unclosed_code_fence" not in report.hard_defects
+    assert validate_rendered_section_content(valid_markdown) == valid_markdown

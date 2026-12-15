@@ -93,11 +93,12 @@ def build_section_timeline_from_cue_ranges(
     for pos, (topic_idx, sec, (first_cue, last_cue)) in enumerate(flat_entries):
         covered = ordered_cues[first_cue - 1 : last_cue]
         start_s = covered[0].start_s
+        covered_end_s = max(cue.end_s for cue in covered)
         if pos + 1 < len(flat_entries):
             next_first_cue = flat_entries[pos + 1][2][0]
-            end_s = ordered_cues[next_first_cue - 1].start_s
+            end_s = max(covered_end_s, ordered_cues[next_first_cue - 1].start_s)
         else:
-            end_s = max(cue.end_s for cue in covered)
+            end_s = covered_end_s
         # Инвариант нарезки медиа и v2: конец строго позже начала после усечения до секунд
         # и концы строго возрастают.
         end_s = max(end_s, float(int(start_s) + 1), previous_end + 0.001)
@@ -130,6 +131,12 @@ def infer_topic_cue_bounds(
 
     def _global_boundary(seconds: float) -> int:
         k = bisect_left(starts, seconds)
+        if k < n_cues and abs(starts[k] - seconds) <= 0.001:
+            if k > 0 and abs(starts[k - 1] - seconds) < abs(starts[k] - seconds):
+                return k - 1
+            return k
+        if k > 0 and abs(starts[k - 1] - seconds) <= 0.001:
+            return k - 1
         if (
             k > 0
             and ordered_cues[k - 1].end_s > seconds
@@ -187,6 +194,12 @@ def snap_repaired_topic_sections_to_cues(
 
     def _local_boundary(seconds: float) -> int:
         k = bisect_left(starts, seconds)
+        if k < len(starts) and abs(starts[k] - seconds) <= 0.001:
+            if k > 0 and abs(starts[k - 1] - seconds) < abs(starts[k] - seconds):
+                return k - 1
+            return k
+        if k > 0 and abs(starts[k - 1] - seconds) <= 0.001:
+            return k - 1
         if (
             k > 0
             and topic_cues[k - 1].end_s > seconds
@@ -197,8 +210,18 @@ def snap_repaired_topic_sections_to_cues(
 
     firsts: list[int] = []
     for sec in ordered:
-        idx = _local_boundary(parse_srt_time(str(sec["start"])))
-        firsts.append(max(idx, firsts[-1]) if firsts else 0)
+        start_s = parse_srt_time(str(sec["start"]))
+        idx = _local_boundary(start_s)
+        if not firsts:
+            firsts.append(0)
+        elif (
+            idx <= firsts[-1]
+            and firsts[-1] + 1 < len(starts)
+            and abs(starts[firsts[-1] + 1] - start_s) <= 0.001
+        ):
+            firsts.append(firsts[-1] + 1)
+        else:
+            firsts.append(max(idx, firsts[-1]))
 
     edges = [*firsts[1:], len(topic_cues)]
     kept_sections: list[dict[str, str]] = []
@@ -351,11 +374,12 @@ def parse_and_validate_unified_plan(
     ):
         covered = ordered_cues[first_cue - 1 : last_cue]
         start_s = covered[0].start_s
+        covered_end_s = max(cue.end_s for cue in covered)
         if idx + 1 < topic_count:
             next_first_cue = topic_cue_bounds[idx + 1][0]
-            end_s = ordered_cues[next_first_cue - 1].start_s
+            end_s = max(covered_end_s, ordered_cues[next_first_cue - 1].start_s)
         else:
-            end_s = max(cue.end_s for cue in covered)
+            end_s = covered_end_s
         end_s = max(end_s, float(int(start_s) + 1), prev_topic_end + 0.001)
         prev_topic_end = end_s
         topics_data.append(
@@ -429,12 +453,13 @@ def parse_and_validate_unified_plan(
         for s_pos, (sec, (first_cue, last_cue)) in enumerate(zip(secs, ranges, strict=True)):
             covered = ordered_cues[first_cue - 1 : last_cue]
             start_s = covered[0].start_s
+            covered_end_s = max(cue.end_s for cue in covered)
             if s_pos + 1 < len(ranges):
-                end_s = ordered_cues[ranges[s_pos + 1][0] - 1].start_s
+                end_s = max(covered_end_s, ordered_cues[ranges[s_pos + 1][0] - 1].start_s)
             elif topic_end_next_cue is not None:
-                end_s = ordered_cues[topic_end_next_cue - 1].start_s
+                end_s = max(covered_end_s, ordered_cues[topic_end_next_cue - 1].start_s)
             else:
-                end_s = max(cue.end_s for cue in covered)
+                end_s = covered_end_s
             end_s = max(end_s, float(int(start_s) + 1), prev_end + 0.001)
             prev_end = end_s
             built_topic_secs.append(

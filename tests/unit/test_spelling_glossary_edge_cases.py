@@ -583,3 +583,12 @@ async def test_настоящее_выравнивание_не_отдаёт_и�
     assert "Fortran" in prompts["Фортран"] and "Dijkstra" in prompts["Фортран"]
     assert "Fortran" not in prompts["Деревья"] and "Dijkstra" not in prompts["Деревья"]
     assert "Knuth" in prompts["Деревья"]
+
+
+def test_сосед_привязанный_к_другому_разделу_не_попадает_в_справочник_текущего():
+    catalog = _catalog({1: ("Alpha",), 2: ("Beta",), 3: ("Gamma",), 4: ("Delta",)})
+    # Слайд 2 привязан к разделу 0, слайд 3 привязан к разделу 1; слайды 1 и 4 свободны.
+    result = _section_spelling_slides((_bound(2, 0), _bound(3, 1)), catalog)
+
+    # Свободные соседи (±1) попадают, а сосед, привязанный к другому разделу — нет!
+    assert result == {0: [1, 2], 1: [3, 4]}

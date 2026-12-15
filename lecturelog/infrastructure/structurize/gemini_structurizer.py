@@ -393,19 +393,33 @@ def _section_spelling_slides(
     Справочник со всей колоды подставлял в раздел имена с чужих слайдов
     («Уолли» вместо Alice, «JetBrains» вместо ЯДРО). Поэтому раздел получает
     только слайды, привязанные к нему по выравниванию (и inline, и галерея
-    раздела — у обоих задан раздел), плюс соседние по номеру страницы (±1):
-    слайд с искажённым ASR термином часто не привязывается сам, но лектор
-    обычно показывает его рядом с привязанным. Раздел без привязанных слайдов
-    получает пустой справочник.
+    раздела — у обоих задан раздел), плюс соседние по номеру страницы (±1),
+    если соседний слайд не привязан к другому разделу: слайд с искажённым ASR
+    термином часто не привязывается сам, но лектор обычно показывает его рядом
+    с привязанным. Раздел без привязанных слайдов получает пустой справочник.
     """
+    assigned_sections_by_slide: dict[int, set[int]] = {}
+    for assignment in assignments:
+        if assignment.global_section_id is None:
+            continue
+        assigned_sections_by_slide.setdefault(assignment.slide_num, set()).add(
+            assignment.global_section_id
+        )
+
     bound: dict[int, set[int]] = {}
     for assignment in assignments:
         if assignment.global_section_id is None:
             continue
-        pages = bound.setdefault(assignment.global_section_id, set())
-        for num in (assignment.slide_num - 1, assignment.slide_num, assignment.slide_num + 1):
-            if num in catalog:
-                pages.add(num)
+        section_id = assignment.global_section_id
+        pages = bound.setdefault(section_id, set())
+        if assignment.slide_num in catalog:
+            pages.add(assignment.slide_num)
+        for neighbor in (assignment.slide_num - 1, assignment.slide_num + 1):
+            if neighbor not in catalog:
+                continue
+            owners = assigned_sections_by_slide.get(neighbor)
+            if not owners or owners == {section_id}:
+                pages.add(neighbor)
     return {section_id: sorted(pages) for section_id, pages in bound.items()}
 
 
@@ -1644,6 +1658,47 @@ class GeminiStructurizer(Structurizer):
             if checkpoints is not None
             else None
         )
+
+        # Если единый план ранее откатился в двухэтапный plan_v1 (или уже сохранён
+        # совместимый двухэтапный план с тем же SRT, представлением, моделями и effort),
+        # на resume переиспользуем его вместо повторного unified_plan и инвалидации секций.
+        if loaded_unified_topics is None and checkpoints is not None:
+            split_topics_template = self._read_prompt(split_topics_prompt_file)
+            two_stage_topics_fp = compute_topics_plan_fingerprint(
+                srt_sha256=srt_sha256,
+                cue_count=cue_count,
+                compact_transcript=self._compact_transcript,
+                representation_version=representation.version,
+                prompt_file=split_topics_prompt_file,
+                prompt_sha256=sha256_text(split_topics_template),
+                effort=self._effort_split,
+                models=self._split_models,
+                quality_policy_version=self._quality_policy_version,
+            )
+            loaded_fallback_topics = await checkpoints.load_topics_plan(
+                fingerprint=two_stage_topics_fp,
+                srt_sha256=srt_sha256,
+                allowed_models=self._split_models,
+            )
+            if loaded_fallback_topics is not None:
+                logger.info(
+                    "Найден совместимый чекпоинт двухэтапного плана (plan_id=%s): "
+                    "продолжаем с него без повторного вызова unified_plan",
+                    loaded_fallback_topics.plan_id,
+                )
+                return await self._plan_two_stage(
+                    srt_content=srt_content,
+                    ordered_cues=ordered_cues,
+                    cue_count=cue_count,
+                    srt_sha256=srt_sha256,
+                    representation=representation,
+                    split_topics_prompt_file=split_topics_prompt_file,
+                    subsplit_prompt_file=subsplit_prompt_file,
+                    on_progress=on_progress,
+                    on_usage=on_usage,
+                    checkpoints=checkpoints,
+                    budget_task_id=budget_task_id,
+                )
 
         split_section_prompt = self._read_prompt(subsplit_prompt_file)
         subsplit_prompt_sha256 = sha256_text(split_section_prompt)
@@ -3244,42 +3299,83 @@ class GeminiStructurizer(Structurizer):
                             attempts_used=pair_prior,
                             indeterminate=True,
                         )
+                _terminal_pair_call_outcomes = frozenset(
+                    {
+                        "quota_blocked",
+                        "rpd_zero_limit",
+                        "auth_error",
+                        "tpm_oversized",
+                        "deadline_expired",
+                        "all_models_blocked",
+                        "unknown_probes_exhausted",
+                        "budget_exhausted",
+                        "cancelled",
+                    }
+                )
                 try:
-                    raw_response = await self._gemini.call(
-                        prompt=pair_prompt,
-                        models=primary_models,
-                        response_schema=PAIRED_RENDER_RESPONSE_SCHEMA,
-                        response_schema_name="paired_section_render",
-                        on_usage=effective_on_usage,
-                        effort=primary_effort,
-                    )
-                except LlmCallError as exc:
-                    if (
-                        exc.outcome in _splittable_call_outcomes
-                        and exc.attempts_used < max_attempts_budget
-                    ):
-                        op.reject(exc.outcome or "pair_truncated")
-                        split_after_call_error = max(exc.attempts_used, pair_prior + 1)
-                    else:
-                        if exc.indeterminate and checkpoints is not None:
-                            delta = max(1, exc.attempts_used - pair_prior)
-                            err_model = (
-                                captured_model
-                                or op.current_model
-                                or (primary_models[0] if primary_models else None)
+                    # Ограничиваем каждый вызов пары +1 попыткой, чтобы обрыв длины
+                    # (finish_reason=length / truncated_response / recitation / empty_content)
+                    # немедленно переводил пару в одиночные запросы до исчерпания retry-бюджета,
+                    # не отменяя при этом повторы пары на транзиентных 503/429.
+                    while True:
+                        attempts_before = op.attempts_used
+                        step_cap = attempts_before + 1
+                        op.max_attempts = step_cap
+                        try:
+                            raw_response = await self._gemini.call(
+                                prompt=pair_prompt,
+                                models=primary_models,
+                                response_schema=PAIRED_RENDER_RESPONSE_SCHEMA,
+                                response_schema_name="paired_section_render",
+                                on_usage=effective_on_usage,
+                                effort=primary_effort,
+                                retries=step_cap,
                             )
-                            for gidx_err in (gidx_a, gidx_b):
-                                with contextlib.suppress(Exception):
-                                    await checkpoints.record_indeterminate_unit(
-                                        stage="render",
-                                        work_unit=f"section:{gidx_err}",
-                                        reason=exc.outcome or "llm_indeterminate",
-                                        attempts_delta=delta,
-                                        model=err_model,
-                                        effort=op.effort or primary_effort,
-                                    )
-                        raise
-                else:
+                            break
+                        except LlmCallError as exc:
+                            actual_attempts = max(op.attempts_used, exc.attempts_used)
+                            op.attempts_used = actual_attempts
+                            if (
+                                exc.outcome in _splittable_call_outcomes
+                                and actual_attempts < max_attempts_budget
+                            ):
+                                op.reject(exc.outcome or "pair_truncated")
+                                split_after_call_error = max(actual_attempts, pair_prior + 1)
+                                break
+                            remaining_s = op.remaining_seconds()
+                            can_retry_pair = (
+                                exc.outcome not in _splittable_call_outcomes
+                                and exc.outcome not in _terminal_pair_call_outcomes
+                                and not exc.rpd_deferrable
+                                and actual_attempts > attempts_before
+                                and actual_attempts < max_attempts_budget
+                                and (remaining_s is None or remaining_s > 0)
+                            )
+                            if can_retry_pair:
+                                continue
+                            if exc.indeterminate and checkpoints is not None:
+                                delta = max(1, actual_attempts - pair_prior)
+                                err_model = (
+                                    captured_model
+                                    or op.current_model
+                                    or (primary_models[0] if primary_models else None)
+                                )
+                                for gidx_err in (gidx_a, gidx_b):
+                                    with contextlib.suppress(Exception):
+                                        await checkpoints.record_indeterminate_unit(
+                                            stage="render",
+                                            work_unit=f"section:{gidx_err}",
+                                            reason=exc.outcome or "llm_indeterminate",
+                                            attempts_delta=delta,
+                                            model=err_model,
+                                            effort=op.effort or primary_effort,
+                                        )
+                            raise
+                finally:
+                    op.max_attempts = max_attempts_budget
+
+                if split_after_call_error is None:
+                    assert raw_response is not None
                     pair_attempts_used = max(op.attempts_used, pair_prior + 1)
                     actual_model = (
                         captured_model

@@ -745,3 +745,214 @@ async def test_paired_render_duplicate_ids_splits_once_within_budget_and_never_r
     with pytest.raises(LlmOutputError):
         await s_b.structurize(srt_path, tmp_path / "out_b")
     assert calls_b == ["plan", "pair"]
+
+
+def _chat_length_truncated(
+    content: str = '{"sections": [{"section_id": "sec_0", "markdown": "Обрывок',
+    *,
+    model: str = "google/gemini-3.6-flash",
+) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "gen-length",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "length",
+                    "native_finish_reason": "MAX_TOKENS",
+                }
+            ],
+            "usage": {"prompt_tokens": 180, "completion_tokens": 200, "total_tokens": 380},
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_paired_render_length_limit_splits_immediately_and_transient_503_retries_pair(
+    tmp_path: Path,
+) -> None:
+    srt_path = tmp_path / "lecture_split.srt"
+    srt_path.write_text(_build_synthetic_srt(2), encoding="utf-8")
+
+    plan_json = json.dumps(
+        [
+            {
+                "title": "Тема",
+                "sections": [
+                    {"title": "Первый", "start_cue": 1},
+                    {"title": "Второй", "start_cue": 2},
+                ],
+            }
+        ],
+        ensure_ascii=False,
+    )
+
+    # ── Кейс 1: 1 модель + max_attempts_required=3 -> 1 парный с MAX_TOKENS -> сразу 2 одиночных
+    calls_1: list[str] = []
+
+    def handler_1(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        prompt = str(body["messages"][0]["content"])
+        if "start_cue" in prompt:
+            calls_1.append("plan")
+            return _chat_ok(plan_json, model=model)
+        if _is_paired_render_request(body):
+            calls_1.append("pair_length")
+            return _chat_length_truncated(model=model)
+        calls_1.append("single")
+        return _chat_ok("Полный одиночный конспект раздела.", model=model)
+
+    s_1 = GeminiStructurizer(
+        gemini_client=_make_llm(handler_1, RouterTelemetryRegistry(), max_attempts_required=3),
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=Path("prompts"),
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        unified_plan=True,
+        paired_render=True,
+    )
+    res_1 = await s_1.structurize(srt_path, tmp_path / "out_1")
+    assert calls_1 == ["plan", "pair_length", "single", "single"]
+    assert all(s.content == "Полный одиночный конспект раздела." for s in res_1.topics[0].sections)
+
+    # ── Кейс 2: 2 модели + max_attempts_required=2 -> 1 парный с MAX_TOKENS -> сразу 2 одиночных
+    calls_2: list[str] = []
+
+    def handler_2(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        prompt = str(body["messages"][0]["content"])
+        if "start_cue" in prompt:
+            calls_2.append("plan")
+            return _chat_ok(plan_json, model=model)
+        if _is_paired_render_request(body):
+            calls_2.append(f"pair_length:{model}")
+            return _chat_length_truncated(model=model)
+        calls_2.append("single")
+        return _chat_ok("Одиночный конспект на двух моделях.", model=model)
+
+    s_2 = GeminiStructurizer(
+        gemini_client=_make_llm(handler_2, RouterTelemetryRegistry(), max_attempts_required=2),
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash", "google/gemini-3.8-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=Path("prompts"),
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        unified_plan=True,
+        paired_render=True,
+    )
+    res_2 = await s_2.structurize(srt_path, tmp_path / "out_2")
+    assert len(calls_2) == 4
+    assert calls_2[0] == "plan"
+    assert calls_2[1].startswith("pair_length:")
+    assert calls_2[2:] == ["single", "single"]
+    assert all(s.content == "Одиночный конспект на двух моделях." for s in res_2.topics[0].sections)
+
+    # ── Кейс 3: бюджет=1 -> 1 парный с MAX_TOKENS -> ошибка без одиночных сверх бюджета
+    calls_3: list[str] = []
+
+    def handler_3(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        prompt = str(body["messages"][0]["content"])
+        if "start_cue" in prompt:
+            calls_3.append("plan")
+            return _chat_ok(plan_json, model=model)
+        if _is_paired_render_request(body):
+            calls_3.append("pair_length")
+            return _chat_length_truncated(model=model)
+        calls_3.append("unexpected_single")
+        return _chat_ok("Не должен вызываться.", model=model)
+
+    s_3 = GeminiStructurizer(
+        gemini_client=_make_llm(handler_3, RouterTelemetryRegistry(), max_attempts_required=1),
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=Path("prompts"),
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        unified_plan=True,
+        paired_render=True,
+    )
+    with pytest.raises(LlmCallError):
+        await s_3.structurize(srt_path, tmp_path / "out_3")
+    assert calls_3 == ["plan", "pair_length"]
+
+    # ── Кейс 4: транзиентный 503 на паре -> ретраит пару (без дробления) и успешно завершает
+    calls_4: list[str] = []
+    pair_attempts_4 = 0
+
+    def handler_4(request: httpx.Request) -> httpx.Response:
+        nonlocal pair_attempts_4
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        prompt = str(body["messages"][0]["content"])
+        if "start_cue" in prompt:
+            calls_4.append("plan")
+            return _chat_ok(plan_json, model=model)
+        if _is_paired_render_request(body):
+            pair_attempts_4 += 1
+            if pair_attempts_4 == 1:
+                calls_4.append("pair_503")
+                return httpx.Response(
+                    503, json={"error": {"code": 503, "message": "Service overloaded"}}
+                )
+            calls_4.append("pair_ok")
+            return _chat_ok(
+                json.dumps(
+                    {
+                        "sections": [
+                            {
+                                "section_id": "sec_0",
+                                "markdown": "Конспект первого раздела после ретрая пары.",
+                            },
+                            {
+                                "section_id": "sec_1",
+                                "markdown": "Конспект второго раздела после ретрая пары.",
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                model=model,
+            )
+        calls_4.append("unexpected_single")
+        return _chat_ok("Не должен вызываться.", model=model)
+
+    s_4 = GeminiStructurizer(
+        gemini_client=_make_llm(handler_4, RouterTelemetryRegistry(), max_attempts_required=3),
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=Path("prompts"),
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        unified_plan=True,
+        paired_render=True,
+    )
+    res_4 = await s_4.structurize(srt_path, tmp_path / "out_4")
+    assert calls_4 == ["plan", "pair_503", "pair_ok"]
+    assert res_4.topics[0].sections[0].content == "Конспект первого раздела после ретрая пары."
+    assert res_4.topics[0].sections[1].content == "Конспект второго раздела после ретрая пары."

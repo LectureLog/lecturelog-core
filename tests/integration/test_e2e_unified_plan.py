@@ -1039,3 +1039,194 @@ async def test_unified_plan_consistent_with_document_slide_alignment_v2(tmp_path
     for placement in res.slide_placements:
         if placement.global_section_id is not None:
             assert 0 <= placement.global_section_id < len(flat)
+
+
+@pytest.mark.asyncio
+async def test_resume_after_unified_plan_fallback_to_plan_v1_reuses_plan_and_rendered_sections(
+    tmp_path: Path,
+) -> None:
+    telemetry = RouterTelemetryRegistry()
+    repo = _InMemoryRepo()
+    storage = FakeStorage(public=False)
+    task = Task(task_id="task-uni-fallback-resume", source_kind="audio")
+    await repo.create(task)
+    srt_path = tmp_path / "lecture.srt"
+    srt_path.write_text(_LECTURE_SRT, encoding="utf-8")
+
+    # ── Прогон 1: unified_plan=True -> fallback в plan_v1 -> sec_0 готов -> сбой на sec_1
+    run1_calls: list[str] = []
+    render_attempt = 0
+
+    def handler_run1(request: httpx.Request) -> httpx.Response:
+        nonlocal render_attempt
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = str(body["messages"][0]["content"])
+        model = body["model"]
+        if "start_cue" in prompt:
+            run1_calls.append("unified_plan")
+            return _chat_ok("{broken unified json", model=model)
+        if "КРУПНОЙ темы" in prompt:
+            run1_calls.append("split_topics")
+            return _chat_ok(
+                json.dumps(
+                    [{"title": "Сети и транспорт", "start": "00:00:00", "end": "00:09:00"}],
+                    ensure_ascii=False,
+                ),
+                model=model,
+            )
+        if "разбей его на смысловые разделы" in prompt:
+            run1_calls.append("subsplit")
+            return _chat_ok(
+                json.dumps(
+                    [
+                        {"title": "Сетевые основы", "start": "00:00:00", "end": "00:04:30"},
+                        {"title": "Протоколы TCP и UDP", "start": "00:04:30", "end": "00:09:00"},
+                    ],
+                    ensure_ascii=False,
+                ),
+                model=model,
+            )
+        render_attempt += 1
+        if render_attempt == 1:
+            run1_calls.append("render_sec0")
+            return _chat_ok("Готовый конспект первого раздела из прогона 1.", model=model)
+        run1_calls.append("render_sec1_fail")
+        return httpx.Response(503, json={"error": {"message": "service unavailable"}})
+
+    cp1 = TaskCheckpointSession(
+        task=task,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "w1",
+        usage_accumulator=UsageAccumulator(),
+    )
+    s1 = GeminiStructurizer(
+        gemini_client=_make_llm(handler_run1, telemetry, max_attempts_required=1),
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=Path("prompts"),
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        unified_plan=True,
+    )
+    with pytest.raises(LlmCallError):
+        await s1.structurize(srt_path, tmp_path / "out1", checkpoints=cp1)
+
+    assert run1_calls == [
+        "unified_plan",
+        "split_topics",
+        "subsplit",
+        "render_sec0",
+        "render_sec1_fail",
+    ]
+    assert cp1.state.topics_plan is not None
+    assert cp1.state.topics_plan.processing_version == "plan_v1"
+    saved_plan_id = cp1.state.topics_plan.plan_id
+    assert "0" in cp1.state.rendered_sections
+    assert "1" not in cp1.state.rendered_sections
+
+    # ── Прогон 2: resume с unified_plan=True -> переиспользует plan_v1 и sec_0
+    #    (0 unified_plan, 0 split_topics, 0 subsplit, 0 перерендеров sec_0; plan_id сохранён)
+    run2_calls: list[str] = []
+
+    def handler_run2(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = str(body["messages"][0]["content"])
+        model = body["model"]
+        if "start_cue" in prompt:
+            run2_calls.append("unexpected_unified_plan")
+            raise AssertionError("unified_plan не должен вызываться при валидном чекпоинте plan_v1")
+        if "КРУПНОЙ темы" in prompt or "разбей его на смысловые разделы" in prompt:
+            run2_calls.append("unexpected_two_stage")
+            raise AssertionError("Двухэтапное планирование не должно повторяться при resume")
+        assert "Протоколы TCP и UDP" in prompt
+        run2_calls.append("render_sec1")
+        return _chat_ok("Готовый конспект второго раздела после resume.", model=model)
+
+    cp2 = TaskCheckpointSession(
+        task=task,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "w2",
+        usage_accumulator=UsageAccumulator(),
+    )
+    s2 = GeminiStructurizer(
+        gemini_client=_make_llm(handler_run2, telemetry, max_attempts_required=1),
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=Path("prompts"),
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        unified_plan=True,
+    )
+    res2 = await s2.structurize(srt_path, tmp_path / "out2", checkpoints=cp2)
+
+    assert run2_calls == ["render_sec1"]
+    assert cp2.state.topics_plan is not None
+    assert cp2.state.topics_plan.plan_id == saved_plan_id
+    assert cp2.state.topics_plan.processing_version == "plan_v1"
+    assert res2.topics[0].sections[0].content == "Готовый конспект первого раздела из прогона 1."
+    assert res2.topics[0].sections[1].content == "Готовый конспект второго раздела после resume."
+
+    # ── Прогон 3: смена compact_transcript=True чисто инвалидирует plan_v1 и запускает unified_plan
+    run3_calls: list[str] = []
+
+    def handler_run3(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = str(body["messages"][0]["content"])
+        model = body["model"]
+        if "start_cue" in prompt:
+            run3_calls.append("unified_plan")
+            return _chat_ok(
+                json.dumps(
+                    [
+                        {
+                            "title": "Компактная тема",
+                            "sections": [
+                                {"title": "Компактный раздел 1", "start_cue": 1},
+                                {"title": "Компактный раздел 2", "start_cue": 4},
+                            ],
+                        }
+                    ],
+                    ensure_ascii=False,
+                ),
+                model=model,
+            )
+        run3_calls.append("render")
+        return _chat_ok("Компактный конспект раздела.", model=model)
+
+    cp3 = TaskCheckpointSession(
+        task=task,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "w3",
+        usage_accumulator=UsageAccumulator(),
+    )
+    s3 = GeminiStructurizer(
+        gemini_client=_make_llm(handler_run3, telemetry, max_attempts_required=1),
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=Path("prompts"),
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        compact_transcript=True,
+        unified_plan=True,
+    )
+    res3 = await s3.structurize(srt_path, tmp_path / "out3", checkpoints=cp3)
+
+    assert run3_calls == ["unified_plan", "render", "render"]
+    assert cp3.state.topics_plan is not None
+    assert cp3.state.topics_plan.processing_version == UNIFIED_PLAN_PROCESSING_VERSION
+    assert res3.topics[0].title == "Компактная тема"

@@ -108,7 +108,16 @@ def extract_plain_speech_text(fragment: str) -> str:
     return " ".join(lines)
 
 
-def _extract_glossary_entries(slide_context: str) -> list[str]:
+_GLOSSARY_INSTRUCTION_MARKERS = (
+    "справочник написаний",
+    "написания имён и терминов",
+    "ниже — имена",
+    "транскрипт получен распознаванием",
+    "не добавляй в конспект",
+)
+
+
+def extract_glossary_entries(slide_context: str) -> list[str]:
     """Извлечь имена и термины из локального справочника написаний раздела."""
     if not slide_context.strip():
         return []
@@ -117,9 +126,91 @@ def _extract_glossary_entries(slide_context: str) -> list[str]:
         return []
     # Последняя строка _slide_context_block содержит список терминов через запятую.
     candidates_line = non_empty[-1]
-    if candidates_line.startswith("#") or candidates_line.endswith("."):
+    if candidates_line.startswith("#"):
+        return []
+    lowered = candidates_line.lower()
+    if lowered == "справочник." or any(
+        marker in lowered for marker in _GLOSSARY_INSTRUCTION_MARKERS
+    ):
+        return []
+    # Полное пояснительное предложение с двоеточием и точкой в конце — инструкция, не термины.
+    if (
+        ":" in candidates_line
+        and candidates_line.endswith(".")
+        and len(candidates_line.split()) >= 8
+    ):
         return []
     return [item.strip() for item in candidates_line.split(",") if item.strip()]
+
+
+_extract_glossary_entries = extract_glossary_entries
+
+
+def _count_unescaped_display_math_delimiters(line: str) -> int:
+    """Подсчитать число неэкранированных маркеров `$$` вне инлайн-кода в одной строке."""
+    count = 0
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            run = 1
+            while i + run < n and line[i + run] == "`":
+                run += 1
+            # Ищем закрывающую последовательность ровно той же длины.
+            j = i + run
+            closed_at: int | None = None
+            while j < n:
+                if line[j] == "`":
+                    end_run = 1
+                    while j + end_run < n and line[j + end_run] == "`":
+                        end_run += 1
+                    if end_run == run:
+                        closed_at = j + end_run
+                        break
+                    j += end_run
+                else:
+                    j += 1
+            if closed_at is not None:
+                i = closed_at
+            else:
+                i += run
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "$":
+            count += 1
+            i += 2
+            continue
+        i += 1
+    return count
+
+
+def detect_unclosed_markdown_blocks(cleaned: str) -> tuple[bool, bool]:
+    """Проверить незакрытые fenced-блоки кода и блоки формул `$$` (многострочные и однострочные)."""
+    fence_char: str | None = None
+    fence_len = 0
+    in_display_math = False
+    for raw_line in cleaned.splitlines():
+        stripped = raw_line.lstrip()
+        if fence_char is None:
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                ch = stripped[0]
+                run_len = len(stripped) - len(stripped.lstrip(ch))
+                fence_char = ch
+                fence_len = run_len
+                continue
+            if _count_unescaped_display_math_delimiters(raw_line) % 2 == 1:
+                in_display_math = not in_display_math
+        else:
+            if (
+                stripped.startswith(fence_char * fence_len)
+                and stripped.strip(fence_char).strip() == ""
+            ):
+                fence_char = None
+                fence_len = 0
+    return fence_char is not None, in_display_math
 
 
 @dataclass(frozen=True)
@@ -346,31 +437,10 @@ def evaluate_rendered_section_quality(
         )
 
     # Проверка незакрытых блоков кода и формул
-    fence_char: str | None = None
-    fence_len = 0
-    in_display_math = False
-    for raw_line in cleaned.splitlines():
-        stripped = raw_line.lstrip()
-        if fence_char is None:
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                ch = stripped[0]
-                run_len = len(stripped) - len(stripped.lstrip(ch))
-                fence_char = ch
-                fence_len = run_len
-                continue
-            if stripped.strip() == "$$":
-                in_display_math = not in_display_math
-        else:
-            if (
-                stripped.startswith(fence_char * fence_len)
-                and stripped.strip(fence_char).strip() == ""
-            ):
-                fence_char = None
-                fence_len = 0
-
-    if fence_char is not None:
+    unclosed_code_fence, unclosed_math_block = detect_unclosed_markdown_blocks(cleaned)
+    if unclosed_code_fence:
         hard_defects.append("unclosed_code_fence")
-    if in_display_math:
+    if unclosed_math_block:
         hard_defects.append("unclosed_math_block")
     if _TRAILING_UNCLOSED_LINK_RE.search(cleaned):
         hard_defects.append("incomplete_markdown")
