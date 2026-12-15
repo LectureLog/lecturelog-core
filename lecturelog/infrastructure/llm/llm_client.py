@@ -410,14 +410,15 @@ class LlmClient:
                 raise RuntimeError(f"Пустой ответ от модели {model}")
 
             usage = getattr(resp, "usage", None)
-            prompt_tokens = getattr(usage, "prompt_tokens", 0)
-            completion_tokens = getattr(usage, "completion_tokens", 0)
-            op.record_response_with_usage(
-                model=model,
-                prompt_tokens=prompt_tokens,
-                output_tokens=completion_tokens,
-                fallback_sink=self._telemetry,
-            )
+            prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+            completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+            if usage is not None:
+                op.record_response_with_usage(
+                    model=model,
+                    prompt_tokens=prompt_tokens,
+                    output_tokens=completion_tokens,
+                    fallback_sink=self._telemetry,
+                )
             await _emit_usage(
                 on_usage,
                 {"model": model, "prompt": prompt_tokens, "output": completion_tokens},

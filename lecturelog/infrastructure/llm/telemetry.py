@@ -28,6 +28,7 @@ from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 import httpx
+import openai
 
 EventType = Literal[
     "operation_started",
@@ -164,7 +165,6 @@ class RouterTelemetryRegistry:
     def __init__(self, *, max_tasks: int = 1000) -> None:
         self._max_tasks = max_tasks
         self._events_by_task: dict[str | None, list[RouterAttemptEvent]] = {}
-        self._all_events: list[RouterAttemptEvent] = []
         self._http_attempts: Counter[tuple[str, str, str, str]] = Counter()
         self._logical_ops: Counter[tuple[str, str]] = Counter()
         self._responses_with_usage: Counter[tuple[str, str]] = Counter()
@@ -183,7 +183,6 @@ class RouterTelemetryRegistry:
             bucket = []
             self._events_by_task[event.task_id] = bucket
         bucket.append(event)
-        self._all_events.append(event)
 
         model = event.model or "unknown"
         if event.event_type == "router_http_attempt":
@@ -206,7 +205,7 @@ class RouterTelemetryRegistry:
         return tuple(self._events_by_task.get(task_id, ()))
 
     def all_events(self) -> tuple[RouterAttemptEvent, ...]:
-        return tuple(self._all_events)
+        return tuple(ev for bucket in self._events_by_task.values() for ev in bucket)
 
     def summary_for(self, task_id: str) -> TaskAttemptSummary:
         events = self._events_by_task.get(task_id, ())
@@ -433,7 +432,11 @@ class ActiveOperation:
         self.attempt_http_sends += 1
         if from_transport:
             self.transport_recorded_current = True
-        reason = "sdk_retry" if self.attempt_http_sends > 1 else self.next_route_change_reason
+        if self.attempt_http_sends > 1:
+            reason = "sdk_retry"
+        else:
+            reason = self.next_route_change_reason
+            self.next_route_change_reason = None
         resolved_model = _safe_token(model or self.current_model)
         self.current_model = resolved_model
         self.last_outcome = _safe_token(outcome)
@@ -730,7 +733,7 @@ class AttemptTrackingTransport(httpx.AsyncBaseTransport):
             http_status=response.status_code,
             outcome=_classify_http_status(response.status_code),
             duration_ms=duration_ms,
-            indeterminate=False,
+            indeterminate=(response.status_code == 504),
         )
         return response
 
@@ -812,12 +815,33 @@ def build_openrouter_http_client(
     wall_clock: Callable[[], float] | None = None,
     **client_kwargs: Any,
 ) -> httpx.AsyncClient:
-    """Собрать `httpx.AsyncClient` для `AsyncOpenAI` с учётом всех HTTP-попыток."""
-    inner = transport if transport is not None else httpx.AsyncHTTPTransport()
-    tracked = AttemptTrackingTransport(
-        inner,
+    """Собрать `DefaultAsyncHttpxClient` для `AsyncOpenAI` с учётом всех HTTP-попыток.
+
+    Сохраняет дефолты SDK (`follow_redirects=True`, `DEFAULT_CONNECTION_LIMITS` и
+    системные прокси из окружения при `transport=None`).
+    """
+    if transport is not None:
+        tracked = AttemptTrackingTransport(
+            transport,
+            telemetry=telemetry,
+            clock=clock,
+            wall_clock=wall_clock,
+        )
+        return openai.DefaultAsyncHttpxClient(transport=tracked, **client_kwargs)
+
+    client = openai.DefaultAsyncHttpxClient(**client_kwargs)
+    client._transport = AttemptTrackingTransport(
+        client._transport,
         telemetry=telemetry,
         clock=clock,
         wall_clock=wall_clock,
     )
-    return httpx.AsyncClient(transport=tracked, **client_kwargs)
+    for pattern, mounted in list(client._mounts.items()):
+        if mounted is not None:
+            client._mounts[pattern] = AttemptTrackingTransport(
+                mounted,
+                telemetry=telemetry,
+                clock=clock,
+                wall_clock=wall_clock,
+            )
+    return client
