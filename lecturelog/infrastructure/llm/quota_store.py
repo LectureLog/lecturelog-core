@@ -894,7 +894,9 @@ class InMemoryQuotaStore:
                 self._sync_daily_state_locked(state, current, day_key)
 
             active_block = self._active_block_locked(state, current)
-            if active_block is not None:
+            # Кратковременные cooldown (rpm/tpm/unknown/upstream_5xx) отрабатываются в acquire()
+            # и не должны ложно отклонять суточный резерв как rpd_exhausted.
+            if active_block is not None and active_block[1] == "rpd":
                 return TaskReservationDecision(
                     granted=False,
                     task_id=task_id,
@@ -1871,7 +1873,9 @@ class PostgresQuotaStore:
                 if state is not None:
                     self._sync_daily_row(state, current, day_key)
                 active_block = self._active_block_row(state, current)
-                if active_block is not None:
+                # Кратковременные cooldown (rpm/tpm/unknown/upstream_5xx) отрабатываются в acquire()
+                # и не должны ложно отклонять суточный резерв как rpd_exhausted.
+                if active_block is not None and active_block[1] == "rpd":
                     await session.commit()
                     return TaskReservationDecision(
                         granted=False,

@@ -945,3 +945,93 @@ async def test_structurizer_reserves_budget_prioritizes_required_and_releases_on
         "local_forecast"
     ]
     assert forecast_after_err["daily_requests_reserved"] == 0
+
+
+@pytest.mark.asyncio
+async def test_reserve_task_budget_ignores_transient_blocks_and_blocks_on_rpd() -> None:
+    """Короткие rpm/upstream_5xx блокировки не отклоняют суточный резерв, а rpd — отклоняет."""
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from lecturelog.infrastructure.llm.quota_store import PostgresQuotaStore
+    from lecturelog.infrastructure.persistence.orm import Base
+
+    now = datetime(2026, 12, 15, 18, 0, tzinfo=UTC)
+    scope = QuotaScope(project_group="proj-transient", model_group="gemini-3.6-flash")
+    policy = QuotaPacingPolicy(
+        default_project_group="proj-transient",
+        rpm_utilization=1.0,
+        tpm_utilization=0.8,
+        global_max_inflight=2,
+        limits={
+            scope: QuotaGroupLimit(rpm=10, tpm=100_000, rpd=10, max_inflight=2),
+        },
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    try:
+        stores = [
+            InMemoryQuotaStore(clock=lambda: now),
+            PostgresQuotaStore(session_factory, clock=lambda: now),
+        ]
+        for store in stores:
+            # Короткий 429 RPM не должен мешать суточному резервированию.
+            await store.record_block(
+                scope=scope,
+                kind="rpm",
+                blocked_until=now + timedelta(seconds=20),
+                now=now,
+            )
+            dec_rpm = await store.reserve_task_budget(
+                task_id="task-rpm",
+                scope=scope,
+                required_requests=3,
+                policy=policy,
+                now=now,
+            )
+            assert dec_rpm.granted is True
+            assert dec_rpm.reserved_requests == 3
+
+            # Временная перегрузка 503 (overload) тоже не должна давать rpd_exhausted.
+            for _ in range(3):
+                await store.record_overload(
+                    scope=scope,
+                    threshold=3,
+                    cooldown_s=30.0,
+                    now=now,
+                )
+            dec_503 = await store.reserve_task_budget(
+                task_id="task-503",
+                scope=scope,
+                required_requests=2,
+                policy=policy,
+                now=now,
+            )
+            assert dec_503.granted is True
+            assert dec_503.reserved_requests == 2
+
+            # Подтверждённый суточный 429 RPD обязан отклонить резерв.
+            rpd_until = now + timedelta(hours=6)
+            await store.record_block(
+                scope=scope,
+                kind="rpd",
+                blocked_until=rpd_until,
+                now=now,
+            )
+            dec_rpd = await store.reserve_task_budget(
+                task_id="task-rpd",
+                scope=scope,
+                required_requests=1,
+                policy=policy,
+                now=now,
+            )
+            assert dec_rpd.granted is False
+            assert dec_rpd.reason == "blocked"
+            assert dec_rpd.next_available_at == rpd_until
+    finally:
+        await engine.dispose()
