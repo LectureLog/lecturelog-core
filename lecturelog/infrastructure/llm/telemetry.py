@@ -1,0 +1,823 @@
+"""Диагностика и учёт HTTP-попыток к OpenRouter без утечки секретов и данных лекции.
+
+Модуль разделяет:
+- логическую операцию (`operation_id`, `stage`, `work_unit`),
+- фактические HTTP-отправки к маршрутизатору OpenRouter (`router_http_attempt`,
+  включая внутренние повторы SDK при `max_retries > 0`),
+- ответ с `usage` (`response_with_usage`),
+- принятый/отклонённый результат (`result_accepted` / `result_rejected`),
+- неопределённый исход после отправки (`attempt_indeterminate`).
+
+Счётчики попыток намеренно названы `router_http_attempts*`: они отражают
+отправки к OpenRouter и не выдаются за фактические списания квоты Google.
+`task_id` хранится только в защищённых диагностических событиях и никогда не
+попадает в метки метрик.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+from uuid import uuid4
+
+import httpx
+
+EventType = Literal[
+    "operation_started",
+    "router_http_attempt",
+    "response_with_usage",
+    "result_accepted",
+    "result_rejected",
+    "attempt_indeterminate",
+    "operation_finished",
+]
+
+# Безопасные короткие идентификаторы: не допускаем попадание произвольных текстов.
+_MAX_ID_LEN = 128
+
+
+def _safe_token(value: str | None, *, default: str = "unknown") -> str:
+    if not value:
+        return default
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_.:/,") else "_" for ch in value.strip())
+    return (cleaned or default)[:_MAX_ID_LEN]
+
+
+def _classify_http_status(status_code: int) -> str:
+    if 200 <= status_code < 300:
+        return "ok"
+    if status_code == 429:
+        return "rate_limited"
+    if status_code in (401, 403):
+        return "auth_error"
+    if 500 <= status_code < 600:
+        return "upstream_error"
+    return "http_error"
+
+
+@dataclass(frozen=True)
+class RouterAttemptEvent:
+    """Санитизированное диагностическое событие маршрутизатора OpenRouter."""
+
+    event_type: EventType
+    operation_id: str
+    task_id: str | None
+    stage: str
+    work_unit: str
+    timestamp: float
+    model: str | None = None
+    attempt: int = 0
+    http_attempt: int = 0
+    http_status: int | None = None
+    duration_ms: float | None = None
+    outcome: str = "in_progress"
+    route_change_reason: str | None = None
+    prompt_tokens: int | None = None
+    output_tokens: int | None = None
+    has_usage: bool = False
+    result_accepted: bool | None = None
+    indeterminate: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_type": self.event_type,
+            "operation_id": self.operation_id,
+            "task_id": self.task_id,
+            "stage": self.stage,
+            "work_unit": self.work_unit,
+            "timestamp": self.timestamp,
+            "model": self.model,
+            "attempt": self.attempt,
+            "http_attempt": self.http_attempt,
+            "http_status": self.http_status,
+            "duration_ms": self.duration_ms,
+            "outcome": self.outcome,
+            "route_change_reason": self.route_change_reason,
+            "prompt_tokens": self.prompt_tokens,
+            "output_tokens": self.output_tokens,
+            "has_usage": self.has_usage,
+            "result_accepted": self.result_accepted,
+            "indeterminate": self.indeterminate,
+        }
+
+
+@dataclass(frozen=True)
+class StageAttemptSummary:
+    logical_operations: int = 0
+    router_http_attempts: int = 0
+    responses_with_usage: int = 0
+    accepted_results: int = 0
+    rejected_results: int = 0
+    indeterminate_attempts: int = 0
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class TaskAttemptSummary:
+    task_id: str
+    logical_operations: int = 0
+    router_http_attempts: int = 0
+    responses_with_usage: int = 0
+    accepted_results: int = 0
+    rejected_results: int = 0
+    indeterminate_attempts: int = 0
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    by_stage: dict[str, StageAttemptSummary] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RouterMetricsSnapshot:
+    """Низкокардинальные счётчики OpenRouter (без `task_id` в метках)."""
+
+    _series: tuple[dict[str, Any], ...]
+
+    def series(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "metric": item["metric"],
+                "labels": dict(item["labels"]),
+                "value": item["value"],
+            }
+            for item in self._series
+        ]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"series": self.series()}
+
+
+class RouterTelemetrySink(Protocol):
+    def record(self, event: RouterAttemptEvent) -> None: ...
+
+
+class RouterTelemetryRegistry:
+    """Хранилище защищённых событий по `task_id` и агрегированных метрик без `task_id`."""
+
+    def __init__(self, *, max_tasks: int = 1000) -> None:
+        self._max_tasks = max_tasks
+        self._events_by_task: dict[str | None, list[RouterAttemptEvent]] = {}
+        self._all_events: list[RouterAttemptEvent] = []
+        self._http_attempts: Counter[tuple[str, str, str, str]] = Counter()
+        self._logical_ops: Counter[tuple[str, str]] = Counter()
+        self._responses_with_usage: Counter[tuple[str, str]] = Counter()
+        self._accepted_results: Counter[tuple[str, str]] = Counter()
+        self._rejected_results: Counter[tuple[str, str, str]] = Counter()
+        self._indeterminate_attempts: Counter[tuple[str, str, str]] = Counter()
+        self._prompt_tokens: Counter[tuple[str, str]] = Counter()
+        self._output_tokens: Counter[tuple[str, str]] = Counter()
+
+    def record(self, event: RouterAttemptEvent) -> None:
+        bucket = self._events_by_task.get(event.task_id)
+        if bucket is None:
+            if len(self._events_by_task) >= self._max_tasks:
+                oldest_key = next(iter(self._events_by_task))
+                self._events_by_task.pop(oldest_key, None)
+            bucket = []
+            self._events_by_task[event.task_id] = bucket
+        bucket.append(event)
+        self._all_events.append(event)
+
+        model = event.model or "unknown"
+        if event.event_type == "router_http_attempt":
+            reason = event.route_change_reason or "initial"
+            self._http_attempts[(event.stage, model, event.outcome, reason)] += 1
+        elif event.event_type == "operation_finished":
+            self._logical_ops[(event.stage, event.outcome)] += 1
+        elif event.event_type == "response_with_usage":
+            self._responses_with_usage[(event.stage, model)] += 1
+            self._prompt_tokens[(event.stage, model)] += int(event.prompt_tokens or 0)
+            self._output_tokens[(event.stage, model)] += int(event.output_tokens or 0)
+        elif event.event_type == "result_accepted":
+            self._accepted_results[(event.stage, model)] += 1
+        elif event.event_type == "result_rejected":
+            self._rejected_results[(event.stage, model, event.outcome)] += 1
+        elif event.event_type == "attempt_indeterminate":
+            self._indeterminate_attempts[(event.stage, model, event.outcome)] += 1
+
+    def events_for(self, task_id: str) -> tuple[RouterAttemptEvent, ...]:
+        return tuple(self._events_by_task.get(task_id, ()))
+
+    def all_events(self) -> tuple[RouterAttemptEvent, ...]:
+        return tuple(self._all_events)
+
+    def summary_for(self, task_id: str) -> TaskAttemptSummary:
+        events = self._events_by_task.get(task_id, ())
+        stage_acc: dict[str, dict[str, int]] = {}
+
+        def _stage(stage_name: str) -> dict[str, int]:
+            return stage_acc.setdefault(
+                stage_name,
+                {
+                    "logical_operations": 0,
+                    "router_http_attempts": 0,
+                    "responses_with_usage": 0,
+                    "accepted_results": 0,
+                    "rejected_results": 0,
+                    "indeterminate_attempts": 0,
+                    "prompt_tokens": 0,
+                    "output_tokens": 0,
+                },
+            )
+
+        for ev in events:
+            st = _stage(ev.stage)
+            if ev.event_type == "operation_started":
+                st["logical_operations"] += 1
+            elif ev.event_type == "router_http_attempt":
+                st["router_http_attempts"] += 1
+            elif ev.event_type == "response_with_usage":
+                st["responses_with_usage"] += 1
+                st["prompt_tokens"] += int(ev.prompt_tokens or 0)
+                st["output_tokens"] += int(ev.output_tokens or 0)
+            elif ev.event_type == "result_accepted":
+                st["accepted_results"] += 1
+            elif ev.event_type == "result_rejected":
+                st["rejected_results"] += 1
+            elif ev.event_type == "attempt_indeterminate":
+                st["indeterminate_attempts"] += 1
+
+        by_stage = {name: StageAttemptSummary(**vals) for name, vals in stage_acc.items()}
+        return TaskAttemptSummary(
+            task_id=task_id,
+            logical_operations=sum(s.logical_operations for s in by_stage.values()),
+            router_http_attempts=sum(s.router_http_attempts for s in by_stage.values()),
+            responses_with_usage=sum(s.responses_with_usage for s in by_stage.values()),
+            accepted_results=sum(s.accepted_results for s in by_stage.values()),
+            rejected_results=sum(s.rejected_results for s in by_stage.values()),
+            indeterminate_attempts=sum(s.indeterminate_attempts for s in by_stage.values()),
+            prompt_tokens=sum(s.prompt_tokens for s in by_stage.values()),
+            output_tokens=sum(s.output_tokens for s in by_stage.values()),
+            by_stage=by_stage,
+        )
+
+    def metrics_snapshot(self) -> RouterMetricsSnapshot:
+        series: list[dict[str, Any]] = []
+        for (stage, model, outcome, reason), value in sorted(self._http_attempts.items()):
+            series.append(
+                {
+                    "metric": "router_http_attempts_total",
+                    "labels": {
+                        "stage": stage,
+                        "model": model,
+                        "outcome": outcome,
+                        "route_change_reason": reason,
+                    },
+                    "value": value,
+                }
+            )
+        for (stage, outcome), value in sorted(self._logical_ops.items()):
+            series.append(
+                {
+                    "metric": "router_logical_operations_total",
+                    "labels": {"stage": stage, "outcome": outcome},
+                    "value": value,
+                }
+            )
+        for (stage, model), value in sorted(self._responses_with_usage.items()):
+            series.append(
+                {
+                    "metric": "router_responses_with_usage_total",
+                    "labels": {"stage": stage, "model": model},
+                    "value": value,
+                }
+            )
+        for (stage, model), value in sorted(self._accepted_results.items()):
+            series.append(
+                {
+                    "metric": "router_accepted_results_total",
+                    "labels": {"stage": stage, "model": model},
+                    "value": value,
+                }
+            )
+        for (stage, model, outcome), value in sorted(self._rejected_results.items()):
+            series.append(
+                {
+                    "metric": "router_rejected_results_total",
+                    "labels": {"stage": stage, "model": model, "outcome": outcome},
+                    "value": value,
+                }
+            )
+        for (stage, model, outcome), value in sorted(self._indeterminate_attempts.items()):
+            series.append(
+                {
+                    "metric": "router_indeterminate_attempts_total",
+                    "labels": {"stage": stage, "model": model, "outcome": outcome},
+                    "value": value,
+                }
+            )
+        for (stage, model), value in sorted(self._prompt_tokens.items()):
+            series.append(
+                {
+                    "metric": "router_prompt_tokens_total",
+                    "labels": {"stage": stage, "model": model},
+                    "value": value,
+                }
+            )
+        for (stage, model), value in sorted(self._output_tokens.items()):
+            series.append(
+                {
+                    "metric": "router_output_tokens_total",
+                    "labels": {"stage": stage, "model": model},
+                    "value": value,
+                }
+            )
+        return RouterMetricsSnapshot(_series=tuple(series))
+
+
+_current_task_id: ContextVar[str | None] = ContextVar("llm_telemetry_task_id", default=None)
+_current_sink: ContextVar[RouterTelemetrySink | None] = ContextVar(
+    "llm_telemetry_sink", default=None
+)
+_current_operation: ContextVar[ActiveOperation | None] = ContextVar(
+    "llm_telemetry_operation", default=None
+)
+
+
+def current_task_id() -> str | None:
+    return _current_task_id.get()
+
+
+def current_telemetry_sink() -> RouterTelemetrySink | None:
+    return _current_sink.get()
+
+
+def current_operation() -> ActiveOperation | None:
+    return _current_operation.get()
+
+
+class ActiveOperation:
+    """Состояние одной логической LLM-операции (может включать повторы и schema repair)."""
+
+    def __init__(
+        self,
+        *,
+        stage: str,
+        work_unit: str,
+        task_id: str | None = None,
+        sink: RouterTelemetrySink | None = None,
+        clock: Callable[[], float] | None = None,
+        wall_clock: Callable[[], float] | None = None,
+        operation_id: str | None = None,
+    ) -> None:
+        self.operation_id = operation_id or uuid4().hex[:16]
+        self.task_id = task_id if task_id is not None else _current_task_id.get()
+        self.stage = _safe_token(stage)
+        self.work_unit = _safe_token(work_unit)
+        self._sink = sink
+        self._clock = clock or time.monotonic
+        self._wall_clock = wall_clock or time.time
+        self.started_monotonic = self._clock()
+        self.attempt: int = 0
+        self.http_attempt: int = 0
+        self.attempt_http_sends: int = 0
+        self.current_model: str | None = None
+        self.next_route_change_reason: str | None = None
+        self.transport_recorded_current: bool = False
+        self.has_response_with_usage: bool = False
+        self.has_response_for_current_attempt: bool = False
+        self.accepted: bool = False
+        self.rejected: bool = False
+        self._rejected_current: bool = False
+        self.last_outcome: str = "in_progress"
+
+    def resolve_sink(
+        self, fallback: RouterTelemetrySink | None = None
+    ) -> RouterTelemetrySink | None:
+        return self._sink or _current_sink.get() or fallback
+
+    def attach_sink(self, sink: RouterTelemetrySink | None) -> None:
+        if self._sink is None and sink is not None:
+            self._sink = sink
+
+    def emit(
+        self,
+        event: RouterAttemptEvent,
+        *,
+        fallback_sink: RouterTelemetrySink | None = None,
+    ) -> None:
+        sink = self.resolve_sink(fallback_sink)
+        if sink is not None:
+            sink.record(event)
+
+    def begin_attempt(self, attempt: int, model: str) -> None:
+        self.attempt += 1
+        self.current_model = _safe_token(model)
+        self.attempt_http_sends = 0
+        self.transport_recorded_current = False
+        self.has_response_for_current_attempt = False
+        self._rejected_current = False
+
+    def set_next_route_change_reason(self, reason: str | None) -> None:
+        self.next_route_change_reason = _safe_token(reason) if reason else None
+
+    def record_http_attempt(
+        self,
+        *,
+        model: str | None,
+        http_status: int | None,
+        outcome: str,
+        duration_ms: float | None,
+        indeterminate: bool = False,
+        from_transport: bool = False,
+        fallback_sink: RouterTelemetrySink | None = None,
+    ) -> None:
+        self.http_attempt += 1
+        self.attempt_http_sends += 1
+        if from_transport:
+            self.transport_recorded_current = True
+        reason = "sdk_retry" if self.attempt_http_sends > 1 else self.next_route_change_reason
+        resolved_model = _safe_token(model or self.current_model)
+        self.current_model = resolved_model
+        self.last_outcome = _safe_token(outcome)
+        ts = self._wall_clock()
+        self.emit(
+            RouterAttemptEvent(
+                event_type="router_http_attempt",
+                operation_id=self.operation_id,
+                task_id=self.task_id,
+                stage=self.stage,
+                work_unit=self.work_unit,
+                timestamp=ts,
+                model=resolved_model,
+                attempt=max(self.attempt, 1),
+                http_attempt=self.http_attempt,
+                http_status=http_status,
+                duration_ms=duration_ms,
+                outcome=self.last_outcome,
+                route_change_reason=reason,
+                indeterminate=indeterminate,
+            ),
+            fallback_sink=fallback_sink,
+        )
+        if indeterminate:
+            self.emit(
+                RouterAttemptEvent(
+                    event_type="attempt_indeterminate",
+                    operation_id=self.operation_id,
+                    task_id=self.task_id,
+                    stage=self.stage,
+                    work_unit=self.work_unit,
+                    timestamp=ts,
+                    model=resolved_model,
+                    attempt=max(self.attempt, 1),
+                    http_attempt=self.http_attempt,
+                    http_status=http_status,
+                    duration_ms=duration_ms,
+                    outcome=self.last_outcome,
+                    route_change_reason=reason,
+                    indeterminate=True,
+                ),
+                fallback_sink=fallback_sink,
+            )
+
+    def record_response_with_usage(
+        self,
+        *,
+        model: str,
+        prompt_tokens: int,
+        output_tokens: int,
+        fallback_sink: RouterTelemetrySink | None = None,
+    ) -> None:
+        self.has_response_with_usage = True
+        self.has_response_for_current_attempt = True
+        resolved_model = _safe_token(model)
+        self.current_model = resolved_model
+        self.emit(
+            RouterAttemptEvent(
+                event_type="response_with_usage",
+                operation_id=self.operation_id,
+                task_id=self.task_id,
+                stage=self.stage,
+                work_unit=self.work_unit,
+                timestamp=self._wall_clock(),
+                model=resolved_model,
+                attempt=max(self.attempt, 1),
+                http_attempt=self.http_attempt,
+                http_status=200,
+                outcome="ok",
+                prompt_tokens=int(prompt_tokens),
+                output_tokens=int(output_tokens),
+                has_usage=True,
+            ),
+            fallback_sink=fallback_sink,
+        )
+
+    def accept(self, *, fallback_sink: RouterTelemetrySink | None = None) -> None:
+        if self.accepted:
+            return
+        self.accepted = True
+        self.last_outcome = "accepted"
+        self.emit(
+            RouterAttemptEvent(
+                event_type="result_accepted",
+                operation_id=self.operation_id,
+                task_id=self.task_id,
+                stage=self.stage,
+                work_unit=self.work_unit,
+                timestamp=self._wall_clock(),
+                model=self.current_model,
+                attempt=max(self.attempt, 1),
+                http_attempt=self.http_attempt,
+                outcome="accepted",
+                result_accepted=True,
+            ),
+            fallback_sink=fallback_sink,
+        )
+
+    def reject(
+        self,
+        outcome: str = "schema_error",
+        *,
+        fallback_sink: RouterTelemetrySink | None = None,
+    ) -> None:
+        self.rejected = True
+        self._rejected_current = True
+        self.last_outcome = _safe_token(outcome)
+        self.emit(
+            RouterAttemptEvent(
+                event_type="result_rejected",
+                operation_id=self.operation_id,
+                task_id=self.task_id,
+                stage=self.stage,
+                work_unit=self.work_unit,
+                timestamp=self._wall_clock(),
+                model=self.current_model,
+                attempt=max(self.attempt, 1),
+                http_attempt=self.http_attempt,
+                outcome=self.last_outcome,
+                result_accepted=False,
+            ),
+            fallback_sink=fallback_sink,
+        )
+
+
+@contextmanager
+def bind_task_telemetry(
+    task_id: str | None,
+    sink: RouterTelemetrySink | None = None,
+) -> Iterator[None]:
+    """Привязать `task_id` и приёмник телеметрии к текущему asyncio-контексту."""
+    task_token = _current_task_id.set(task_id)
+    sink_token = _current_sink.set(sink) if sink is not None else None
+    try:
+        yield
+    finally:
+        if sink_token is not None:
+            _current_sink.reset(sink_token)
+        _current_task_id.reset(task_token)
+
+
+@contextmanager
+def llm_operation(
+    stage: str,
+    work_unit: str,
+    *,
+    sink: RouterTelemetrySink | None = None,
+    clock: Callable[[], float] | None = None,
+    wall_clock: Callable[[], float] | None = None,
+) -> Iterator[ActiveOperation]:
+    """Контекст одной логической LLM-операции (собирает попытки, usage и исход)."""
+    op = ActiveOperation(
+        stage=stage,
+        work_unit=work_unit,
+        sink=sink,
+        clock=clock,
+        wall_clock=wall_clock,
+    )
+    token = _current_operation.set(op)
+    op.emit(
+        RouterAttemptEvent(
+            event_type="operation_started",
+            operation_id=op.operation_id,
+            task_id=op.task_id,
+            stage=op.stage,
+            work_unit=op.work_unit,
+            timestamp=op._wall_clock(),
+            outcome="started",
+        )
+    )
+    failed = False
+    try:
+        yield op
+    except BaseException as exc:
+        failed = True
+        if not op.accepted and not op._rejected_current:
+            if isinstance(exc, json.JSONDecodeError):
+                op.reject("invalid_json")
+            elif op.has_response_with_usage and isinstance(exc, (ValueError, KeyError, TypeError)):
+                op.reject("schema_error")
+        raise
+    finally:
+        duration_ms = round((op._clock() - op.started_monotonic) * 1000.0, 3)
+        if op.accepted:
+            final_outcome = "accepted"
+        elif op.rejected:
+            final_outcome = "rejected"
+        elif failed:
+            final_outcome = "failed"
+        else:
+            final_outcome = op.last_outcome
+        op.emit(
+            RouterAttemptEvent(
+                event_type="operation_finished",
+                operation_id=op.operation_id,
+                task_id=op.task_id,
+                stage=op.stage,
+                work_unit=op.work_unit,
+                timestamp=op._wall_clock(),
+                model=op.current_model,
+                attempt=op.attempt,
+                http_attempt=op.http_attempt,
+                duration_ms=duration_ms,
+                outcome=final_outcome,
+                has_usage=op.has_response_with_usage,
+                result_accepted=True if op.accepted else (False if op.rejected else None),
+            )
+        )
+        _current_operation.reset(token)
+
+
+def _extract_model_from_request(request: httpx.Request) -> str | None:
+    """Безопасно извлечь только строковое поле `model` из JSON-тела запроса."""
+    try:
+        raw_content = request.content
+        if not raw_content:
+            return None
+        parsed = json.loads(raw_content.decode("utf-8"))
+        if isinstance(parsed, dict):
+            model = parsed.get("model")
+            if isinstance(model, str):
+                return model
+    except Exception:
+        return None
+    return None
+
+
+class AttemptTrackingTransport(httpx.AsyncBaseTransport):
+    """Обёртка над httpx-транспортом: фиксирует каждую реальную HTTP-отправку к OpenRouter.
+
+    Срабатывает ниже уровня `openai.AsyncOpenAI`, поэтому учитывает в том числе
+    внутренние повторы SDK (`max_retries > 0`).
+    """
+
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        *,
+        telemetry: RouterTelemetrySink | None = None,
+        clock: Callable[[], float] | None = None,
+        wall_clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._telemetry = telemetry
+        self._clock = clock or time.monotonic
+        self._wall_clock = wall_clock or time.time
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        op = _current_operation.get()
+        started = self._clock()
+        model = (op.current_model if op is not None else None) or _extract_model_from_request(
+            request
+        )
+        try:
+            response = await self._inner.handle_async_request(request)
+        except httpx.TimeoutException:
+            duration_ms = round((self._clock() - started) * 1000.0, 3)
+            self._record_attempt(
+                op=op,
+                model=model,
+                http_status=None,
+                outcome="timeout",
+                duration_ms=duration_ms,
+                indeterminate=True,
+            )
+            raise
+        except httpx.HTTPError:
+            duration_ms = round((self._clock() - started) * 1000.0, 3)
+            self._record_attempt(
+                op=op,
+                model=model,
+                http_status=None,
+                outcome="network_error",
+                duration_ms=duration_ms,
+                indeterminate=True,
+            )
+            raise
+        except asyncio.CancelledError:
+            duration_ms = round((self._clock() - started) * 1000.0, 3)
+            self._record_attempt(
+                op=op,
+                model=model,
+                http_status=None,
+                outcome="cancelled",
+                duration_ms=duration_ms,
+                indeterminate=True,
+            )
+            raise
+
+        duration_ms = round((self._clock() - started) * 1000.0, 3)
+        self._record_attempt(
+            op=op,
+            model=model,
+            http_status=response.status_code,
+            outcome=_classify_http_status(response.status_code),
+            duration_ms=duration_ms,
+            indeterminate=False,
+        )
+        return response
+
+    def _record_attempt(
+        self,
+        *,
+        op: ActiveOperation | None,
+        model: str | None,
+        http_status: int | None,
+        outcome: str,
+        duration_ms: float,
+        indeterminate: bool,
+    ) -> None:
+        if op is not None:
+            op.attach_sink(self._telemetry)
+            op.record_http_attempt(
+                model=model,
+                http_status=http_status,
+                outcome=outcome,
+                duration_ms=duration_ms,
+                indeterminate=indeterminate,
+                from_transport=True,
+                fallback_sink=self._telemetry,
+            )
+            return
+
+        sink = _current_sink.get() or self._telemetry
+        if sink is None:
+            return
+        task_id = _current_task_id.get()
+        op_id = uuid4().hex[:16]
+        ts = self._wall_clock()
+        resolved_model = _safe_token(model)
+        sink.record(
+            RouterAttemptEvent(
+                event_type="router_http_attempt",
+                operation_id=op_id,
+                task_id=task_id,
+                stage="unknown",
+                work_unit="direct",
+                timestamp=ts,
+                model=resolved_model,
+                attempt=1,
+                http_attempt=1,
+                http_status=http_status,
+                duration_ms=duration_ms,
+                outcome=_safe_token(outcome),
+                indeterminate=indeterminate,
+            )
+        )
+        if indeterminate:
+            sink.record(
+                RouterAttemptEvent(
+                    event_type="attempt_indeterminate",
+                    operation_id=op_id,
+                    task_id=task_id,
+                    stage="unknown",
+                    work_unit="direct",
+                    timestamp=ts,
+                    model=resolved_model,
+                    attempt=1,
+                    http_attempt=1,
+                    http_status=http_status,
+                    duration_ms=duration_ms,
+                    outcome=_safe_token(outcome),
+                    indeterminate=True,
+                )
+            )
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def build_openrouter_http_client(
+    transport: httpx.AsyncBaseTransport | None = None,
+    *,
+    telemetry: RouterTelemetrySink | None = None,
+    clock: Callable[[], float] | None = None,
+    wall_clock: Callable[[], float] | None = None,
+    **client_kwargs: Any,
+) -> httpx.AsyncClient:
+    """Собрать `httpx.AsyncClient` для `AsyncOpenAI` с учётом всех HTTP-попыток."""
+    inner = transport if transport is not None else httpx.AsyncHTTPTransport()
+    tracked = AttemptTrackingTransport(
+        inner,
+        telemetry=telemetry,
+        clock=clock,
+        wall_clock=wall_clock,
+    )
+    return httpx.AsyncClient(transport=tracked, **client_kwargs)

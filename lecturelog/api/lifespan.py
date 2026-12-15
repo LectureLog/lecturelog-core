@@ -23,6 +23,10 @@ from lecturelog.infrastructure.export.obsidian_exporter import ObsidianExporter
 from lecturelog.infrastructure.frames.provider import VideoFrameProvider
 from lecturelog.infrastructure.llm.llm_client import LlmClient
 from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
+from lecturelog.infrastructure.llm.telemetry import (
+    RouterTelemetryRegistry,
+    build_openrouter_http_client,
+)
 from lecturelog.infrastructure.media.audio_cutter import FfmpegAudioCutter
 from lecturelog.infrastructure.media.video_cutter import FfmpegVideoCutter
 from lecturelog.infrastructure.media.video_ingestor import VideoIngestor
@@ -60,9 +64,20 @@ async def lifespan(app: FastAPI):
         logger.warning("Помечено INTERRUPTED задач после рестарта: %d", interrupted)
 
     # Транспорт LLM: OpenRouter (BYOK) через openai SDK вместо пула ключей Gemini.
-    openai_client = AsyncOpenAI(base_url=cfg.llm.base_url, api_key=cfg.llm.openrouter_key)
+    llm_telemetry = RouterTelemetryRegistry()
+    openrouter_http_client = build_openrouter_http_client(telemetry=llm_telemetry)
+    openai_client = AsyncOpenAI(
+        base_url=cfg.llm.base_url,
+        api_key=cfg.llm.openrouter_key,
+        http_client=openrouter_http_client,
+    )
     cooldown = ModelCooldown()
-    llm = LlmClient(openai_client, cooldown, max_tokens=cfg.llm.max_tokens)
+    llm = LlmClient(
+        openai_client,
+        cooldown,
+        max_tokens=cfg.llm.max_tokens,
+        telemetry=llm_telemetry,
+    )
 
     # Локальный эфемерный scratch для внутренних стадий пайплайна (не S3).
     work_dir = Path(os.getenv("WORK_DIR", "/app/data"))
@@ -152,6 +167,7 @@ async def lifespan(app: FastAPI):
         progress_plan_factory=ProgressPlan.for_audio,
         webhook_notifier=notifier,
         storage=storage,
+        telemetry=llm_telemetry,
     )
     worker = PipelineWorker(service=service, concurrency=cfg.worker.max_concurrent_tasks)
     await worker.start()
@@ -177,6 +193,7 @@ async def lifespan(app: FastAPI):
     app.state.presign_expiry = cfg.s3.presign_expiry
     app.state.work_dir = work_dir
     app.state.llm = llm
+    app.state.llm_telemetry = llm_telemetry
     app.state.prompts_dir = Path("prompts")
     try:
         yield

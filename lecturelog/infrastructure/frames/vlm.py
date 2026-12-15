@@ -17,6 +17,7 @@ import numpy as np
 
 from lecturelog.domain.ports import SlideImage
 from lecturelog.infrastructure.frames.types import FramesTuning, Regime
+from lecturelog.infrastructure.llm.telemetry import llm_operation
 
 logger = logging.getLogger(__name__)
 
@@ -91,17 +92,21 @@ async def classify_regimes(
     for start in range(0, len(regimes), tuning.vlm_batch):
         batch = regimes[start : start + tuning.vlm_batch]
         images = [_encode_jpeg(f) for f in rep_frames[start : start + tuning.vlm_batch]]
-        raw = await llm.call(
-            prompt=prompt,
-            models=models,
-            images=images,
-            on_usage=on_usage,
-            response_json=True,
-            effort=effort,
-        )
-        verdicts = _parse_verdicts(raw)
-        if not isinstance(verdicts, list):
-            raise ValueError("ответ классификации режимов должен содержать список вердиктов")
+        work_unit = f"batch:{start}:{start + len(batch) - 1}"
+        with llm_operation(stage="frames_classify", work_unit=work_unit) as op:
+            raw = await llm.call(
+                prompt=prompt,
+                models=models,
+                images=images,
+                on_usage=on_usage,
+                response_json=True,
+                effort=effort,
+            )
+            verdicts = _parse_verdicts(raw)
+            if not isinstance(verdicts, list):
+                op.reject("schema_error")
+                raise ValueError("ответ классификации режимов должен содержать список вердиктов")
+            op.accept()
         by_idx = {int(v.get("idx", 0)): v for v in verdicts if isinstance(v, dict)}
         for offset in range(len(batch)):
             v = by_idx.get(offset + 1)
@@ -150,16 +155,19 @@ async def qc_frames(
         )
         images = [_encode_jpeg(cv2.imread(str(item.path))) for item in batch]
         try:
-            raw = await llm.call(
-                prompt=f"{base_prompt}\n\nКадры:\n{legend}",
-                models=models,
-                images=images,
-                on_usage=on_usage,
-                response_json=True,
-                effort=effort,
-            )
-            verdicts = _parse_verdicts(raw)
-            by_idx = {int(v["idx"]): v for v in verdicts if isinstance(v, dict)}
+            work_unit = f"batch:{start}:{start + len(batch) - 1}"
+            with llm_operation(stage="frames_qc", work_unit=work_unit) as op:
+                raw = await llm.call(
+                    prompt=f"{base_prompt}\n\nКадры:\n{legend}",
+                    models=models,
+                    images=images,
+                    on_usage=on_usage,
+                    response_json=True,
+                    effort=effort,
+                )
+                verdicts = _parse_verdicts(raw)
+                by_idx = {int(v["idx"]): v for v in verdicts if isinstance(v, dict)}
+                op.accept()
         except Exception as error:  # noqa: BLE001 — деградация QC на любом сбое батча
             logger.warning("QC-батч не распарсен (%s): кадры остаются без QC", error)
             result.extend(batch)

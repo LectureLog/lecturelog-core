@@ -16,12 +16,19 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from typing import Any
 
 import openai
 
 from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
 from lecturelog.infrastructure.llm.rate_limit import parse_cooldown_ttl
+from lecturelog.infrastructure.llm.telemetry import (
+    ActiveOperation,
+    RouterTelemetrySink,
+    current_operation,
+    llm_operation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,12 +137,14 @@ class LlmClient:
         max_tokens: int = _DEFAULT_MAX_TOKENS,
         upstream_budget_s: float = _UPSTREAM_BUDGET_S,
         clock: Callable[[], float] | None = None,
+        telemetry: RouterTelemetrySink | None = None,
     ) -> None:
         self._client = async_openai_client
         self._cooldown = cooldown
         self._max_tokens = max_tokens
         self._upstream_budget_s = upstream_budget_s
         self._clock = clock or time.monotonic
+        self._telemetry = telemetry
 
     async def call(
         self,
@@ -151,6 +160,52 @@ class LlmClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         retries: int = 5,
+        stage: str | None = None,
+        work_unit: str | None = None,
+    ) -> str:
+        outer_op = current_operation()
+        if outer_op is not None:
+            outer_op.attach_sink(self._telemetry)
+            op_cm = nullcontext(outer_op)
+        else:
+            op_cm = llm_operation(
+                stage=stage or "unknown",
+                work_unit=work_unit or "direct",
+                sink=self._telemetry,
+                clock=self._clock,
+            )
+
+        with op_cm as op:
+            return await self._call_with_operation(
+                op=op,
+                prompt=prompt,
+                models=models,
+                images=images,
+                on_usage=on_usage,
+                response_json=response_json,
+                response_schema=response_schema,
+                response_schema_name=response_schema_name,
+                effort=effort,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                retries=retries,
+            )
+
+    async def _call_with_operation(
+        self,
+        *,
+        op: ActiveOperation,
+        prompt: str,
+        models: list[str],
+        images: list[bytes] | None,
+        on_usage: UsageCallback | Callable[[dict], Awaitable[None]] | None,
+        response_json: bool,
+        response_schema: dict | None,
+        response_schema_name: str,
+        effort: str | None,
+        temperature: float | None,
+        max_tokens: int | None,
+        retries: int,
     ) -> str:
         messages = _build_messages(prompt, images)
         extra_body: dict[str, Any] = {"provider": dict(_BYOK_PROVIDER)}
@@ -197,9 +252,20 @@ class LlmClient:
                 kwargs["response_format"] = {"type": "json_object"}
             if temperature is not None:
                 kwargs["temperature"] = temperature
+            op.begin_attempt(attempt, model)
+            attempt_started = self._clock()
             try:
                 resp = await self._client.chat.completions.create(**kwargs)
             except openai.RateLimitError as error:
+                if not op.transport_recorded_current:
+                    op.record_http_attempt(
+                        model=model,
+                        http_status=429,
+                        outcome="rate_limited",
+                        duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                        fallback_sink=self._telemetry,
+                    )
+                op.set_next_route_change_reason("rate_limit_429")
                 last_error = error
                 last_reason = "429/RESOURCE_EXHAUSTED"
                 raw = _extract_rate_limit_raw(error)
@@ -209,10 +275,19 @@ class LlmClient:
                 await self._cooldown.mark_rate_limited(model, ttl)
                 continue
             except openai.AuthenticationError as error:
+                if not op.transport_recorded_current:
+                    op.record_http_attempt(
+                        model=model,
+                        http_status=getattr(error, "status_code", 401),
+                        outcome="auth_error",
+                        duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                        fallback_sink=self._telemetry,
+                    )
                 # Мёртвый BYOK-ключ (удалённый service account) — отказ конкретной
                 # модели, а не всего ключа: пробуем следующую вместо падения задачи.
                 if not _is_google_byok_auth_error(error):
                     raise
+                op.set_next_route_change_reason("byok_auth_error")
                 last_error = error
                 last_reason = "401: BYOK-ключ отклонён"
                 logger.warning(
@@ -222,6 +297,15 @@ class LlmClient:
                 await self._cooldown.mark_rate_limited(model, _BYOK_AUTH_COOLDOWN_S)
                 continue
             except openai.InternalServerError as error:
+                if not op.transport_recorded_current:
+                    op.record_http_attempt(
+                        model=model,
+                        http_status=getattr(error, "status_code", 503),
+                        outcome="upstream_error",
+                        duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                        fallback_sink=self._telemetry,
+                    )
+                op.set_next_route_change_reason("upstream_5xx")
                 # 5xx апстрима («high demand», UNAVAILABLE) транзиентен и не связан
                 # с запросом: пока есть другие модели, задача падать не должна.
                 last_error = error
@@ -249,6 +333,17 @@ class LlmClient:
                 await asyncio.sleep(wait)
                 continue
             except (openai.APITimeoutError, openai.APIConnectionError) as error:
+                is_timeout = isinstance(error, openai.APITimeoutError)
+                if not op.transport_recorded_current:
+                    op.record_http_attempt(
+                        model=model,
+                        http_status=None,
+                        outcome="timeout" if is_timeout else "network_error",
+                        duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                        indeterminate=True,
+                        fallback_sink=self._telemetry,
+                    )
+                op.set_next_route_change_reason("timeout" if is_timeout else "network_error")
                 # Сетевой флап (не 429): модель не виновата, cooldown не трогаем —
                 # ждём с нарастающим бэк-оффом и пробуем снова.
                 last_error = error
@@ -263,12 +358,22 @@ class LlmClient:
                 await asyncio.sleep(_NETWORK_BACKOFF_S * attempt)
                 continue
 
+            if not op.transport_recorded_current:
+                op.record_http_attempt(
+                    model=model,
+                    http_status=200,
+                    outcome="ok",
+                    duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                    fallback_sink=self._telemetry,
+                )
+
             # Провайдер может отвалиться до начала генерации: тогда OpenRouter
             # отдаёт 200 с телом из одной ошибки, а `choices` приходит пустым или
             # отсутствует вовсе. Это отказ, а не ответ, и обращение к choices[0]
             # роняло всю задачу с TypeError.
             choices = getattr(resp, "choices", None)
             if not choices:
+                op.set_next_route_change_reason("empty_choices")
                 resp_error = getattr(resp, "error", None)
                 last_error = RuntimeError(
                     f"ответ модели {model} пришёл без choices (error={resp_error})"
@@ -286,6 +391,7 @@ class LlmClient:
             # разбор схемы, что выглядело как «модель не соблюдает схему».
             choice_error = getattr(choice, "error", None)
             if getattr(choice, "finish_reason", None) == "error" or choice_error:
+                op.set_next_route_change_reason("truncated_response")
                 native = getattr(choice, "native_finish_reason", None)
                 last_error = RuntimeError(
                     f"ответ модели {model} оборван апстримом "
@@ -300,11 +406,18 @@ class LlmClient:
 
             text = getattr(choice.message, "content", None)
             if not text:
+                op.reject("empty_content", fallback_sink=self._telemetry)
                 raise RuntimeError(f"Пустой ответ от модели {model}")
 
             usage = getattr(resp, "usage", None)
             prompt_tokens = getattr(usage, "prompt_tokens", 0)
             completion_tokens = getattr(usage, "completion_tokens", 0)
+            op.record_response_with_usage(
+                model=model,
+                prompt_tokens=prompt_tokens,
+                output_tokens=completion_tokens,
+                fallback_sink=self._telemetry,
+            )
             await _emit_usage(
                 on_usage,
                 {"model": model, "prompt": prompt_tokens, "output": completion_tokens},

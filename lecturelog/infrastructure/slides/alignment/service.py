@@ -13,6 +13,7 @@ from lecturelog.domain.slides import (
     SlideCatalogEntry,
 )
 from lecturelog.infrastructure.llm.llm_client import LlmClient
+from lecturelog.infrastructure.llm.telemetry import llm_operation
 from lecturelog.infrastructure.slides.alignment.catalog import (
     catalog_batches,
     detect_boilerplate_lines,
@@ -234,34 +235,47 @@ class DocumentAlignmentService:
                 prompt = self._prompt("document_slide_catalog_v3.md")
                 prompt += "\nslide_num в порядке изображений: " + json.dumps(expected)
                 images = [asset.path.read_bytes() for asset in batch]
+                work_unit = "slides:" + ",".join(str(n) for n in expected)
                 # Один повтор с текстом ошибки: срыв схемы иначе молча терял весь batch.
-                for attempt in range(2):
-                    try:
-                        raw = await self._llm.call(
-                            prompt=prompt,
-                            models=self._models,
-                            images=images,
-                            response_json=True,
-                            response_schema=strict_json_schema(CatalogBatchResponse),
-                            response_schema_name="slide_catalog",
-                            effort=self._effort,
-                            temperature=0,
-                            on_usage=on_usage,
-                        )
-                        parsed = parse_catalog_response(raw, expected)
-                        verified.update(entry.slide_num for entry in parsed)
-                        break
-                    except Exception as error:  # individual native-text fallback is safe
-                        if attempt == 0:
-                            logger.warning("LLM slide catalog schema failed, repairing: %s", error)
-                            prompt += (
-                                "\nПредыдущий ответ отклонён валидацией со следующей ошибкой."
-                                " Верни строго корректный JSON по схеме, не повторяя ошибку:\n"
-                                f"{error}"
+                with llm_operation(stage="slide_catalog", work_unit=work_unit) as op:
+                    for attempt in range(2):
+                        try:
+                            raw = await self._llm.call(
+                                prompt=prompt,
+                                models=self._models,
+                                images=images,
+                                response_json=True,
+                                response_schema=strict_json_schema(CatalogBatchResponse),
+                                response_schema_name="slide_catalog",
+                                effort=self._effort,
+                                temperature=0,
+                                on_usage=on_usage,
                             )
-                            continue
-                        logger.warning("LLM slide catalog failed, native fallback: %s", error)
-                        break
+                            parsed = parse_catalog_response(raw, expected)
+                            verified.update(entry.slide_num for entry in parsed)
+                            op.accept()
+                            break
+                        except Exception as error:  # individual native-text fallback is safe
+                            if op.has_response_for_current_attempt:
+                                reason = (
+                                    "invalid_json"
+                                    if isinstance(error, json.JSONDecodeError)
+                                    else "schema_error"
+                                )
+                                op.reject(reason)
+                            if attempt == 0:
+                                logger.warning(
+                                    "LLM slide catalog schema failed, repairing: %s", error
+                                )
+                                op.set_next_route_change_reason("schema_repair")
+                                prompt += (
+                                    "\nПредыдущий ответ отклонён валидацией со следующей ошибкой."
+                                    " Верни строго корректный JSON по схеме, не повторяя ошибку:\n"
+                                    f"{error}"
+                                )
+                                continue
+                            logger.warning("LLM slide catalog failed, native fallback: %s", error)
+                            break
             for asset, entry in zip(batch, parsed or [None] * len(batch), strict=True):
                 fallback = native_text_fallback(asset, boilerplate=boilerplate)
                 selected = entry or fallback.entry
@@ -304,29 +318,11 @@ class DocumentAlignmentService:
         prompt = self._prompt("document_slide_semantic_match_v1.md")
         prompt += "\n" + json.dumps(payload, ensure_ascii=False)
         try:
-            raw = await self._llm.call(
-                prompt=prompt,
-                models=self._models,
-                response_json=True,
-                response_schema=strict_json_schema(SemanticMatchResponse),
-                response_schema_name="slide_semantic_match",
-                effort=self._effort,
-                temperature=0,
-                on_usage=on_usage,
-            )
-            first = validate_semantic_response(
-                raw, entry=entry, candidates=candidates, blocks=blocks
-            )
-            # Strong evidence is accepted only after an independent second pass.
-            if first is None:
-                # Tier читаем тем же разбором, что и валидатор (включая форму
-                # [{...}]), а не отдельным json.loads(raw).get(...): на массиве
-                # это падало в AttributeError, который глотал общий except.
-                first_verdict = parse_semantic_match(raw)
-                if first_verdict.semantic_tier != "strong":
-                    return self._global_recovery(entry, sections, blocks)
-                second_raw = await self._llm.call(
-                    prompt=prompt + "\nНезависимо перепроверь strong verdict.",
+            with llm_operation(
+                stage="slide_semantic_verify", work_unit=f"slide:{entry.slide_num}"
+            ) as op:
+                raw = await self._llm.call(
+                    prompt=prompt,
                     models=self._models,
                     response_json=True,
                     response_schema=strict_json_schema(SemanticMatchResponse),
@@ -335,13 +331,37 @@ class DocumentAlignmentService:
                     temperature=0,
                     on_usage=on_usage,
                 )
-                second = validate_semantic_response(
-                    second_raw,
-                    entry=entry,
-                    candidates=candidates,
-                    blocks=blocks,
-                    strong_judge_agrees=True,
+                first = validate_semantic_response(
+                    raw, entry=entry, candidates=candidates, blocks=blocks
                 )
+                first_verdict = parse_semantic_match(raw) if first is None else None
+                op.accept()
+            # Strong evidence is accepted only after an independent second pass.
+            if first is None:
+                assert first_verdict is not None
+                if first_verdict.semantic_tier != "strong":
+                    return self._global_recovery(entry, sections, blocks)
+                with llm_operation(
+                    stage="slide_semantic_recheck", work_unit=f"slide:{entry.slide_num}"
+                ) as recheck_op:
+                    second_raw = await self._llm.call(
+                        prompt=prompt + "\nНезависимо перепроверь strong verdict.",
+                        models=self._models,
+                        response_json=True,
+                        response_schema=strict_json_schema(SemanticMatchResponse),
+                        response_schema_name="slide_semantic_match",
+                        effort=self._effort,
+                        temperature=0,
+                        on_usage=on_usage,
+                    )
+                    second = validate_semantic_response(
+                        second_raw,
+                        entry=entry,
+                        candidates=candidates,
+                        blocks=blocks,
+                        strong_judge_agrees=True,
+                    )
+                    recheck_op.accept()
                 # Подтверждением считается только тот же раздел: судья, уехавший
                 # в другой раздел, не перепроверил вердикт первого прохода, а
                 # выдал свой собственный — независимой проверки у такого раздела

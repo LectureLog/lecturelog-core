@@ -44,6 +44,7 @@ from lecturelog.infrastructure.export.structure import build_structure, result_k
 from lecturelog.infrastructure.export.zip_utils import zip_dir
 from lecturelog.infrastructure.frames.binding import bind_frames_to_sections
 from lecturelog.infrastructure.frames.placement import place_slides_in_sections
+from lecturelog.infrastructure.llm.telemetry import RouterTelemetrySink, bind_task_telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,7 @@ class PipelineService:
         ingestor: MediaIngestor | None = None,
         webhook_notifier: WebhookNotifier | None = None,
         storage: Storage | None = None,
+        telemetry: RouterTelemetrySink | None = None,
     ):
         self._repo = repository
         self._transcriber = transcriber
@@ -78,6 +80,7 @@ class PipelineService:
         # Хранилище лекций: исходник-внутрь (s3_object) и результат-наружу папкой
         # объектов под results/<task_id>/. None — автономия (результат: локальный zip).
         self._storage = storage
+        self._telemetry = telemetry
 
     async def _set(
         self,
@@ -127,6 +130,23 @@ class PipelineService:
         await self._repo.update(task)
 
     async def run(
+        self,
+        task: Task,
+        source: MediaSource,
+        slide_provider: SlideProvider | None,
+        work_dir: Path,
+        video_slide_provider_factory: Callable[[Path, Path], SlideProvider] | None = None,
+    ) -> str:
+        with bind_task_telemetry(task.task_id, self._telemetry):
+            return await self._run_in_context(
+                task=task,
+                source=source,
+                slide_provider=slide_provider,
+                work_dir=work_dir,
+                video_slide_provider_factory=video_slide_provider_factory,
+            )
+
+    async def _run_in_context(
         self,
         task: Task,
         source: MediaSource,

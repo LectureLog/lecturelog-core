@@ -18,6 +18,7 @@ from lecturelog.domain.slides import (
     StructurizeResult,
 )
 from lecturelog.infrastructure.llm.llm_client import LlmClient
+from lecturelog.infrastructure.llm.telemetry import llm_operation
 from lecturelog.infrastructure.slides.alignment.anchoring import anchor_assignment
 from lecturelog.infrastructure.slides.alignment.catalog import (
     detect_boilerplate_lines,
@@ -228,15 +229,18 @@ class GeminiStructurizer(Structurizer):
 
         try:
             async with semaphore:
-                raw = await self._gemini.call(
-                    prompt=f"{split_prompt_template}\n{fragment}",
-                    models=self._subsplit_models,
-                    on_usage=on_usage,
-                    effort=self._effort_subsplit,
-                )
-            sections = _parse_json(raw)
-            if not isinstance(sections, list) or not sections:
-                raise ValueError("Ответ subsplit должен быть непустым JSON-массивом")
+                with llm_operation(stage="subsplit", work_unit=f"topic:{topic_index}") as op:
+                    raw = await self._gemini.call(
+                        prompt=f"{split_prompt_template}\n{fragment}",
+                        models=self._subsplit_models,
+                        on_usage=on_usage,
+                        effort=self._effort_subsplit,
+                    )
+                    sections = _parse_json(raw)
+                    if not isinstance(sections, list) or not sections:
+                        op.reject("schema_error")
+                        raise ValueError("Ответ subsplit должен быть непустым JSON-массивом")
+                    op.accept()
             return (topic_index, sections)
         except Exception as error:
             # Fallback: тема целиком = одна секция
@@ -274,16 +278,21 @@ class GeminiStructurizer(Structurizer):
 
         try:
             async with semaphore:
-                raw = await self._gemini.call(
-                    prompt=prompt,
-                    models=self._subsplit_models,
-                    images=topic_slide_bytes,
-                    on_usage=on_usage,
-                    effort=self._effort_subsplit,
-                )
-            parsed = _parse_json(raw)
-            if not isinstance(parsed, dict):
-                return (topic_index, {})
+                with llm_operation(
+                    stage="slide_match_sections", work_unit=f"topic:{topic_index}"
+                ) as op:
+                    raw = await self._gemini.call(
+                        prompt=prompt,
+                        models=self._subsplit_models,
+                        images=topic_slide_bytes,
+                        on_usage=on_usage,
+                        effort=self._effort_subsplit,
+                    )
+                    parsed = _parse_json(raw)
+                    if not isinstance(parsed, dict):
+                        op.reject("schema_error")
+                        return (topic_index, {})
+                    op.accept()
 
             # Преобразуем локальные индексы слайдов в глобальные
             llm_global: dict[int, list[int]] = {}
@@ -340,13 +349,15 @@ class GeminiStructurizer(Structurizer):
         ]
 
         async with semaphore:
-            content = await self._gemini.call(
-                prompt=prompt,
-                models=self._render_models,
-                images=related_images if related_images else None,
-                on_usage=on_usage,
-                effort=self._effort_render,
-            )
+            with llm_operation(stage="render", work_unit=f"section:{global_index}") as op:
+                content = await self._gemini.call(
+                    prompt=prompt,
+                    models=self._render_models,
+                    images=related_images if related_images else None,
+                    on_usage=on_usage,
+                    effort=self._effort_render,
+                )
+                op.accept()
         return (
             global_index,
             Section(
@@ -389,15 +400,18 @@ class GeminiStructurizer(Structurizer):
         # ── Этап 1: Topic split (0% → 10%) ─────────────────────────
         await _emit_progress(on_progress, 2)
         split_topics_prompt = f"{self._read_prompt('split_topics_v1.md')}\n{srt_content}"
-        split_raw = await self._gemini.call(
-            prompt=split_topics_prompt,
-            models=self._split_models,
-            on_usage=on_usage,
-            effort=self._effort_split,
-        )
-        topics_data = _parse_json(split_raw)
-        if not isinstance(topics_data, list):
-            raise ValueError("Ответ split_topics должен быть JSON-массивом")
+        with llm_operation(stage="split_topics", work_unit="lecture") as op:
+            split_raw = await self._gemini.call(
+                prompt=split_topics_prompt,
+                models=self._split_models,
+                on_usage=on_usage,
+                effort=self._effort_split,
+            )
+            topics_data = _parse_json(split_raw)
+            if not isinstance(topics_data, list):
+                op.reject("schema_error")
+                raise ValueError("Ответ split_topics должен быть JSON-массивом")
+            op.accept()
         # Конец темы нужен уже для нарезки фрагмента под subsplit.
         _repair_section_timeline([topics_data], srt_content)
         await _emit_progress(on_progress, 10)
@@ -473,16 +487,20 @@ class GeminiStructurizer(Structurizer):
             rough_prompt = self._read_prompt("slide_match_topics_v1.md")
             topics_json = json.dumps(topics_data, ensure_ascii=False)
             rough_prompt = f"{rough_prompt}\n\nТемы лекции:\n{topics_json}"
-            rough_raw = await self._gemini.call(
-                prompt=rough_prompt,
-                models=self._subsplit_models,
-                images=slide_bytes,
-                on_usage=on_usage,
-                effort=self._effort_subsplit,
-            )
-            rough_mapping = _parse_json(rough_raw)
-            if not isinstance(rough_mapping, dict):
-                rough_mapping = {}
+            with llm_operation(stage="slide_match_topics", work_unit="lecture") as op:
+                rough_raw = await self._gemini.call(
+                    prompt=rough_prompt,
+                    models=self._subsplit_models,
+                    images=slide_bytes,
+                    on_usage=on_usage,
+                    effort=self._effort_subsplit,
+                )
+                rough_mapping = _parse_json(rough_raw)
+                if not isinstance(rough_mapping, dict):
+                    op.reject("schema_error")
+                    rough_mapping = {}
+                else:
+                    op.accept()
 
             topic_slides: list[list[int]] = []
             for i in range(len(topics_data)):
