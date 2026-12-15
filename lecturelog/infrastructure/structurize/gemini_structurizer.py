@@ -219,6 +219,55 @@ def validate_subsplit_sections(
     return normalized
 
 
+def _extract_repairable_subsplit_sections(raw_text: str) -> list[dict[str, Any]] | None:
+    """Извлечь подтемы для downstream-починки `_repair_section_timeline`/`snap_sections_to_cues`.
+
+    Используется только после исчерпания локальных повторов на дефектах границ/покрытия:
+    сохраняет разбиение с валидными русскими заголовками и монотонными `start`, чтобы
+    не схлопывать всю тему в одну секцию там, где соседние границы и привязка реплик
+    способны безопасно восстановить таймлайн.
+    """
+    try:
+        parsed = _parse_json(raw_text)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(parsed, list) or not parsed:
+        return None
+    result: list[dict[str, Any]] = []
+    prev_start_s: float | None = None
+    for item in parsed:
+        if not isinstance(item, dict):
+            return None
+        raw_title = item.get("title")
+        raw_start = item.get("start")
+        if not isinstance(raw_title, str) or not raw_title.strip():
+            return None
+        title = raw_title.strip()
+        if not _CYRILLIC_RE.search(title):
+            return None
+        if not isinstance(raw_start, str) or not raw_start.strip():
+            return None
+        try:
+            start_s = parse_srt_time(raw_start)
+        except (ValueError, TypeError):
+            return None
+        if start_s < 0 or (prev_start_s is not None and start_s < prev_start_s):
+            return None
+        prev_start_s = start_s
+        entry: dict[str, Any] = {"title": title, "start": raw_start.strip()}
+        raw_end = item.get("end")
+        if raw_end not in (None, ""):
+            if not isinstance(raw_end, str):
+                return None
+            try:
+                parse_srt_time(raw_end)
+            except (ValueError, TypeError):
+                return None
+            entry["end"] = raw_end.strip()
+        result.append(entry)
+    return result
+
+
 def _repair_section_timeline(
     topics_sections: list[list[dict[str, Any]]],
     srt_content: str,
@@ -610,6 +659,8 @@ class GeminiStructurizer(Structurizer):
                         )
                         actual_model = repaired_model
                         actual_effort = repaired_effort
+                        defect_reason = repair_reason
+                        raw = repair_raw
                 else:
                     # Fallback в одну секцию только при локальном дефекте ответа модели;
                     # транспортные/квотные/auth ошибки LLM пробрасываются и останавливают стадию.
@@ -619,6 +670,16 @@ class GeminiStructurizer(Structurizer):
                         defect_reason,
                         error,
                     )
+                if defect_reason in {"invalid_boundaries", "incomplete_coverage"}:
+                    repairable = _extract_repairable_subsplit_sections(raw)
+                    if repairable is not None:
+                        return (
+                            topic_index,
+                            repairable,
+                            actual_model,
+                            actual_effort,
+                            True,
+                        )
                 return (
                     topic_index,
                     [{"title": str(topic_data["title"]), "start": start, "end": end}],
