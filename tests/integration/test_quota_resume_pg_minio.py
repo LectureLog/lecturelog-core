@@ -233,7 +233,7 @@ class _QuotaBackedScriptedLlm:
             model=models[0],
             required_requests=required_requests,
         )
-        if not decision.allowed:
+        if not decision.granted:
             if decision.reason == "rpd_zero_limit":
                 raise LlmCallError(
                     "Zero RPD limit",
@@ -446,7 +446,7 @@ def _make_pacer(
             QuotaScope("default", "google/gemini-2.5-flash-lite"): lim,
         },
     )
-    cooldown = ModelCooldown(clock=clock.unix_now)
+    cooldown = ModelCooldown(time_func=clock.unix_now)
     return GlobalQuotaPacer(
         store=store,
         policy=policy,
@@ -465,6 +465,9 @@ def _make_structurizer(llm: _QuotaBackedScriptedLlm) -> GeminiStructurizer:
         render_lite_models=["google/gemini-2.5-flash-lite"],
         slide_catalog_models=["google/gemini-2.5-flash"],
         slide_verify_models=["google/gemini-2.5-flash"],
+        effort_split="low",
+        effort_subsplit="low",
+        effort_render="low",
         concurrency_subsplit=1,
         concurrency_render=1,
         prompts_dir=_PROMPTS_DIR,
@@ -485,11 +488,11 @@ async def _submit_via_api(
     app.dependency_overrides[deps.get_storage] = lambda: storage
     app.dependency_overrides[deps.get_worker] = lambda: worker
     app.dependency_overrides[deps.get_work_dir] = lambda: work_dir
-    app.dependency_overrides[deps.get_frames_provider_factory] = lambda: None
+    app.state.frames_provider_factory = None
     transport = httpx.ASGITransport(app=app)
     client = httpx.AsyncClient(transport=transport, base_url="http://test")
     resp = await client.post("/api/v1/tasks", files=files, data=data or {})
-    assert resp.status_code == 202, resp.text
+    assert resp.status_code == 200, resp.text
     return resp.json()["task_id"], client, app
 
 
@@ -592,7 +595,7 @@ async def test_rpd_partial_sections_defers_frees_worker_restarts_and_resumes_tex
             "/api/v1/tasks",
             files={"audio": ("lecture_b.mp3", b"audio-b-bytes", "audio/mpeg")},
         )
-        assert resp_b.status_code == 202
+        assert resp_b.status_code == 200
         task_b = resp_b.json()["task_id"]
         await worker1._queue.join()
         assert (await repo.get(task_b)).status == TaskStatus.DONE
@@ -665,7 +668,7 @@ async def test_rpd_partial_sections_defers_frees_worker_restarts_and_resumes_tex
             # Zero repeated calls for STT, split, subsplit, or already-checkpointed section:0!
             assert transcriber2.calls == 0
             called_pairs = [(st, wu) for st, wu, _ in llm2.calls]
-            assert ("split_topics", "split") not in called_pairs
+            assert ("split_topics", "lecture") not in called_pairs
             assert not any(st == "subsplit" for st, _ in called_pairs)
             assert ("render", "section:0") not in called_pairs
             assert ("render", "section:1") in called_pairs
@@ -710,8 +713,8 @@ async def test_video_and_deck_modes_resume_after_rpd_and_work_dir_wipe_without_r
 
     # --- 1) Video mode ---
     video_path = tmp_path / "lecture.mp4"
-    frames = speaker_frames(1) + slides_frames(1, title="Architecture") + board_frames(1)
-    write_video(video_path, frames, fps=1)
+    frames = speaker_frames(1) + slides_frames(1, secs_per_slide=2) + board_frames(1)
+    write_video(frames, video_path, fps=1)
 
     pacer_v1 = _make_pacer(session_factory, clock)
     llm_v1 = _QuotaBackedScriptedLlm(
@@ -731,7 +734,7 @@ async def test_video_and_deck_modes_resume_after_rpd_and_work_dir_wipe_without_r
             effort="low",
             classify_models=["google/gemini-2.5-flash"],
             classify_effort="low",
-            tuning=FramesTuning(sample_interval_sec=1.0),
+            tuning=FramesTuning(analysis_fps=1.0),
         )
 
     service_v1 = PipelineService(
@@ -765,7 +768,7 @@ async def test_video_and_deck_modes_resume_after_rpd_and_work_dir_wipe_without_r
         app.dependency_overrides[deps.get_storage] = lambda: storage
         app.dependency_overrides[deps.get_worker] = lambda: worker_v1
         app.dependency_overrides[deps.get_work_dir] = lambda: work_dir
-        app.dependency_overrides[deps.get_frames_provider_factory] = lambda: frames_factory_v1
+        app.state.frames_provider_factory = frames_factory_v1
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
@@ -773,7 +776,7 @@ async def test_video_and_deck_modes_resume_after_rpd_and_work_dir_wipe_without_r
                 "/api/v1/tasks",
                 files={"video": ("lecture.mp4", video_path.read_bytes(), "video/mp4")},
             )
-            assert resp.status_code == 202, resp.text
+            assert resp.status_code == 200, resp.text
             video_task_id = resp.json()["task_id"]
         await worker_v1._queue.join()
         assert (await repo.get(video_task_id)).status == TaskStatus.WAITING_QUOTA
@@ -799,7 +802,7 @@ async def test_video_and_deck_modes_resume_after_rpd_and_work_dir_wipe_without_r
             effort="low",
             classify_models=["google/gemini-2.5-flash"],
             classify_effort="low",
-            tuning=FramesTuning(sample_interval_sec=1.0),
+            tuning=FramesTuning(analysis_fps=1.0),
         )
 
     service_v2 = PipelineService(
@@ -1060,7 +1063,7 @@ async def test_simultaneous_wakeup_stagger_brief_pause_wait_deadline_48h_and_zer
     llm_zero = _QuotaBackedScriptedLlm(
         pacer=pacer,
         clock=clock,
-        zero_limit_on={("split_topics", "split")},
+        zero_limit_on={("split_topics", "lecture")},
     )
     service = PipelineService(
         repository=repo,
@@ -1115,12 +1118,12 @@ async def test_simultaneous_wakeup_stagger_brief_pause_wait_deadline_48h_and_zer
 
         # 4) Invalid key (auth_error) fails immediately (INTERNAL, never WAITING_QUOTA).
         llm_zero._zero_limit_on.clear()
-        llm_zero._auth_fail_on.add(("split_topics", "split"))
+        llm_zero._auth_fail_on.add(("split_topics", "lecture"))
         resp_auth = await client_z.post(
             "/api/v1/tasks",
             files={"audio": ("auth.mp3", b"auth-audio", "audio/mpeg")},
         )
-        assert resp_auth.status_code == 202
+        assert resp_auth.status_code == 200
         auth_tid = resp_auth.json()["task_id"]
         await worker._queue.join()
         auth_row = await repo.get(auth_tid)
@@ -1182,7 +1185,7 @@ async def test_delete_during_waiting_quota_and_rollback_with_queued_waiting_task
             "/api/v1/tasks",
             files={"audio": ("to_keep.mp3", b"keep-audio", "audio/mpeg")},
         )
-        assert keep_resp.status_code == 202
+        assert keep_resp.status_code == 200
         keep_tid = keep_resp.json()["task_id"]
         await worker1._queue.join()
 
@@ -1251,7 +1254,7 @@ async def test_delete_during_waiting_quota_and_rollback_with_queued_waiting_task
 
         # New task hitting RPD under quota_defer_enabled=False fails immediately with RATE_LIMIT.
         llm2._allow_after = clock() + timedelta(hours=12)
-        llm2._rpd_fail_on.add(("split_topics", "split"))
+        llm2._rpd_fail_on.add(("split_topics", "lecture"))
         new_tid, client2, _ = await _submit_via_api(
             repo=repo,
             storage=storage,
