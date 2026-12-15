@@ -94,18 +94,22 @@ def test_create_audio_returns_task_id(client):
 
 
 def test_create_with_s3_key_creates_s3_object_source(client):
+    client._storage.objects["uploads/abc/lecture.mp3"] = b"audio-bytes"
     r = client.post(
         "/api/v1/tasks",
         data={"s3_key": "uploads/abc/lecture.mp3", "media": "audio"},
     )
     assert r.status_code == 200
+    task_id = r.json()["task_id"]
     job = client._worker.jobs[-1]
     assert job.source.kind == "s3_object"
-    assert job.source.key == "uploads/abc/lecture.mp3"
+    assert job.source.key == f"tasks/{task_id}/inputs/media/lecture.mp3"
     assert job.source.media == "audio"
+    assert client._storage.objects[job.source.key] == b"audio-bytes"
 
 
 def test_create_with_s3_key_persists_source_key(client, repo):
+    client._storage.objects["uploads/abc/lecture.mp3"] = b"audio-bytes"
     r = client.post(
         "/api/v1/tasks",
         data={"s3_key": "uploads/abc/lecture.mp3", "media": "audio"},
@@ -122,6 +126,7 @@ def test_create_audio_has_no_source_key(client, repo):
 
 
 def test_create_with_s3_key_video(client):
+    client._storage.objects["uploads/abc/lec.mp4"] = b"video-bytes"
     r = client.post(
         "/api/v1/tasks",
         data={"s3_key": "uploads/abc/lec.mp4", "media": "video"},
@@ -480,6 +485,8 @@ def test_delete_existing_returns_204_and_cleans_all(client, repo):
     client._storage.objects["results/t/output/конспект.md"] = b"md"
     client._storage.objects["results/t/output/audio/0.mp3"] = b"m"
     client._storage.objects["results-tmp/t/abc.zip"] = b"tmp"
+    client._storage.objects["tasks/t/inputs/media/lec.mp3"] = b"durable-src"
+    client._storage.objects["tasks/t/inputs/deck/slides.pdf"] = b"deck"
     client._storage.objects["uploads/u/lec.mp3"] = b"src"
 
     r = client.delete("/api/v1/tasks/t")

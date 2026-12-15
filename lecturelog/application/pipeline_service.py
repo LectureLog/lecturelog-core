@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import logging
@@ -8,6 +9,11 @@ import traceback
 from collections.abc import Callable
 from pathlib import Path
 
+from lecturelog.application.durable_inputs import (
+    TaskInputStore,
+    parse_manifest,
+    verify_local_artifact,
+)
 from lecturelog.application.error_classifier import classify_error
 from lecturelog.application.factories import cutter_factory
 from lecturelog.application.progress_plan import ProgressPlan
@@ -19,6 +25,7 @@ from lecturelog.domain.media_source import (
     MediaSource,
     S3ObjectSource,
     VideoFileSource,
+    VideoUrlSource,
     is_video_source,
 )
 from lecturelog.domain.models import Task
@@ -45,6 +52,7 @@ from lecturelog.infrastructure.export.zip_utils import zip_dir
 from lecturelog.infrastructure.frames.binding import bind_frames_to_sections
 from lecturelog.infrastructure.frames.placement import place_slides_in_sections
 from lecturelog.infrastructure.llm.telemetry import RouterTelemetrySink, bind_task_telemetry
+from lecturelog.infrastructure.slides.document_provider import DocumentSlideProvider
 
 logger = logging.getLogger(__name__)
 
@@ -154,17 +162,6 @@ class PipelineService:
         work_dir: Path,
         video_slide_provider_factory: Callable[[Path, Path], SlideProvider] | None = None,
     ) -> str:
-        # Граница S3-вход: если источник — ключ в MinIO, скачиваем его в локальный
-        # scratch и нормализуем в обычный локальный Audio/VideoFile-источник.
-        # Дальше пайплайн работает как с приложенным файлом (внутренние стадии не трогаем).
-        if isinstance(source, S3ObjectSource):
-            local_src = work_dir / "src" / Path(source.key).name
-            await self._storage.download_file(source.key, local_src)
-            if source.media == "video":
-                source = VideoFileSource(path=local_src)
-            else:
-                source = AudioSource(path=local_src)
-
         is_video = is_video_source(source)
         plan = ProgressPlan.for_video() if is_video else self._plan_factory()
 
@@ -181,6 +178,44 @@ class PipelineService:
             acc.record_llm("structurize", payload)
 
         try:
+            manifest = parse_manifest(task.input_manifest)
+            input_store = TaskInputStore(self._storage) if self._storage is not None else None
+
+            # Проверка целостности приложенной колоды (если есть в манифесте).
+            if (
+                manifest is not None
+                and manifest.deck_artifact is not None
+                and isinstance(slide_provider, DocumentSlideProvider)
+            ):
+                verify_local_artifact(
+                    slide_provider.slides_path,
+                    manifest.deck_artifact,
+                    label="deck",
+                )
+
+            # Граница S3-вход: при наличии зафиксированного снапшота в манифесте всегда
+            # читаем именно его с проверкой SHA-256 (независимо от очистки uploads/).
+            if isinstance(source, S3ObjectSource):
+                if manifest is not None and manifest.media_artifact is not None:
+                    local_src = await input_store.download_verified_artifact(
+                        manifest.media_artifact,
+                        work_dir / "src" / manifest.media_artifact.filename,
+                        label="media",
+                    )
+                else:
+                    local_src = work_dir / "src" / Path(source.key).name
+                    await self._storage.download_file(source.key, local_src)
+                if source.media == "video":
+                    source = VideoFileSource(path=local_src)
+                else:
+                    source = AudioSource(path=local_src)
+            elif (
+                isinstance(source, (AudioSource, VideoFileSource))
+                and manifest is not None
+                and manifest.media_artifact is not None
+            ):
+                verify_local_artifact(source.path, manifest.media_artifact, label="media")
+
             # Видео: источник аудио для транскрибации — извлечённая дорожка,
             # источник для нарезки — скачанное/локальное видео. Для аудио оба = source.path.
             if is_video:
@@ -191,7 +226,38 @@ class PipelineService:
                     progress=0,
                     error=None,
                 )
-                local_video = await self._ingestor.ingest(source, output_dir=work_dir / "video_src")
+                if (
+                    isinstance(source, VideoUrlSource)
+                    and manifest is not None
+                    and manifest.media_artifact is not None
+                    and input_store is not None
+                ):
+                    # Видео по ссылке уже зафиксировано в хранилище — повторно по URL не качаем.
+                    local_video = await input_store.download_verified_artifact(
+                        manifest.media_artifact,
+                        work_dir / "video_src" / manifest.media_artifact.filename,
+                        label="media",
+                    )
+                    source = VideoFileSource(path=local_video)
+                else:
+                    local_video = await self._ingestor.ingest(
+                        source, output_dir=work_dir / "video_src"
+                    )
+                    if isinstance(source, VideoUrlSource) and input_store is not None:
+                        # До извлечения аудио и первой генерации фиксируем скачанное видео
+                        # в долговечном хранилище с SHA-256 и обновляем манифест в БД.
+                        captured_ref = await input_store.capture_video_url_media(task, local_video)
+                        try:
+                            await self._repo.update(task)
+                        except Exception:
+                            # Не маскируем исходный сбой БД при очистке захваченного видео.
+                            with contextlib.suppress(Exception):
+                                await self._storage.delete_prefix(
+                                    f"tasks/{task.task_id}/inputs/captured/"
+                                )
+                            raise
+                        manifest = parse_manifest(task.input_manifest)
+                        _ = captured_ref
 
                 await self._set(
                     task,

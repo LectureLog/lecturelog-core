@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 
+from lecturelog.domain.durable_inputs import task_artifacts_prefix
 from lecturelog.domain.ports import Storage, TaskRepository
 
 
@@ -31,6 +32,9 @@ class DeleteTaskUseCase:
         # results-tmp/<task_id>/ — временные zip от /result-url; чистим немедленно
         # (lifecycle MinIO на префикс results-tmp/ — страховка от orphan вне DELETE).
         await self._storage.delete_prefix(f"results-tmp/{task_id}/")
+
+        # tasks/<task_id>/ — долговечные входы и промежуточные артефакты задачи.
+        await self._storage.delete_prefix(task_artifacts_prefix(task_id))
 
         # uploads-исходник чистим только если ключ сохранён; удаляем всю
         # папку загрузки uploads/<uuid>/, а не единственный объект.

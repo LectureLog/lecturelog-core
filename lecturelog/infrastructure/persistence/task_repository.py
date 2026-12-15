@@ -33,6 +33,7 @@ class PostgresTaskRepository(TaskRepository):
                 fresh = task_to_row(task)
                 for col in (
                     "source_kind",
+                    "source_key",
                     "status",
                     "stage",
                     "progress_pct",
@@ -40,6 +41,7 @@ class PostgresTaskRepository(TaskRepository):
                     "error_code",
                     "result_path",
                     "usage",
+                    "input_manifest",
                     "created_at",
                     "updated_at",
                 ):

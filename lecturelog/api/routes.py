@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import shutil
 from pathlib import Path, PurePosixPath
 from typing import Annotated
@@ -30,47 +31,35 @@ from lecturelog.api.schemas import (
     UploadUrlRequest,
     UploadUrlResponse,
 )
+from lecturelog.application.durable_inputs import TaskInputStore
 from lecturelog.application.use_cases.create_task import CreateTaskUseCase
 from lecturelog.application.use_cases.delete_task import DeleteTaskUseCase
 from lecturelog.application.use_cases.get_result import GetResultUseCase
 from lecturelog.application.use_cases.get_status import GetStatusUseCase
 from lecturelog.application.use_cases.get_transcript import GetTranscriptUseCase
 from lecturelog.application.worker import PipelineJob
+from lecturelog.domain.durable_inputs import task_artifacts_prefix
 from lecturelog.domain.enums import TaskStatus
-from lecturelog.domain.exceptions import ResultNotReady, TranscribeFailed
-from lecturelog.domain.media_source import (
-    AudioSource,
-    S3ObjectSource,
-    VideoFileSource,
-    VideoUrlSource,
+from lecturelog.domain.exceptions import (
+    DurableInputPersistError,
+    InvalidSource,
+    ResultNotReady,
+    TranscribeFailed,
 )
 from lecturelog.infrastructure.export.structure import transcript_result_key
 from lecturelog.infrastructure.export.zip_utils import zip_dir
 from lecturelog.infrastructure.media.url_utils import is_url
-from lecturelog.infrastructure.slides.document_provider import DocumentSlideProvider
 from lecturelog.infrastructure.srt import srt_to_plain_text
 from lecturelog.infrastructure.youtube.cookie_validation import (
     InvalidCookieFormat,
     validate_netscape_cookies,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1")
 
 # Защита от заливки мусора: cookies.txt всегда мал (десятки КБ).
 _MAX_COOKIE_BYTES = 1 * 1024 * 1024  # 1 МБ
-
-# Размер чанка для стриминговой записи UploadFile на диск:
-# .read() без аргумента грузит весь файл в RAM, что недопустимо на больших медиа.
-_UPLOAD_CHUNK = 1024 * 1024
-
-
-async def _save_upload(upload: UploadFile, target: Path) -> None:
-    with target.open("wb") as f:
-        while True:
-            chunk = await upload.read(_UPLOAD_CHUNK)
-            if not chunk:
-                break
-            f.write(chunk)
 
 
 def _transcript_srt_path(work_dir: Path, task_id: str) -> Path:
@@ -123,6 +112,7 @@ async def create_task(
     slides: Annotated[UploadFile | None, File()] = None,
     no_slides: Annotated[bool, Form()] = False,
     repository=Depends(get_repository),
+    storage=Depends(get_storage),
     worker=Depends(get_worker),
     work_dir: Path = Depends(get_work_dir),
 ):
@@ -153,77 +143,77 @@ async def create_task(
             content={"detail": "s3_key должен быть в uploads/"},
         )
 
-    media_upload = audio if audio is not None else video
+    task_id = uuid4().hex
+    task_dir = work_dir / task_id
+    input_store = TaskInputStore(storage)
+    frames_factory = request.app.state.frames_provider_factory
 
-    async def enqueue(task_id: str) -> None:
-        task_dir = work_dir / task_id
-        task_dir.mkdir(parents=True, exist_ok=True)
-
-        # Источник: сохраняем загруженный файл (audio/video) на диск; для video_url
-        # файла нет — его скачает ingestor внутри pipeline; для s3_key исходник уже
-        # в MinIO (uploads/) — его скачает pipeline по ключу.
-        if s3_key is not None:
-            source = S3ObjectSource(key=s3_key, media=media or "audio")
-        elif video_url is not None:
-            source = VideoUrlSource(url=video_url)
-        else:
-            media_path = task_dir / (media_upload.filename or "media.bin")
-            await _save_upload(media_upload, media_path)
-            source = (
-                VideoFileSource(path=media_path)
-                if video is not None
-                else AudioSource(path=media_path)
+    async def _compensate_intake_failure() -> None:
+        # Компенсирующая очистка: не оставляем бесхозных объектов в хранилище
+        # и локальных файлов при отказе записи в MinIO, БД или очередь.
+        try:
+            await storage.delete_prefix(task_artifacts_prefix(task_id))
+        except Exception as cleanup_exc:  # noqa: BLE001 — не маскируем исходную ошибку
+            logger.warning(
+                "Компенсирующая очистка хранилища для task=%s не удалась: %s",
+                task_id,
+                cleanup_exc.__class__.__name__,
             )
+        shutil.rmtree(task_dir, ignore_errors=True)
 
-        # Документ-провайдер можно собрать сразу (файл приложен).
-        document_provider = None
-        if slides is not None:
-            slides_path = task_dir / (slides.filename or "slides.bin")
-            await _save_upload(slides, slides_path)
-            document_provider = DocumentSlideProvider(slides_path=slides_path)
-
-        # Стадия кадров из видео: фабрика создаётся в lifespan (None, если выключена).
-        video_slide_provider_factory = request.app.state.frames_provider_factory
-
-        # Три режима слайдов: no_slides гасит оба провайдера; документ приоритетнее
-        # видео; отложенный видео-провайдер строит pipeline после ingest.
-        if no_slides:
-            document_provider = None
-            video_slide_provider_factory = None
-
-        task = await repository.get(task_id)
-        await worker.enqueue(
-            PipelineJob(
-                task_id=task_id,
-                task=task,
-                source=source,
-                slide_provider=document_provider,
-                work_dir=task_dir,
-                video_slide_provider_factory=video_slide_provider_factory,
-            )
+    try:
+        # Сначала фиксируем все входы и колоду в долговечном хранилище (tasks/<id>/inputs/),
+        # затем пишем строку задачи в БД и ставим в очередь. Ответ API идёт только после этого.
+        intake = await input_store.persist_intake(
+            task_id=task_id,
+            work_dir=work_dir,
+            audio=audio,
+            video=video,
+            video_url=video_url,
+            s3_key=s3_key,
+            s3_media=media or "audio",
+            slides=slides,
+            no_slides=no_slides,
+            frames_provider_factory=frames_factory,
         )
 
-    # Источник для use-case нужен только ради source.kind (Task.source_kind);
-    # реальные пути собираются в enqueue, когда известен task_id.
-    if s3_key is not None:
-        kind_source = S3ObjectSource(key=s3_key, media=media or "audio")
-    elif video_url is not None:
-        kind_source = VideoUrlSource(url=video_url)
-    elif video is not None:
-        kind_source = VideoFileSource(path=Path("placeholder.bin"))
-    else:
-        kind_source = AudioSource(path=Path("placeholder.bin"))
+        async def enqueue(created_task_id: str) -> None:
+            task = await repository.get(created_task_id)
+            await worker.enqueue(
+                PipelineJob(
+                    task_id=created_task_id,
+                    task=task,
+                    source=intake.source,
+                    slide_provider=intake.slide_provider,
+                    work_dir=intake.work_dir,
+                    video_slide_provider_factory=intake.video_slide_provider_factory,
+                )
+            )
 
-    use_case = CreateTaskUseCase(repository=repository, enqueue=enqueue)
-    # source_key сохраняем только для s3-источника (uploads/...), чтобы DELETE
-    # позже мог удалить исходник; для остальных источников исходного объекта в
-    # MinIO нет.
-    task_id = await use_case.execute(
-        source=kind_source,
-        slides_path=None,
-        source_key=s3_key if s3_key is not None else None,
-    )
-    return CreateTaskResponse(task_id=task_id)
+        use_case = CreateTaskUseCase(repository=repository, enqueue=enqueue)
+        # source_key сохраняем только для s3-источника (uploads/...), чтобы DELETE
+        # позже мог удалить исходник; для остальных источников исходного объекта в
+        # MinIO нет.
+        created_id = await use_case.execute(
+            source=intake.source,
+            slides_path=intake.deck_path,
+            source_key=s3_key if s3_key is not None else None,
+            task_id=task_id,
+            input_manifest=intake.manifest.model_dump(mode="json"),
+        )
+    except InvalidSource:
+        await _compensate_intake_failure()
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Отказ долговечного приёма task=%s: %s",
+            task_id,
+            exc.__class__.__name__,
+        )
+        await _compensate_intake_failure()
+        raise DurableInputPersistError() from exc
+
+    return CreateTaskResponse(task_id=created_id)
 
 
 @router.post(

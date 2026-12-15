@@ -42,5 +42,7 @@ class Task(BaseModel):
     error_code: ErrorCode | None = None
     result_path: str | None = None
     usage: dict = Field(default_factory=dict)
+    # Версионированный манифест долговечных входов задачи (None для прежних задач).
+    input_manifest: dict | None = None
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)

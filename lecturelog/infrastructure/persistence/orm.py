@@ -29,6 +29,8 @@ class TaskRow(Base):
     result_path: Mapped[str | None] = mapped_column(String, nullable=True)
     # Портативный JSON (а не JSONB) — guard-тест строит схему на SQLite.
     usage: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Версионированный манифест долговечных входов (nullable для совместимости со старыми строками).
+    input_manifest: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -57,6 +59,7 @@ def task_to_row(task: Task) -> TaskRow:
         error_code=task.error_code.value if task.error_code else None,
         result_path=task.result_path,
         usage=task.usage,
+        input_manifest=task.input_manifest,
         created_at=task.created_at,
         updated_at=task.updated_at,
     )
@@ -74,6 +77,7 @@ def row_to_task(row: TaskRow) -> Task:
         error_code=ErrorCode(row.error_code) if row.error_code else None,
         result_path=row.result_path,
         usage=row.usage or {},
+        input_manifest=row.input_manifest,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )

@@ -44,6 +44,22 @@ class InvalidSource(DomainError):
         super().__init__(message)
 
 
+class InputIntegrityError(DomainError):
+    """Нарушение целостности зафиксированного входа (несовпадение SHA-256 или битый манифест)."""
+
+    def __init__(self, detail: str):
+        super().__init__(f"Нарушена целостность входа задачи: {detail}")
+        self.detail = detail
+
+
+class DurableInputPersistError(DomainError):
+    """Сбой долговечного сохранения входов при приёме задачи."""
+
+    def __init__(self, detail: str = "Не удалось сохранить входные материалы задачи"):
+        super().__init__(detail)
+        self.detail = detail
+
+
 class MediaIngestReason(StrEnum):
     NOT_FOUND = "not_found"
     AUTH_REQUIRED = "auth_required"
