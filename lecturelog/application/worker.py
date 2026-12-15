@@ -19,7 +19,7 @@ from lecturelog.domain.enums import ErrorCode, TaskStatus
 from lecturelog.domain.exceptions import InputIntegrityError, TaskOwnershipLost
 from lecturelog.domain.media_source import MediaSource
 from lecturelog.domain.models import Task, TaskLease
-from lecturelog.domain.ports import SlideProvider, Storage, TaskRepository
+from lecturelog.domain.ports import SlideProvider, Storage, TaskRepository, WebhookNotifier
 
 logger = logging.getLogger(__name__)
 
@@ -49,11 +49,20 @@ def _is_task_id(name: str) -> bool:
     return _TASK_ID_RE.fullmatch(name) is not None
 
 
-def _safe_task_dir(path: Path, work_root: Path) -> bool:
+def safe_task_dir(path: Path, work_root: Path) -> bool:
     """Каталог задачи: имя - task_id, не symlink, прямой потомок work_root."""
     if not _is_task_id(path.name) or path.is_symlink():
         return False
     return path.resolve().parent == work_root.resolve()
+
+
+async def _await_uninterruptible(coro) -> None:
+    """Дождаться корутины финализации (например, release_lease) даже при повторной отмене."""
+    task = asyncio.ensure_future(coro)
+    while not task.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.shield(task)
+    await task
 
 
 def write_terminal_marker(work_dir: Path, status: TaskStatus, clock: Clock = utc_now) -> None:
@@ -247,7 +256,7 @@ class WorkDirSweeper:
         return deleted
 
     async def _sweep_one(self, entry: Path) -> bool:
-        if not _safe_task_dir(entry, self._root):
+        if not safe_task_dir(entry, self._root):
             return False
         task = await self._repo.get(entry.name)
         now = _as_utc(self._clock())
@@ -292,6 +301,7 @@ class PipelineWorker:
         storage: Storage | None = None,
         work_dir: Path | None = None,
         frames_provider_factory: Callable[[Path, Path], SlideProvider] | None = None,
+        webhook_notifier: WebhookNotifier | None = None,
         owner_id: str | None = None,
         lease_duration: timedelta = timedelta(seconds=60),
         heartbeat_interval: timedelta = timedelta(seconds=20),
@@ -305,6 +315,7 @@ class PipelineWorker:
         self._storage = storage
         self._work_dir = work_dir
         self._frames_provider_factory = frames_provider_factory
+        self._webhook = webhook_notifier
         self._owner_id = owner_id or f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
         self._lease_duration = lease_duration
         self._heartbeat_interval = heartbeat_interval
@@ -314,11 +325,23 @@ class PipelineWorker:
         self._consumers: list[asyncio.Task] = []
         self._recovery_task: asyncio.Task | None = None
         self._active_jobs: dict[str, asyncio.Task[str]] = {}
+        self._tracked_counts: dict[str, int] = {}
         self._cancelled_ids: set[str] = set()
 
     @property
     def owner_id(self) -> str:
         return self._owner_id
+
+    def _track_task(self, task_id: str) -> None:
+        self._tracked_counts[task_id] = self._tracked_counts.get(task_id, 0) + 1
+
+    def _untrack_task(self, task_id: str) -> None:
+        remaining = self._tracked_counts.get(task_id, 0) - 1
+        if remaining <= 0:
+            self._tracked_counts.pop(task_id, None)
+            self._cancelled_ids.discard(task_id)
+        else:
+            self._tracked_counts[task_id] = remaining
 
     async def start(self) -> None:
         self._consumers = [asyncio.create_task(self._consume()) for _ in range(self._concurrency)]
@@ -332,14 +355,18 @@ class PipelineWorker:
 
     async def enqueue(self, job: PipelineJob) -> None:
         self._cancelled_ids.discard(job.task_id)
+        self._track_task(job.task_id)
         await self._queue.put(job)
 
     async def cancel(self, task_id: str) -> bool:
         """Отменить активную или стоящую в очереди задачу и дождаться полного дренажа."""
-        self._cancelled_ids.add(task_id)
         job_task = self._active_jobs.get(task_id)
         if job_task is None:
+            # Не копим task_id для уже завершённых или отсутствующих в этом воркере задач.
+            if self._tracked_counts.get(task_id, 0) > 0:
+                self._cancelled_ids.add(task_id)
             return False
+        self._cancelled_ids.add(task_id)
         if not job_task.done():
             job_task.cancel()
         await asyncio.gather(job_task, return_exceptions=True)
@@ -389,50 +416,47 @@ class PipelineWorker:
             if claimed is None:
                 break
             lease = self._lease_from_task(claimed, now)
-            if lease.deadline_at is not None and now >= _as_utc(lease.deadline_at):
-                await self._fail_expired_deadline(claimed, lease, now)
-                continue
+            self._track_task(claimed.task_id)
             try:
-                restored = await store.restore_inputs(
-                    claimed,
-                    work_dir=self._work_dir,
-                    frames_provider_factory=self._frames_provider_factory,
-                )
-            except InputIntegrityError as exc:
-                logger.warning(
-                    "Воркер %s: неустранимая ошибка восстановления task=%s: %s",
-                    self._owner_id,
-                    claimed.task_id,
-                    exc,
-                )
-                await self._fail_unrecoverable_input(claimed, lease, str(exc), now)
-                continue
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Воркер %s: временный сбой восстановления task=%s, освобождаем аренду: %s",
-                    self._owner_id,
-                    claimed.task_id,
-                    exc,
-                )
-                if hasattr(self._repo, "release_lease"):
-                    with contextlib.suppress(Exception):
-                        await self._repo.release_lease(
-                            claimed.task_id,
-                            owner_id=lease.owner_id,
-                            lease_token=lease.lease_token,
-                            now=_as_utc(self._clock()),
-                        )
-                continue
+                if lease.deadline_at is not None and now >= _as_utc(lease.deadline_at):
+                    await self._fail_fenced_task(claimed, lease, "Срок жизни задачи истёк", now)
+                    continue
+                try:
+                    restored = await store.restore_inputs(
+                        claimed,
+                        work_dir=self._work_dir,
+                        frames_provider_factory=self._frames_provider_factory,
+                    )
+                except InputIntegrityError as exc:
+                    logger.warning(
+                        "Воркер %s: неустранимая ошибка восстановления task=%s: %s",
+                        self._owner_id,
+                        claimed.task_id,
+                        exc,
+                    )
+                    await self._fail_fenced_task(claimed, lease, str(exc), now)
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Воркер %s: временный сбой восстановления task=%s, освобождаем аренду: %s",
+                        self._owner_id,
+                        claimed.task_id,
+                        exc,
+                    )
+                    await self._release_lease_best_effort(lease)
+                    continue
 
-            if claimed.task_id in self._cancelled_ids:
-                self._cancelled_ids.discard(claimed.task_id)
-                shutil.rmtree(restored.work_dir, ignore_errors=True)
-                continue
+                if claimed.task_id in self._cancelled_ids:
+                    await self._release_lease_best_effort(lease)
+                    await self._remove_local_work_dir(restored.work_dir, claimed.task_id)
+                    continue
 
-            job = restored.to_pipeline_job()
-            job.lease = lease
-            await self.enqueue(job)
-            recovered += 1
+                job = restored.to_pipeline_job()
+                job.lease = lease
+                await self.enqueue(job)
+                recovered += 1
+            finally:
+                self._untrack_task(claimed.task_id)
         return recovered
 
     def _lease_from_task(self, task: Task, fallback_now: datetime) -> TaskLease:
@@ -445,47 +469,102 @@ class PipelineWorker:
             deadline_at=task.deadline_at,
         )
 
-    async def _fail_expired_deadline(self, task: Task, lease: TaskLease, now: datetime) -> None:
-        if self._repo is None or not hasattr(self._repo, "update_fenced"):
+    async def _release_lease_best_effort(self, lease: TaskLease) -> None:
+        if self._repo is None or not hasattr(self._repo, "release_lease"):
             return
-        task.status = TaskStatus.FAILED
-        task.error = "Срок жизни задачи истёк"
-        task.error_code = ErrorCode.INTERNAL
-        await self._repo.update_fenced(
-            task,
-            owner_id=lease.owner_id,
-            lease_token=lease.lease_token,
-            now=now,
-        )
+        with contextlib.suppress(Exception):
+            await self._repo.release_lease(
+                lease.task_id,
+                owner_id=lease.owner_id,
+                lease_token=lease.lease_token,
+                now=_as_utc(self._clock()),
+            )
 
-    async def _fail_unrecoverable_input(
-        self, task: Task, lease: TaskLease, detail: str, now: datetime
+    async def _remove_local_work_dir(self, target_dir: Path, task_id: str) -> None:
+        work_root = self._work_dir if self._work_dir is not None else target_dir.parent
+        if not safe_task_dir(target_dir, work_root):
+            return
+        try:
+            await asyncio.to_thread(shutil.rmtree, target_dir)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.warning(
+                "Воркер %s: не удалось очистить work_dir task=%s path=%s: %s",
+                self._owner_id,
+                task_id,
+                target_dir,
+                exc,
+            )
+
+    async def _fail_fenced_task(
+        self,
+        task: Task,
+        lease: TaskLease,
+        detail: str,
+        now: datetime,
+        *,
+        work_dir: Path | None = None,
     ) -> None:
+        """Атомарно перевести задачу в FAILED с fencing, отправить вебхук и очистить scratch."""
         if self._repo is None or not hasattr(self._repo, "update_fenced"):
             return
         task.status = TaskStatus.FAILED
         task.error = detail
         task.error_code = ErrorCode.INTERNAL
-        await self._repo.update_fenced(
+        persisted = await self._repo.update_fenced(
             task,
             owner_id=lease.owner_id,
             lease_token=lease.lease_token,
             now=now,
         )
+        if not persisted:
+            logger.warning(
+                "Воркер %s: не удалось зафиксировать FAILED для task=%s (утрата владения)",
+                self._owner_id,
+                task.task_id,
+            )
+            return
+        if self._webhook is not None:
+            try:
+                await self._webhook.notify(
+                    task.task_id,
+                    TaskStatus.FAILED,
+                    error=task.error,
+                    error_code=task.error_code.value if task.error_code else None,
+                )
+            except Exception as exc:  # noqa: BLE001 — намеренно глушим любой сбой нотификации
+                logger.warning("Вебхук для task=%s не доставлен: %s", task.task_id, exc)
+        target_dir = work_dir or (
+            self._work_dir / task.task_id if self._work_dir is not None else None
+        )
+        if target_dir is not None:
+            await self._remove_local_work_dir(target_dir, task.task_id)
 
     async def _heartbeat_loop(
         self,
         lease: TaskLease,
         job_task: asyncio.Task[str],
         ownership_lost: asyncio.Event,
+        terminal_persisted: asyncio.Event | None = None,
     ) -> None:
         if self._repo is None or not hasattr(self._repo, "renew_lease"):
             return
         interval = self._heartbeat_interval.total_seconds()
         expires_at = _as_utc(lease.lease_expires_at)
-        while not job_task.done():
-            await asyncio.sleep(interval)
-            if job_task.done():
+
+        def _is_finished() -> bool:
+            return job_task.done() or (
+                terminal_persisted is not None and terminal_persisted.is_set()
+            )
+
+        while not _is_finished():
+            if terminal_persisted is not None:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(terminal_persisted.wait(), timeout=interval)
+            else:
+                await asyncio.sleep(interval)
+            if _is_finished():
                 break
             now = _as_utc(self._clock())
             try:
@@ -505,13 +584,17 @@ class PipelineWorker:
                     lease.task_id,
                     exc,
                 )
-                if now >= expires_at:
+                if _is_finished():
+                    return
+                if _as_utc(self._clock()) >= expires_at:
                     ownership_lost.set()
                     if not job_task.done():
                         job_task.cancel()
                     return
                 continue
 
+            if _is_finished():
+                return
             if renewed is None:
                 logger.warning(
                     "Воркер %s: утрачено владение task=%s (token=%d), отменяем выполнение",
@@ -541,13 +624,8 @@ class PipelineWorker:
                 await self._storage.delete_prefix(f"results/{job.task_id}/")
             with contextlib.suppress(Exception):
                 await self._storage.delete_prefix(task_artifacts_prefix(job.task_id))
-        if (
-            _is_task_id(job.task_id)
-            and job.work_dir.name == job.task_id
-            and not job.work_dir.is_symlink()
-        ):
-            with contextlib.suppress(OSError):
-                await asyncio.to_thread(shutil.rmtree, job.work_dir, True)
+        if _is_task_id(job.task_id) and job.work_dir.name == job.task_id:
+            await self._remove_local_work_dir(job.work_dir, job.task_id)
 
     async def _cleanup_completed_work_dir(self, job: PipelineJob, result_path: str) -> None:
         """Best-effort удалить scratch и промежуточные артефакты после подтверждённого экспорта."""
@@ -612,10 +690,12 @@ class PipelineWorker:
             heartbeat_task: asyncio.Task[None] | None = None
             lease: TaskLease | None = job.lease
             ownership_lost = asyncio.Event()
+            terminal_persisted = asyncio.Event()
             try:
                 if job.task_id in self._cancelled_ids:
-                    self._cancelled_ids.discard(job.task_id)
                     logger.info("Воркер: задача %s отменена до старта, пропускаем", job.task_id)
+                    if lease is not None:
+                        await self._release_lease_best_effort(lease)
                     continue
 
                 if lease is None and self._repo is not None and hasattr(self._repo, "try_claim"):
@@ -637,11 +717,39 @@ class PipelineWorker:
                     job.task = claimed
                     lease = self._lease_from_task(claimed, now)
 
+                if job.task_id in self._cancelled_ids:
+                    logger.info(
+                        "Воркер %s: задача %s отменена во время захвата аренды, пропускаем",
+                        self._owner_id,
+                        job.task_id,
+                    )
+                    if lease is not None:
+                        await self._release_lease_best_effort(lease)
+                    continue
+
                 if lease is not None and lease.deadline_at is not None:
                     now = _as_utc(self._clock())
                     if now >= _as_utc(lease.deadline_at):
-                        await self._fail_expired_deadline(job.task, lease, now)
+                        await self._fail_fenced_task(
+                            job.task,
+                            lease,
+                            "Срок жизни задачи истёк",
+                            now,
+                            work_dir=job.work_dir,
+                        )
                         continue
+
+                heartbeat_holder: list[asyncio.Task[None]] = []
+
+                async def _on_terminal_persisted(
+                    event: asyncio.Event = terminal_persisted,
+                    holder: list[asyncio.Task[None]] = heartbeat_holder,
+                ) -> None:
+                    event.set()
+                    if holder:
+                        hb = holder[0]
+                        if not hb.done():
+                            await asyncio.gather(hb, return_exceptions=True)
 
                 run_kwargs: dict[str, object] = {
                     "task": job.task,
@@ -652,13 +760,15 @@ class PipelineWorker:
                 }
                 if lease is not None:
                     run_kwargs["lease"] = lease
+                    run_kwargs["on_terminal_persisted"] = _on_terminal_persisted
 
                 job_task: asyncio.Task[str] = asyncio.create_task(self._service.run(**run_kwargs))
                 self._active_jobs[job.task_id] = job_task
                 if lease is not None:
                     heartbeat_task = asyncio.create_task(
-                        self._heartbeat_loop(lease, job_task, ownership_lost)
+                        self._heartbeat_loop(lease, job_task, ownership_lost, terminal_persisted)
                     )
+                    heartbeat_holder.append(heartbeat_task)
                 try:
                     result_path = await job_task
                 except TaskOwnershipLost:
@@ -667,11 +777,14 @@ class PipelineWorker:
                         self._owner_id,
                         job.task_id,
                     )
+                    await self._cleanup_after_deleted_ownership_loss(job)
                     continue
                 except asyncio.CancelledError:
                     if not job_task.done():
                         job_task.cancel()
-                        await asyncio.gather(job_task, return_exceptions=True)
+                        await _await_uninterruptible(
+                            asyncio.gather(job_task, return_exceptions=True)
+                        )
                     current = asyncio.current_task()
                     consumer_cancelled = current is not None and current.cancelling() > 0
                     if not consumer_cancelled and ownership_lost.is_set():
@@ -683,35 +796,27 @@ class PipelineWorker:
                         await self._cleanup_after_deleted_ownership_loss(job)
                         continue
                     if not consumer_cancelled and job.task_id in self._cancelled_ids:
-                        self._cancelled_ids.discard(job.task_id)
                         logger.info("Воркер: задача %s отменена и сдренирована", job.task_id)
                         continue
-                    if (
-                        lease is not None
-                        and self._repo is not None
-                        and hasattr(self._repo, "release_lease")
-                    ):
-                        with contextlib.suppress(Exception):
-                            await self._repo.release_lease(
-                                lease.task_id,
-                                owner_id=lease.owner_id,
-                                lease_token=lease.lease_token,
-                                now=_as_utc(self._clock()),
-                            )
+                    if lease is not None:
+                        await _await_uninterruptible(self._release_lease_best_effort(lease))
                     raise
                 finally:
-                    if heartbeat_task is not None:
+                    if heartbeat_task is not None and not heartbeat_task.done():
                         heartbeat_task.cancel()
-                        await asyncio.gather(heartbeat_task, return_exceptions=True)
+                        await _await_uninterruptible(
+                            asyncio.gather(heartbeat_task, return_exceptions=True)
+                        )
                     self._active_jobs.pop(job.task_id, None)
                 await self._cleanup_completed_work_dir(job, result_path)
             except Exception as exc:  # задача уже помечена FAILED в repo
                 logger.warning("Воркер: задача %s завершилась ошибкой: %s", job.task_id, exc)
-                if job.work_dir.is_dir() and _safe_task_dir(job.work_dir, job.work_dir.parent):
+                if job.work_dir.is_dir() and safe_task_dir(job.work_dir, job.work_dir.parent):
                     await asyncio.to_thread(
                         write_terminal_marker, job.work_dir, TaskStatus.FAILED, self._clock
                     )
             finally:
+                self._untrack_task(job.task_id)
                 self._queue.task_done()
 
     async def stop(self, *, cancel_active: bool = False) -> None:
@@ -719,12 +824,10 @@ class PipelineWorker:
             self._recovery_task.cancel()
             await asyncio.gather(self._recovery_task, return_exceptions=True)
             self._recovery_task = None
-        if cancel_active:
-            for job_task in list(self._active_jobs.values()):
-                if not job_task.done():
-                    job_task.cancel()
-        else:
+        if not cancel_active:
             await self._queue.join()  # дождаться обработки всех заданий
+        # При cancel_active=True отменяем только консьюмеров: _consume сам отменит и
+        # сдренирует job_task, после чего гарантированно освободит аренду в БД без двойной отмены.
         for c in self._consumers:
             c.cancel()
         await asyncio.gather(*self._consumers, return_exceptions=True)

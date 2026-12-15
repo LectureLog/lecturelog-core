@@ -187,6 +187,7 @@ async def lifespan(app: FastAPI):
         storage=storage,
         work_dir=work_dir,
         frames_provider_factory=frames_factory,
+        webhook_notifier=notifier,
         lease_duration=timedelta(seconds=cfg.worker.lease_seconds),
         heartbeat_interval=timedelta(seconds=cfg.worker.heartbeat_interval_seconds),
         recovery_poll_interval=timedelta(seconds=cfg.worker.recovery_poll_interval_seconds),

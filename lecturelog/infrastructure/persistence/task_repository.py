@@ -32,6 +32,14 @@ def _utcnow() -> datetime:
     return datetime.now(tz=UTC)
 
 
+def _lease_free_clause(now: datetime):
+    return or_(
+        TaskRow.owner_id.is_(None),
+        TaskRow.lease_expires_at.is_(None),
+        TaskRow.lease_expires_at <= now,
+    )
+
+
 class PostgresTaskRepository(TaskRepository):
     def __init__(self, session_factory: async_sessionmaker):
         self._session_factory = session_factory
@@ -49,27 +57,31 @@ class PostgresTaskRepository(TaskRepository):
             return row_to_task(row)
 
     async def update(self, task: Task) -> None:
-        # Никогда не воскрешаем удалённую/помеченную на удаление строку.
+        # Атомарное обновление исключает StaleDataError при гонке с DELETE и никогда не
+        # воскрешает удалённую или помеченную на удаление строку.
+        fresh = task_to_row(task)
         async with self._session_factory() as session:
-            row = await session.get(TaskRow, task.task_id)
-            if row is None or row.deleted_at is not None:
-                return
-            fresh = task_to_row(task)
-            for col in (
-                "source_kind",
-                "source_key",
-                "status",
-                "stage",
-                "progress_pct",
-                "error",
-                "error_code",
-                "result_path",
-                "usage",
-                "input_manifest",
-                "created_at",
-                "updated_at",
-            ):
-                setattr(row, col, getattr(fresh, col))
+            await session.execute(
+                sa_update(TaskRow)
+                .where(
+                    TaskRow.task_id == task.task_id,
+                    TaskRow.deleted_at.is_(None),
+                )
+                .values(
+                    source_kind=fresh.source_kind,
+                    source_key=fresh.source_key,
+                    status=fresh.status,
+                    stage=fresh.stage,
+                    progress_pct=fresh.progress_pct,
+                    error=fresh.error,
+                    error_code=fresh.error_code,
+                    result_path=fresh.result_path,
+                    usage=fresh.usage,
+                    input_manifest=fresh.input_manifest,
+                    created_at=fresh.created_at,
+                    updated_at=fresh.updated_at,
+                )
+            )
             await session.commit()
 
     async def try_claim(
@@ -84,11 +96,7 @@ class PostgresTaskRepository(TaskRepository):
         current = _as_utc(now) or _utcnow()
         expires_at = current + lease_duration
         default_deadline_at = current + default_deadline if default_deadline is not None else None
-        lease_free = or_(
-            TaskRow.owner_id.is_(None),
-            TaskRow.lease_expires_at.is_(None),
-            TaskRow.lease_expires_at <= current,
-        )
+        lease_free = _lease_free_clause(current)
         claimable = or_(
             and_(TaskRow.status == TaskStatus.PENDING.value, lease_free),
             and_(
@@ -137,11 +145,7 @@ class PostgresTaskRepository(TaskRepository):
         current = _as_utc(now) or _utcnow()
         expires_at = current + lease_duration
         default_deadline_at = current + default_deadline if default_deadline is not None else None
-        lease_free = or_(
-            TaskRow.owner_id.is_(None),
-            TaskRow.lease_expires_at.is_(None),
-            TaskRow.lease_expires_at <= current,
-        )
+        lease_free = _lease_free_clause(current)
         recoverable_predicate = and_(
             TaskRow.deleted_at.is_(None),
             _MANIFEST_PRESENT,
@@ -339,11 +343,7 @@ class PostgresTaskRepository(TaskRepository):
                     TaskRow.status == TaskStatus.PROCESSING.value,
                     _MANIFEST_MISSING,
                     TaskRow.deleted_at.is_(None),
-                    or_(
-                        TaskRow.owner_id.is_(None),
-                        TaskRow.lease_expires_at.is_(None),
-                        TaskRow.lease_expires_at <= current,
-                    ),
+                    _lease_free_clause(current),
                 )
                 .values(
                     status=TaskStatus.INTERRUPTED.value,

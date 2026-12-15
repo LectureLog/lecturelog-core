@@ -255,3 +255,51 @@ async def test_delete_skips_unsafe_local_work_dir_symlink(pg_repo, tmp_path):
     await DeleteTaskUseCase(repository=repo, storage=storage, work_dir=work_root).execute(tid)
 
     assert marker.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unsafe_source_key",
+    [
+        "uploads/file.mp3",
+        "uploads/u1/../file.mp3",
+        "/uploads/u1/file.mp3",
+        "other/u1/file.mp3",
+        "uploads/./file.mp3",
+    ],
+)
+async def test_delete_does_not_wipe_uploads_on_unsafe_source_key(unsafe_source_key: str):
+    repo = _Repo()
+    storage = FakeStorage()
+    repo.tasks["t"] = Task(task_id="t", source_kind="s3_object", source_key=unsafe_source_key)
+    _put(storage, "results/t/output/конспект.md")
+    _put(storage, "uploads/file.mp3")
+    _put(storage, "uploads/other-user/keep.mp3")
+
+    await DeleteTaskUseCase(repository=repo, storage=storage).execute("t")
+
+    assert "results/t/output/конспект.md" not in storage.objects
+    # Ни корень uploads/, ни соседние загрузки не удалены.
+    assert "uploads/file.mp3" in storage.objects
+    assert "uploads/other-user/keep.mp3" in storage.objects
+    assert await repo.get("t") is None
+
+
+@pytest.mark.asyncio
+async def test_delete_logs_warning_on_local_rmtree_oserror(tmp_path, monkeypatch, caplog):
+    repo = _Repo()
+    storage = FakeStorage()
+    tid = "d" * 32
+    task_dir = tmp_path / tid
+    task_dir.mkdir()
+    (task_dir / "scratch.tmp").write_bytes(b"tmp")
+
+    def boom(path):
+        raise PermissionError(f"cannot remove {path}")
+
+    monkeypatch.setattr("lecturelog.application.use_cases.delete_task.shutil.rmtree", boom)
+
+    with caplog.at_level("WARNING"):
+        await DeleteTaskUseCase(repository=repo, storage=storage, work_dir=tmp_path).execute(tid)
+
+    assert any("не удалось очистить локальный work_dir" in rec.message for rec in caplog.records)

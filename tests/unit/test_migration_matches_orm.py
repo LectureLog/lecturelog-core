@@ -13,6 +13,12 @@ def test_migration_creates_columns_matching_orm(tmp_path, monkeypatch):
     command.upgrade(cfg, "head")
 
     engine = create_engine(f"sqlite:///{db}")
-    cols = {c["name"] for c in inspect(engine).get_columns("tasks")}
+    inspector = inspect(engine)
+    cols = {c["name"] for c in inspector.get_columns("tasks")}
     orm_cols = {c.name for c in TaskRow.__table__.columns}
     assert cols == orm_cols
+
+    db_indexes = {idx["name"] for idx in inspector.get_indexes("tasks")}
+    orm_indexes = {idx.name for idx in TaskRow.__table__.indexes}
+    assert orm_indexes <= db_indexes
+    assert "ix_tasks_status_lease_expires_at" in orm_indexes

@@ -332,7 +332,13 @@ async def test_restart_before_first_request_single_owner_lease_renewal_and_concu
             clock=clock,
             transcriber=_FakeTranscriber(gate=gate, entered=entered),
         )
-        svc2 = _make_service(repo, storage, webhook, clock=clock)
+        svc2 = _make_service(
+            repo,
+            storage,
+            webhook,
+            clock=clock,
+            transcriber=_FakeTranscriber(gate=gate, entered=entered),
+        )
 
         worker1 = PipelineWorker(
             service=svc1,
@@ -364,28 +370,29 @@ async def test_restart_before_first_request_single_owner_lease_renewal_and_concu
             r1, r2 = await asyncio.gather(worker1.recover_once(), worker2.recover_once())
             assert sorted([r1, r2]) == [0, 1]
 
-            if r1 == 1:
-                await asyncio.wait_for(entered.wait(), timeout=5.0)
-                snap1 = await repo.get(tid)
-                assert snap1 is not None
-                assert snap1.owner_id == "proc-1"
-                first_expiry = snap1.lease_expires_at
-                assert first_expiry is not None
+            winner_owner = "proc-1" if r1 == 1 else "proc-2"
+            other_worker = worker2 if r1 == 1 else worker1
+            other_owner = "proc-2" if r1 == 1 else "proc-1"
 
-                # Активный владелец продлевает аренду, повторный старт proc-2 его не прерывает.
-                clock.advance(seconds=15)
-                await asyncio.sleep(0.08)
-                snap2 = await repo.get(tid)
-                assert snap2 is not None and snap2.lease_expires_at is not None
-                assert snap2.lease_expires_at > first_expiry
-                assert await repo.mark_stale_as_interrupted(now=clock()) == 0
-                assert await worker2.recover_once() == 0
-                assert (
-                    await repo.try_claim(tid, "proc-2", timedelta(seconds=30), now=clock()) is None
-                )
-                gate.set()
-            else:
-                gate.set()
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            snap1 = await repo.get(tid)
+            assert snap1 is not None
+            assert snap1.owner_id == winner_owner
+            first_expiry = snap1.lease_expires_at
+            assert first_expiry is not None
+
+            # Активный владелец продлевает аренду; повторный старт второго процесса его не срывает.
+            clock.advance(seconds=15)
+            await asyncio.sleep(0.08)
+            snap2 = await repo.get(tid)
+            assert snap2 is not None and snap2.lease_expires_at is not None
+            assert snap2.lease_expires_at > first_expiry
+            assert await repo.mark_stale_as_interrupted(now=clock()) == 0
+            assert await other_worker.recover_once() == 0
+            assert (
+                await repo.try_claim(tid, other_owner, timedelta(seconds=30), now=clock()) is None
+            )
+            gate.set()
 
             await worker1.stop()
             await worker2.stop()

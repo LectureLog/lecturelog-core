@@ -7,7 +7,7 @@ import json
 import logging
 import shutil
 import traceback
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -161,6 +161,7 @@ class PipelineService:
         result_path=None,
         terminal_state: dict[str, bool] | None = None,
         lease: TaskLease | None = None,
+        on_terminal_persisted: Callable[[], Awaitable[None] | None] | None = None,
     ):
         is_terminal = status in _TERMINAL
         if is_terminal and terminal_state is not None and terminal_state.get("published"):
@@ -186,6 +187,13 @@ class PipelineService:
         if is_terminal:
             if terminal_state is not None:
                 terminal_state["published"] = True
+            # Останавливаем heartbeat сразу после фикса терминального статуса в БД и ДО
+            # сетевого вызова вебхука, чтобы renew_lease не принял сброшенную аренду за
+            # потерю владения и не отменил доставку вебхука.
+            if on_terminal_persisted is not None:
+                callback_result = on_terminal_persisted()
+                if inspect.isawaitable(callback_result):
+                    await callback_result
             if self._webhook is not None:
                 try:
                     await self._webhook.notify(
@@ -202,8 +210,9 @@ class PipelineService:
     ) -> None:
         """Гранулярность персиста = стадия: пересчитать total и сохранить usage.
         НЕ звать на каждый LLM-колбэк (иначе DB-шторм)."""
-        acc.compute_total()
-        task.usage = acc.usage
+        if any(k != "total" for k in acc.usage) or not task.usage:
+            acc.compute_total()
+            task.usage = acc.usage
         await self._persist_task(task, lease)
 
     async def run(
@@ -214,6 +223,7 @@ class PipelineService:
         work_dir: Path,
         video_slide_provider_factory: Callable[[Path, Path], SlideProvider] | None = None,
         lease: TaskLease | None = None,
+        on_terminal_persisted: Callable[[], Awaitable[None] | None] | None = None,
     ) -> str:
         with bind_task_telemetry(task.task_id, self._telemetry):
             return await self._run_in_context(
@@ -223,6 +233,7 @@ class PipelineService:
                 work_dir=work_dir,
                 video_slide_provider_factory=video_slide_provider_factory,
                 lease=lease,
+                on_terminal_persisted=on_terminal_persisted,
             )
 
     async def _run_in_context(
@@ -233,6 +244,7 @@ class PipelineService:
         work_dir: Path,
         video_slide_provider_factory: Callable[[Path, Path], SlideProvider] | None = None,
         lease: TaskLease | None = None,
+        on_terminal_persisted: Callable[[], Awaitable[None] | None] | None = None,
     ) -> str:
         is_video = is_video_source(source)
         plan = ProgressPlan.for_video() if is_video else self._plan_factory()
@@ -242,6 +254,13 @@ class PipelineService:
         acc = UsageAccumulator()
         acc.set_mode(source="video" if is_video else "audio", slides_origin="none")
         terminal_state: dict[str, bool] = {"published": False}
+
+        def sync_usage_if_applicable() -> None:
+            # Не затираем ранее сохранённый расход предыдущей попытки пустым acc.usage
+            # при падении или отмене до первой стадии.
+            if any(k != "total" for k in acc.usage) or not task.usage:
+                acc.compute_total()
+                task.usage = acc.usage
 
         # Нейтральное зерно от провайдеров; стадию навешивают эти closure'ы.
         async def transcribe_usage(payload: dict):
@@ -627,24 +646,24 @@ class PipelineService:
             # results/<task_id>/, zip не хранится (собирается на лету при скачивании).
             # result_path хранит сам префикс. Без storage (автономия/unit-тесты) —
             # локальный zip из output/, result_path — путь к нему.
-            if self._storage is not None:
-                await self._ensure_lease_active(task.task_id, lease)
-                prefix = f"results/{task.task_id}/"
-                # ЕДИНАЯ формула ключа (result_key) с build_structure -> ключи в
-                # structure.json совпадают с реально залитыми объектами.
-                for path in sorted(output_root.rglob("*")):
-                    if path.is_file():
-                        await self._ensure_lease_active(task.task_id, lease)
-                        await self._storage.upload_file(
-                            path, result_key(path, output_root, task.task_id)
-                        )
-                result_path = prefix
-            else:
-                local_zip = work_dir / "export" / "result.zip"
-                zip_dir(output_root, local_zip, base=output_root.parent)
-                result_path = str(local_zip)
-
             try:
+                if self._storage is not None:
+                    await self._ensure_lease_active(task.task_id, lease)
+                    prefix = f"results/{task.task_id}/"
+                    # ЕДИНАЯ формула ключа (result_key) с build_structure -> ключи в
+                    # structure.json совпадают с реально залитыми объектами.
+                    for path in sorted(output_root.rglob("*")):
+                        if path.is_file():
+                            await self._ensure_lease_active(task.task_id, lease)
+                            await self._storage.upload_file(
+                                path, result_key(path, output_root, task.task_id)
+                            )
+                    result_path = prefix
+                else:
+                    local_zip = work_dir / "export" / "result.zip"
+                    zip_dir(output_root, local_zip, base=output_root.parent)
+                    result_path = str(local_zip)
+
                 await self._set(
                     task,
                     status=TaskStatus.DONE,
@@ -654,6 +673,7 @@ class PipelineService:
                     error=None,
                     terminal_state=terminal_state,
                     lease=lease,
+                    on_terminal_persisted=on_terminal_persisted,
                 )
             except TaskOwnershipLost:
                 await self._cleanup_stray_artifacts_if_deleted(task.task_id, include_results=True)
@@ -668,8 +688,7 @@ class PipelineService:
         except asyncio.CancelledError:
             # Пересчитываем принятый расход в памяти, но не пишем FAILED и не
             # воскрешаем удалённую задачу в БД.
-            acc.compute_total()
-            task.usage = acc.usage
+            sync_usage_if_applicable()
             raise
         except (Exception, BaseExceptionGroup) as exc:
             root_exc = primary_exception(exc)
@@ -680,8 +699,7 @@ class PipelineService:
                 )
                 raise root_exc from exc
             if isinstance(root_exc, asyncio.CancelledError):
-                acc.compute_total()
-                task.usage = acc.usage
+                sync_usage_if_applicable()
                 raise root_exc from exc
             if not isinstance(root_exc, Exception):
                 raise
@@ -696,8 +714,7 @@ class PipelineService:
                 )
             # Best-effort: пересчитать total и сохранить частичный расход,
             # чтобы он доехал на FAILED/INTERRUPTED.
-            acc.compute_total()
-            task.usage = acc.usage
+            sync_usage_if_applicable()
             # Классифицируем исходное исключение в машинный код для платформы (retry-решение).
             code = classify_error(root_exc)
             tb = "".join(
@@ -710,6 +727,7 @@ class PipelineService:
                 error_code=code,
                 terminal_state=terminal_state,
                 lease=lease,
+                on_terminal_persisted=on_terminal_persisted,
             )
             if root_exc is exc:
                 raise

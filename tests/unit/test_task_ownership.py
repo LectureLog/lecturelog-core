@@ -714,3 +714,495 @@ async def test_legacy_interrupted_semantics_and_no_second_terminal_transition(re
     assert not await repo.update_fenced(done, owner_id="w-1", lease_token=0, now=clock())
     still_done = await repo.get(done_id)
     assert still_done is not None and still_done.status == TaskStatus.DONE
+
+
+class _SlowWebhook:
+    """Вебхук с сетевой задержкой дольше heartbeat_interval."""
+
+    def __init__(self, delay_s: float = 0.08) -> None:
+        self._delay_s = delay_s
+        self.started = asyncio.Event()
+        self.events: list[tuple[str, TaskStatus, str | None, str | None]] = []
+        self.cancelled = False
+
+    async def notify(self, task_id: str, status: TaskStatus, error=None, error_code=None) -> None:
+        self.started.set()
+        try:
+            await asyncio.sleep(self._delay_s)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        self.events.append((task_id, status, error, error_code))
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_does_not_cancel_inflight_terminal_webhook_or_skip_cleanup(repo, tmp_path):
+    clock = _MutableClock()
+    storage = FakeStorage()
+    store = TaskInputStore(storage)
+    tid = "a1" * 16
+    intake = await store.persist_intake(
+        task_id=tid,
+        work_dir=tmp_path / "w1",
+        audio=_FakeUpload("lec.mp3", b"audio-webhook-race"),
+    )
+    task = Task(
+        task_id=tid, source_kind="audio", input_manifest=intake.manifest.model_dump(mode="json")
+    )
+    await repo.create(task)
+
+    # Вебхук спит 90 мс при heartbeat каждые 10 мс: heartbeat обязан остановиться
+    # сразу после update_fenced(DONE) и не отменить доставку вебхука или cleanup.
+    webhook = _SlowWebhook(delay_s=0.09)
+    svc = _make_service(repo, storage, webhook, clock=clock)
+    worker = PipelineWorker(
+        service=svc,
+        concurrency=1,
+        clock=clock,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "w1",
+        webhook_notifier=webhook,
+        owner_id="worker-1",
+        lease_duration=timedelta(seconds=30),
+        heartbeat_interval=timedelta(milliseconds=10),
+    )
+
+    await worker.start()
+    try:
+        await worker.enqueue(
+            PipelineJob(
+                task_id=tid,
+                task=task,
+                source=intake.source,
+                slide_provider=None,
+                work_dir=intake.work_dir,
+            )
+        )
+        await worker.stop()
+    finally:
+        await worker.stop(cancel_active=True)
+
+    assert not webhook.cancelled
+    assert len(webhook.events) == 1
+    assert webhook.events[0][:2] == (tid, TaskStatus.DONE)
+    done = await repo.get(tid)
+    assert done is not None and done.status == TaskStatus.DONE
+    assert await storage.list_keys(f"tasks/{tid}/") == []
+    assert not intake.work_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_during_results_upload_cleans_partial_results_and_local_dir(repo, tmp_path):
+    clock = _MutableClock()
+    tid = "b2" * 16
+
+    class _DeleteMidUploadStorage(FakeStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self._triggered = False
+
+        async def upload_file(self, src: Path, key: str) -> None:
+            await super().upload_file(src, key)
+            # После заливки первого файла results/<tid>/ имитируем конкурентный DELETE.
+            if key.startswith(f"results/{tid}/") and not self._triggered:
+                self._triggered = True
+                await repo.mark_deleting(tid, now=clock())
+
+    storage = _DeleteMidUploadStorage()
+    store = TaskInputStore(storage)
+    intake = await store.persist_intake(
+        task_id=tid,
+        work_dir=tmp_path / "w1",
+        audio=_FakeUpload("lec.mp3", b"audio-mid-upload-delete"),
+    )
+    task = Task(
+        task_id=tid, source_kind="audio", input_manifest=intake.manifest.model_dump(mode="json")
+    )
+    await repo.create(task)
+
+    webhook = _RecordingWebhook()
+    svc = _make_service(repo, storage, webhook, clock=clock)
+    worker = PipelineWorker(
+        service=svc,
+        concurrency=1,
+        clock=clock,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "w1",
+        owner_id="worker-1",
+        lease_duration=timedelta(seconds=30),
+        heartbeat_interval=timedelta(seconds=10),
+    )
+
+    await worker.start()
+    try:
+        await worker.enqueue(
+            PipelineJob(
+                task_id=tid,
+                task=task,
+                source=intake.source,
+                slide_provider=None,
+                work_dir=intake.work_dir,
+            )
+        )
+        await worker.stop()
+    finally:
+        await worker.stop(cancel_active=True)
+
+    # Частично залитый файл в results/<tid>/, промежуточные tasks/<tid>/ и scratch очищены.
+    assert await storage.list_keys(f"results/{tid}/") == []
+    assert await storage.list_keys(f"tasks/{tid}/") == []
+    assert not intake.work_dir.exists()
+    assert webhook.events == []
+
+
+@pytest.mark.asyncio
+async def test_stop_cancel_active_drains_job_and_releases_lease(repo, tmp_path):
+    clock = _MutableClock()
+    storage = FakeStorage()
+    store = TaskInputStore(storage)
+    tid = "c3" * 16
+    intake = await store.persist_intake(
+        task_id=tid,
+        work_dir=tmp_path / "w1",
+        audio=_FakeUpload("lec.mp3", b"audio-stop-cancel"),
+    )
+    task = Task(
+        task_id=tid, source_kind="audio", input_manifest=intake.manifest.model_dump(mode="json")
+    )
+    await repo.create(task)
+
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    webhook = _RecordingWebhook()
+    svc = _make_service(
+        repo,
+        storage,
+        webhook,
+        clock=clock,
+        transcriber=_FakeTranscriber(gate=gate, entered=entered),
+    )
+    worker = PipelineWorker(
+        service=svc,
+        concurrency=1,
+        clock=clock,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "w1",
+        owner_id="worker-1",
+        lease_duration=timedelta(seconds=60),
+        heartbeat_interval=timedelta(seconds=20),
+    )
+    await worker.start()
+    await worker.enqueue(
+        PipelineJob(
+            task_id=tid,
+            task=task,
+            source=intake.source,
+            slide_provider=None,
+            work_dir=intake.work_dir,
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+    # Принудительная остановка не должна обрывать release_lease двойной отменой.
+    await worker.stop(cancel_active=True)
+
+    released = await repo.get(tid)
+    assert released is not None
+    assert released.status == TaskStatus.PROCESSING
+    assert released.owner_id is None
+    assert released.lease_expires_at is None
+    # Другой воркер может немедленно подхватить задачу без ожидания истечения аренды.
+    reclaimed = await repo.claim_next_recoverable("worker-2", timedelta(seconds=60), now=clock())
+    assert reclaimed is not None and reclaimed.task_id == tid
+
+
+@pytest.mark.asyncio
+async def test_worker_terminal_failures_for_deadline_and_integrity_notify_and_clean_workdir(
+    repo, tmp_path
+):
+    clock = _MutableClock()
+    storage = FakeStorage()
+    store = TaskInputStore(storage)
+    webhook = _RecordingWebhook()
+
+    # Сценарий 1: просроченный deadline_at при recover_once -> FAILED + вебхук + очистка work_dir.
+    expired_id = "d4" * 16
+    intake1 = await store.persist_intake(
+        task_id=expired_id,
+        work_dir=tmp_path / "w1",
+        audio=_FakeUpload("lec.mp3", b"audio-expired"),
+    )
+    await repo.create(
+        Task(
+            task_id=expired_id,
+            source_kind="audio",
+            input_manifest=intake1.manifest.model_dump(mode="json"),
+            deadline_at=clock() - timedelta(minutes=1),
+        )
+    )
+    assert intake1.work_dir.exists()
+
+    # Сценарий 2: битый SHA-256 при recover_once -> InputIntegrityError -> FAILED + вебхук.
+    corrupt_id = "e5" * 16
+    intake2 = await store.persist_intake(
+        task_id=corrupt_id,
+        work_dir=tmp_path / "w1",
+        audio=_FakeUpload("lec.mp3", b"original-bytes"),
+    )
+    assert intake2.manifest.media_artifact is not None
+    storage.objects[intake2.manifest.media_artifact.key] = b"corrupted-bytes"
+    await repo.create(
+        Task(
+            task_id=corrupt_id,
+            source_kind="audio",
+            input_manifest=intake2.manifest.model_dump(mode="json"),
+        )
+    )
+
+    worker = PipelineWorker(
+        service=_make_service(repo, storage, webhook, clock=clock),
+        concurrency=2,
+        clock=clock,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "w1",
+        webhook_notifier=webhook,
+        owner_id="worker-1",
+    )
+
+    recovered = await worker.recover_once()
+    assert recovered == 0
+
+    t1 = await repo.get(expired_id)
+    assert t1 is not None and t1.status == TaskStatus.FAILED
+    assert t1.error == "Срок жизни задачи истёк"
+    assert not intake1.work_dir.exists()
+
+    t2 = await repo.get(corrupt_id)
+    assert t2 is not None and t2.status == TaskStatus.FAILED
+    assert not (tmp_path / "w1" / corrupt_id).exists()
+
+    assert len(webhook.events) == 2
+    assert {(tid, st) for tid, st, _ in webhook.events} == {
+        (expired_id, TaskStatus.FAILED),
+        (corrupt_id, TaskStatus.FAILED),
+    }
+
+    # Сценарий 3: если update_fenced вернул False (владение утрачено) — вебхук НЕ отправляется.
+    lost_id = "f6" * 16
+    await repo.create(
+        Task(
+            task_id=lost_id,
+            source_kind="audio",
+            input_manifest={"schema_version": 1},
+            deadline_at=clock() - timedelta(minutes=1),
+        )
+    )
+    stale_lease = TaskLease(
+        task_id=lost_id,
+        owner_id="other-worker",
+        lease_token=99,
+        lease_expires_at=clock() + timedelta(seconds=30),
+        attempt_count=1,
+        deadline_at=clock() - timedelta(minutes=1),
+    )
+    lost_task = await repo.get(lost_id)
+    assert lost_task is not None
+    await worker._fail_fenced_task(lost_task, stale_lease, "Срок жизни задачи истёк", clock())
+    assert len(webhook.events) == 2
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_uses_fresh_clock_after_renew_exception(tmp_path):
+    clock = _MutableClock()
+
+    class _SlowFailingRepo:
+        async def renew_lease(self, task_id, owner_id, lease_token, lease_duration, *, now=None):
+            # Имитируем сетевой таймаут БД: за время вызова часы ушли за expires_at.
+            clock.advance(seconds=35)
+            raise RuntimeError("db timeout")
+
+    worker = PipelineWorker(
+        service=object(),
+        concurrency=1,
+        clock=clock,
+        repository=_SlowFailingRepo(),
+        owner_id="worker-1",
+        lease_duration=timedelta(seconds=30),
+        heartbeat_interval=timedelta(milliseconds=10),
+    )
+    lease = TaskLease(
+        task_id="1" * 32,
+        owner_id="worker-1",
+        lease_token=1,
+        lease_expires_at=clock() + timedelta(seconds=30),
+        attempt_count=1,
+    )
+    ownership_lost = asyncio.Event()
+    job_task: asyncio.Task[str] = asyncio.create_task(asyncio.sleep(10))
+    try:
+        await asyncio.wait_for(
+            worker._heartbeat_loop(lease, job_task, ownership_lost),
+            timeout=2.0,
+        )
+        assert ownership_lost.is_set()
+        with pytest.raises(asyncio.CancelledError):
+            await job_task
+    finally:
+        job_task.cancel()
+        await asyncio.gather(job_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_worker_cancelled_ids_does_not_leak_and_checks_after_try_claim(repo, tmp_path):
+    clock = _MutableClock()
+    storage = FakeStorage()
+    webhook = _RecordingWebhook()
+
+    # 1. Отмена неизвестной/уже завершённой задачи не копится в _cancelled_ids.
+    worker = PipelineWorker(
+        service=_make_service(repo, storage, webhook, clock=clock),
+        concurrency=1,
+        clock=clock,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "w1",
+        owner_id="worker-1",
+    )
+    for idx in range(50):
+        assert await worker.cancel(f"missing-{idx}") is False
+    assert worker._cancelled_ids == set()
+
+    # 2. Отмена, пришедшая во время try_claim, останавливает запуск пайплайна и освобождает аренду.
+    tid = "9a" * 16
+    await repo.create(
+        Task(
+            task_id=tid,
+            source_kind="audio",
+            input_manifest={"schema_version": 1},
+        )
+    )
+    claim_entered = asyncio.Event()
+    claim_gate = asyncio.Event()
+    orig_try_claim = repo.try_claim
+
+    async def slow_try_claim(*args, **kwargs):
+        claim_entered.set()
+        await claim_gate.wait()
+        return await orig_try_claim(*args, **kwargs)
+
+    repo.try_claim = slow_try_claim  # type: ignore[method-assign]
+    transcriber = _FakeTranscriber()
+    worker2 = PipelineWorker(
+        service=_make_service(repo, storage, webhook, clock=clock, transcriber=transcriber),
+        concurrency=1,
+        clock=clock,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "w2",
+        owner_id="worker-2",
+    )
+    await worker2.start()
+    try:
+        audio_dir = tmp_path / "w2" / tid
+        audio_dir.mkdir(parents=True)
+        audio_path = audio_dir / "lec.mp3"
+        audio_path.write_bytes(b"audio")
+        await worker2.enqueue(
+            PipelineJob(
+                task_id=tid,
+                task=Task(task_id=tid, source_kind="audio"),
+                source=AudioSource(path=audio_path),
+                slide_provider=None,
+                work_dir=audio_dir,
+            )
+        )
+        await asyncio.wait_for(claim_entered.wait(), timeout=2.0)
+        # Отмена приходит пока _consume ждёт try_claim.
+        await worker2.cancel(tid)
+        claim_gate.set()
+        await worker2.stop()
+    finally:
+        claim_gate.set()
+        await worker2.stop(cancel_active=True)
+
+    assert transcriber.calls == 0
+    assert worker2._cancelled_ids == set()
+    after = await repo.get(tid)
+    assert after is not None and after.owner_id is None
+
+
+@pytest.mark.asyncio
+async def test_pipeline_preserves_existing_usage_when_failing_before_first_stage(repo, tmp_path):
+    clock = _MutableClock()
+    storage = FakeStorage()
+    tid = "7b" * 16
+    prior_usage = {
+        "transcribe": {
+            "audio_seconds": 120,
+            "provider": "groq",
+            "model": "whisper-large-v3",
+            "raw": {},
+        },
+        "total": {
+            "audio_seconds": 120,
+            "gemini_prompt": 0,
+            "gemini_output": 0,
+            "source": "audio",
+            "slides_origin": "none",
+        },
+    }
+    await repo.create(
+        Task(
+            task_id=tid,
+            source_kind="audio",
+            status=TaskStatus.PENDING,
+            usage=prior_usage,
+            input_manifest={
+                "schema_version": 1,
+                "source_kind": "audio",
+                "media_kind": "audio",
+                "slides_mode": "none",
+                "no_slides": False,
+            },
+        )
+    )
+    claimed = await repo.try_claim(tid, "worker-2", timedelta(seconds=60), now=clock())
+    assert claimed is not None
+    lease = TaskLease(
+        task_id=tid,
+        owner_id="worker-2",
+        lease_token=claimed.lease_token,
+        lease_expires_at=claimed.lease_expires_at,
+        attempt_count=claimed.attempt_count,
+    )
+
+    class _ImmediateFailTranscriber:
+        async def transcribe(self, audio_path, output_dir, on_progress=None, on_usage=None):
+            raise RuntimeError("boom before usage")
+
+    svc = _make_service(
+        repo,
+        storage,
+        _RecordingWebhook(),
+        clock=clock,
+        transcriber=_ImmediateFailTranscriber(),
+    )
+    audio = tmp_path / "lec.mp3"
+    audio.write_bytes(b"audio")
+    with pytest.raises(RuntimeError, match="boom before usage"):
+        await svc.run(
+            task=claimed,
+            source=AudioSource(path=audio),
+            slide_provider=None,
+            work_dir=tmp_path / tid,
+            lease=lease,
+        )
+
+    failed = await repo.get(tid)
+    assert failed is not None
+    assert failed.status == TaskStatus.FAILED
+    assert failed.usage == prior_usage

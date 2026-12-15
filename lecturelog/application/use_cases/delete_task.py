@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from lecturelog.application.worker import _safe_task_dir
+from lecturelog.application.worker import safe_task_dir
 from lecturelog.domain.durable_inputs import task_artifacts_prefix
 from lecturelog.domain.ports import Storage, TaskRepository
 
@@ -52,9 +52,11 @@ class DeleteTaskUseCase:
         # Шаг 3: best-effort удаляем локальный scratch задачи (только безопасный прямой потомок).
         if self._work_dir is not None:
             task_dir = self._work_dir / task_id
-            if _safe_task_dir(task_dir, self._work_dir):
+            if safe_task_dir(task_dir, self._work_dir):
                 try:
-                    await asyncio.to_thread(shutil.rmtree, task_dir, True)
+                    await asyncio.to_thread(shutil.rmtree, task_dir)
+                except FileNotFoundError:
+                    pass
                 except OSError as exc:
                     logger.warning(
                         "DELETE: не удалось очистить локальный work_dir task=%s: %s",
@@ -70,9 +72,15 @@ class DeleteTaskUseCase:
             task_artifacts_prefix(task_id),
         ]
         if task is not None and task.source_key:
-            parent = str(PurePosixPath(task.source_key).parent)
-            if parent and parent not in (".", "/"):
-                prefixes.append(f"{parent}/")
+            source_path = PurePosixPath(task.source_key)
+            parts = source_path.parts
+            if (
+                len(parts) >= 3
+                and parts[0] == "uploads"
+                and ".." not in parts
+                and parts[1] not in ("", ".", "..")
+            ):
+                prefixes.append(f"{source_path.parent}/")
 
         first_error: Exception | None = None
         for prefix in prefixes:
