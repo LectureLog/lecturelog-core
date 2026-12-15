@@ -612,18 +612,23 @@ class GeminiStructurizer(Structurizer):
                         "Ответ split_topics должен быть JSON-массивом",
                         reason="schema_error",
                     )
-                if checkpoints is not None and not topics_data:
-                    op.reject("schema_error")
-                    raise LlmOutputError(
-                        "Ответ split_topics должен быть непустым JSON-массивом",
-                        reason="schema_error",
-                    )
+                if checkpoints is not None:
+                    try:
+                        if not topics_data:
+                            raise ValueError(
+                                "Ответ split_topics должен быть непустым JSON-массивом"
+                            )
+                        _repair_section_timeline([topics_data], srt_content)
+                        validated_topics = validate_topics_data(topics_data)
+                        topics_data = [dict(t) for t in validated_topics]
+                    except (ValueError, KeyError, TypeError) as err:
+                        op.reject("schema_error")
+                        raise LlmOutputError(
+                            f"Некорректная схема ответа split_topics: {err}",
+                            reason="schema_error",
+                        ) from err
                 op.accept()
-            # Конец темы нужен уже для нарезки фрагмента под subsplit.
-            _repair_section_timeline([topics_data], srt_content)
             if checkpoints is not None:
-                validated_topics = validate_topics_data(topics_data)
-                topics_data = [dict(t) for t in validated_topics]
                 plan_id = compute_plan_id(topics_plan_fp, topics_data)
                 await checkpoints.save_topics_plan(
                     plan_id=plan_id,
@@ -636,6 +641,8 @@ class GeminiStructurizer(Structurizer):
                     stage_progress_pct=10,
                 )
             else:
+                # Конец темы нужен уже для нарезки фрагмента под subsplit.
+                _repair_section_timeline([topics_data], srt_content)
                 plan_id = compute_plan_id(topics_plan_fp, topics_data) if topics_data else ""
                 await _emit_progress(on_progress, 10)
 
@@ -730,16 +737,16 @@ class GeminiStructurizer(Structurizer):
             subsplit_done += 1
             pct = 10 + int((subsplit_done / total_topics) * 20)
             if checkpoints is not None:
-                repaired = [dict(s) for s in sections]
                 topic_end_s: float | None = None
                 try:
                     topic_end_s = parse_srt_time(str(topic["end"]))
                 except (ValueError, TypeError):
                     topic_end_s = None
-                _repair_section_timeline([repaired], srt_content, default_end=topic_end_s)
                 try:
+                    repaired = [dict(s) for s in sections]
+                    _repair_section_timeline([repaired], srt_content, default_end=topic_end_s)
                     validated_sections = validate_topic_sections(repaired)
-                except ValueError as err:
+                except (ValueError, KeyError, TypeError) as err:
                     logger.warning(
                         "subsplit темы #%d не прошёл валидацию (%s), fallback в одну секцию",
                         topic_idx,

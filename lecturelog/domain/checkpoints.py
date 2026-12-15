@@ -10,9 +10,22 @@ from typing import Any
 from pydantic import BaseModel, Field, ValidationError
 
 from lecturelog.domain.durable_inputs import StoredArtifactRef
-from lecturelog.infrastructure.srt import parse_srt_time
 
 logger = logging.getLogger(__name__)
+
+
+def parse_srt_time(value: str) -> float:
+    """Разобрать SRT-таймкод (HH:MM:SS,mmm или MM:SS,mmm) в секунды без импорта infrastructure."""
+    text = value.strip().replace(",", ".")
+    parts = text.split(":")
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    if len(parts) == 2:
+        minutes, seconds = parts
+        return int(minutes) * 60 + float(seconds)
+    raise ValueError(f"Некорректный SRT-таймкод: {value!r}")
+
 
 CHECKPOINTS_SCHEMA_VERSION = 1
 TRANSCRIPT_PROCESSING_VERSION = "transcribe_v1"

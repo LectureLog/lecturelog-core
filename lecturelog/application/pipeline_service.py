@@ -533,10 +533,13 @@ class PipelineService:
                 )
 
                 async def transcribe_progress(pct: int):
+                    # При активных чекпоинтах 100% стадии TRANSCRIBE фиксируется только
+                    # атомарно в save_transcript() после заливки SRT в хранилище.
+                    capped = min(pct, 99) if checkpoints is not None else pct
                     await self._set(
                         task,
                         stage=PipelineStage.TRANSCRIBE,
-                        progress=plan.scale(PipelineStage.TRANSCRIBE, pct),
+                        progress=plan.scale(PipelineStage.TRANSCRIBE, capped),
                         lease=lease,
                     )
 

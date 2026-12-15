@@ -379,6 +379,13 @@ async def get_task_transcript(
                 headers={"Content-Disposition": 'attachment; filename="transcript.txt"'},
             )
 
+    if not result.ready and task.status == TaskStatus.FAILED:
+        # Упавшая задача транскрипт не получит: не маскируем под in_progress.
+        return JSONResponse(
+            status_code=410,
+            content={"error": "transcript_unavailable", "detail": task.error},
+        )
+
     if not result.ready and task.checkpoints:
         # Фоллбэк при потере локального work_dir (рестарт/перезапуск воркера):
         # читаем проверенный транскрипт из чекпоинта текущей задачи.
@@ -416,13 +423,6 @@ async def get_task_transcript(
                     media_type="text/plain; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="transcript.txt"'},
                 )
-
-    if not result.ready and task.status == TaskStatus.FAILED:
-        # Упавшая задача транскрипт не получит: не маскируем под in_progress.
-        return JSONResponse(
-            status_code=410,
-            content={"error": "transcript_unavailable", "detail": task.error},
-        )
 
     if not result.ready:
         return JSONResponse(
