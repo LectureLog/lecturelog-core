@@ -31,7 +31,10 @@ from lecturelog.infrastructure.llm.quota_pacer import (
     GlobalQuotaPacer,
     QuotaAcquireBlocked,
 )
-from lecturelog.infrastructure.llm.quota_store import TaskReservationDecision
+from lecturelog.infrastructure.llm.quota_store import (
+    TaskReservationDecision,
+    next_pacific_midnight_utc,
+)
 from lecturelog.infrastructure.llm.rate_limit import parse_rate_limit_error
 from lecturelog.infrastructure.llm.telemetry import (
     ActiveOperation,
@@ -965,7 +968,18 @@ class LlmClient:
                             quota_source="provider",
                             fallback_sink=self._telemetry,
                         )
-                        prev_rpd = [p for p in parsed.previous_errors if p.kind == "rpd"]
+                        prev_rpd = [
+                            p
+                            for p in parsed.previous_errors
+                            if p.kind == "rpd"
+                            and not (
+                                (rpd_viols := [v for v in p.violations if v.kind == "rpd"])
+                                and all(
+                                    v.quota_value is not None and v.quota_value.strip() == "0"
+                                    for v in rpd_viols
+                                )
+                            )
+                        ]
                         if prev_rpd and parsed.kind != "rpd":
                             max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
                             rpd_ttl = await self._cooldown.mark_rate_limited(
@@ -1468,11 +1482,81 @@ class LlmClient:
                 indeterminate=False,
                 tried_models=tuple(tried),
             )
+        # Если цикл завершился до следующей итерации acquire (например, исчерпаны попытки
+        # на последней незаблокированной модели), добираем актуальное состояние остальных
+        # маршрутов из cooldown/pacer, чтобы не потерять rpd_deferrable или all_zero_limit.
+        if blocked_info is None and last_outcome != "auth_error" and safe_models:
+            now_dt = datetime.fromtimestamp(self._cooldown.now(), tz=UTC)
+            for candidate in safe_models:
+                if candidate in rpd_blocked_models or candidate in zero_limit_models:
+                    continue
+                cand_scope_key = (
+                    self._pacer.policy.resolve_scope(
+                        candidate,
+                        key_id=self._quota_key_id,
+                        project_group=self._quota_project_group,
+                    ).key
+                    if self._pacer is not None
+                    else f"{self._quota_project_group or 'default'}::{candidate}"
+                )
+                cd_block = await self._cooldown.next_available([candidate])
+                if cd_block is not None and cd_block.kind in _rpd_kinds:
+                    rpd_blocked_models[candidate] = (cand_scope_key, cd_block.blocked_until)
+                    continue
+                if self._pacer is not None:
+                    cand_scope = self._pacer.policy.resolve_scope(
+                        candidate,
+                        key_id=self._quota_key_id,
+                        project_group=self._quota_project_group,
+                    )
+                    cand_rpd = self._pacer.policy.effective_rpd(cand_scope)
+                    if cand_rpd == 0:
+                        zero_limit_models.add(candidate)
+                        continue
+                    try:
+                        snap = await self._pacer.budget_snapshot(
+                            model=candidate,
+                            key_id=self._quota_key_id,
+                            project_group=self._quota_project_group,
+                        )
+                    except Exception:  # noqa: BLE001 — диагностический добор не должен маскировать исходную ошибку
+                        snap = None
+                    if snap is not None:
+                        if (
+                            snap.daily_provider_exhausted_until is not None
+                            and snap.daily_provider_exhausted_until > now_dt
+                        ):
+                            rpd_blocked_models[candidate] = (
+                                cand_scope.key,
+                                snap.daily_provider_exhausted_until.timestamp(),
+                            )
+                        elif (
+                            snap.blocked_until is not None
+                            and snap.blocked_until > now_dt
+                            and snap.blocked_kind in _rpd_kinds
+                        ):
+                            rpd_blocked_models[candidate] = (
+                                cand_scope.key,
+                                snap.blocked_until.timestamp(),
+                            )
+                        elif (
+                            cand_rpd is not None
+                            and cand_rpd > 0
+                            and (snap.daily_requests_used + snap.daily_requests_reserved)
+                            >= cand_rpd
+                        ):
+                            rpd_blocked_models[candidate] = (
+                                cand_scope.key,
+                                next_pacific_midnight_utc(now_dt).timestamp(),
+                            )
+
+        all_zero_limit = bool(safe_models) and set(safe_models).issubset(zero_limit_models)
+
         final_quota_kind = last_quota_kind
         final_quota_scope = last_quota_scope
         final_next_available_at = last_next_available_at
         final_retry_after_s = last_retry_after_s
-        if blocked_info is not None and last_outcome not in ("auth_error", "rpd_zero_limit"):
+        if blocked_info is not None and last_outcome != "auth_error" and not all_zero_limit:
             final_quota_kind = blocked_info.kind
             final_quota_scope = blocked_scope or (
                 self._pacer.policy.resolve_scope(
@@ -1486,25 +1570,29 @@ class LlmClient:
             final_next_available_at = blocked_info.blocked_until
             final_retry_after_s = blocked_info.remaining_seconds
 
-        all_routes_rpd_blocked = (blocked_info is not None and blocked_info.kind in _rpd_kinds) or (
-            bool(safe_models)
-            and set(safe_models).issubset(rpd_blocked_models.keys())
-            and last_outcome not in ("auth_error", "rpd_zero_limit")
+        all_routes_rpd_blocked = (
+            not all_zero_limit
+            and last_outcome != "auth_error"
+            and (
+                (blocked_info is not None and blocked_info.kind in _rpd_kinds)
+                or (
+                    bool(safe_models)
+                    and bool(rpd_blocked_models)
+                    and set(safe_models).issubset(
+                        set(rpd_blocked_models.keys()) | zero_limit_models
+                    )
+                )
+            )
         )
-        if (
-            blocked_info is None
-            and all_routes_rpd_blocked
-            and rpd_blocked_models
-            and last_outcome not in ("auth_error", "rpd_zero_limit")
-        ):
+        if blocked_info is None and all_routes_rpd_blocked and rpd_blocked_models:
             soonest_scope, soonest_ts = min(rpd_blocked_models.values(), key=lambda pair: pair[1])
-            final_quota_kind = final_quota_kind or "rpd"
+            final_quota_kind = final_quota_kind if final_quota_kind in _rpd_kinds else "rpd"
             final_quota_scope = soonest_scope or final_quota_scope
             final_next_available_at = soonest_ts
 
         if last_outcome == "auth_error":
             final_outcome = "auth_error"
-        elif last_outcome == "rpd_zero_limit":
+        elif all_zero_limit:
             final_outcome = "rpd_zero_limit"
         elif (deadline_expired or all_routes_rpd_blocked) and final_quota_kind in (
             "rpd",
@@ -1523,8 +1611,8 @@ class LlmClient:
         is_deferrable = (
             priority == "required"
             and all_routes_rpd_blocked
+            and not all_zero_limit
             and final_outcome not in ("auth_error", "rpd_zero_limit")
-            and last_outcome not in ("auth_error", "rpd_zero_limit")
             and final_quota_kind in _rpd_kinds
             and blocked_daily_limit != 0
         )

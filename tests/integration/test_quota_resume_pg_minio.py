@@ -26,6 +26,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from typing import Any
 import aioboto3
 import fitz
 import httpx
+import openai
 import pytest
 from aiobotocore.config import AioConfig
 from sqlalchemy import text
@@ -49,15 +51,15 @@ from lecturelog.application.worker import (
 )
 from lecturelog.config.quota_policy import QuotaGroupLimit, QuotaPacingPolicy, QuotaScope
 from lecturelog.domain.enums import ErrorCode, TaskStatus
-from lecturelog.domain.exceptions import LlmCallError
 from lecturelog.domain.models import Section, Task
 from lecturelog.infrastructure.export.obsidian_exporter import ObsidianExporter
 from lecturelog.infrastructure.frames.provider import VideoFrameProvider
 from lecturelog.infrastructure.frames.types import FramesTuning
+from lecturelog.infrastructure.llm.llm_client import LlmClient
 from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
 from lecturelog.infrastructure.llm.quota_pacer import GlobalQuotaPacer
 from lecturelog.infrastructure.llm.quota_store import PostgresQuotaStore, next_pacific_midnight_utc
-from lecturelog.infrastructure.llm.telemetry import current_operation
+from lecturelog.infrastructure.llm.telemetry import build_openrouter_http_client, current_operation
 from lecturelog.infrastructure.persistence.engine import make_engine, make_session_factory
 from lecturelog.infrastructure.persistence.task_repository import PostgresTaskRepository
 from lecturelog.infrastructure.storage.s3_storage import S3Storage
@@ -197,8 +199,79 @@ class _FakeIngestor:
         return audio
 
 
+def _http_rpd_429(quota_value: str = "50") -> httpx.Response:
+    raw_google = {
+        "error": {
+            "code": 429,
+            "message": "You exceeded your current quota.",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [
+                        {
+                            "quotaMetric": (
+                                "generativelanguage.googleapis.com/"
+                                "generate_content_free_tier_requests"
+                            ),
+                            "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                            "quotaValue": quota_value,
+                        }
+                    ],
+                }
+            ],
+        }
+    }
+    return httpx.Response(
+        429,
+        json={
+            "error": {
+                "message": "Provider returned error",
+                "code": 429,
+                "metadata": {
+                    "raw": json.dumps(raw_google),
+                    "provider_name": "Google AI Studio",
+                },
+            }
+        },
+    )
+
+
+def _http_byok_401() -> httpx.Response:
+    return httpx.Response(
+        401,
+        json={
+            "error": {
+                "message": "Invalid BYOK API key",
+                "code": 401,
+                "metadata": {"provider_name": "Google AI Studio", "is_byok": True},
+            }
+        },
+    )
+
+
+def _http_ok(model: str, content: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-pg-minio",
+            "object": "chat.completion",
+            "created": 1734200000,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140},
+        },
+    )
+
+
 class _QuotaBackedScriptedLlm:
-    """Обёртка поверх GlobalQuotaPacer + PostgresQuotaStore для детерминированных прогонов."""
+    """Реальный LlmClient + AsyncOpenAI SDK поверх httpx.MockTransport и PG GlobalQuotaPacer."""
 
     def __init__(
         self,
@@ -217,123 +290,84 @@ class _QuotaBackedScriptedLlm:
         self._auth_fail_on = set(auth_fail_on or set())
         self._allow_after = allow_after
         self.calls: list[tuple[str, str, str]] = []
+        self._http_client = build_openrouter_http_client(
+            transport=httpx.MockTransport(self._handle_http)
+        )
+        self._sdk = openai.AsyncOpenAI(
+            api_key="sk-or-pg-minio-test",
+            base_url="https://openrouter.ai/api/v1",
+            http_client=self._http_client,
+            max_retries=0,
+        )
+        self._client = LlmClient(
+            self._sdk,
+            pacer._cooldown,
+            pacer=pacer,
+            operation_deadline_s=5.0,
+            max_attempts_required=2,
+            max_attempts_optional=2,
+        )
 
     @property
     def pacer(self) -> GlobalQuotaPacer:
         return self._pacer
 
+    async def aclose(self) -> None:
+        await self._sdk.close()
+
     async def reserve_task_budget(
         self, *, task_id: str, models: list[str], required_requests: int
     ) -> None:
-        if not models or required_requests <= 0:
-            return
-        scope = self._pacer.policy.resolve_scope(models[0])
-        decision = await self._pacer.reserve_task_budget(
+        await self._client.reserve_task_budget(
             task_id=task_id,
-            model=models[0],
+            models=models,
             required_requests=required_requests,
         )
-        if not decision.granted:
-            if decision.reason == "rpd_zero_limit":
-                raise LlmCallError(
-                    "Zero RPD limit",
-                    outcome="rpd_zero_limit",
-                    quota_kind="rpd_zero_limit",
-                    quota_scope=scope.key,
-                    rpd_deferrable=False,
-                )
-            next_ts = (
-                decision.next_available_at.timestamp()
-                if decision.next_available_at is not None
-                else next_pacific_midnight_utc(self._clock()).timestamp()
-            )
-            raise LlmCallError(
-                "RPD exhausted during task budget reservation",
-                outcome="quota_blocked",
-                quota_kind="rpd_exhausted",
-                quota_scope=scope.key,
-                next_available_at=next_ts,
-                rpd_deferrable=True,
-            )
 
     async def release_task_reservation(self, *, task_id: str, model: str | None = None) -> int:
-        return await self._pacer.release_task_reservation(task_id=task_id, model=model)
+        return await self._client.release_task_reservation(task_id=task_id, model=model)
 
-    async def call(
-        self,
-        prompt: str,
-        models: list[str],
-        images: list[bytes] | None = None,
-        on_usage: Any = None,
-        effort: str = "medium",
-    ) -> str:
+    def _handle_http(self, request: httpx.Request) -> httpx.Response:
         op = current_operation()
         stage = op.stage if op is not None else "unknown"
         work_unit = op.work_unit if op is not None else "unknown"
-        model = models[0]
-        scope = self._pacer.policy.resolve_scope(model)
+        body = json.loads(request.content.decode("utf-8"))
+        model = str(body.get("model", "google/gemini-2.5-flash"))
+        n_images = sum(
+            1
+            for msg in body.get("messages", [])
+            for part in (msg.get("content") if isinstance(msg.get("content"), list) else [])
+            if isinstance(part, dict) and part.get("type") == "image_url"
+        )
 
         if (stage, work_unit) in self._zero_limit_on:
-            raise LlmCallError(
-                "Daily quota limit is 0",
-                outcome="rpd_zero_limit",
-                quota_kind="rpd_zero_limit",
-                quota_scope=scope.key,
-                rpd_deferrable=False,
-            )
+            return _http_rpd_429(quota_value="0")
         if (stage, work_unit) in self._auth_fail_on:
-            raise LlmCallError(
-                "Invalid BYOK API key",
-                outcome="auth_error",
-                quota_kind="byok_auth",
-                quota_scope=scope.key,
-                rpd_deferrable=False,
-            )
-
+            return _http_byok_401()
         if (stage, work_unit) in self._rpd_fail_on and (
             self._allow_after is None or self._clock() < self._allow_after
         ):
-            reset_dt = self._allow_after or next_pacific_midnight_utc(self._clock())
-            raise LlmCallError(
-                f"RPD exhausted for {scope.key}",
-                outcome="quota_blocked",
-                quota_kind="rpd_exhausted",
-                quota_scope=scope.key,
-                next_available_at=reset_dt.timestamp(),
-                rpd_deferrable=True,
-            )
+            return _http_rpd_429(quota_value="50")
 
         self.calls.append((stage, work_unit, model))
-        if on_usage is not None:
-            res = on_usage({"provider": "gemini", "model": model, "prompt": 100, "output": 40})
-            if res is not None:
-                await res
-
         if stage == "split_topics":
-            return json.dumps(_TOPICS_1, ensure_ascii=False)
-        if stage == "subsplit":
-            return json.dumps(_SECTIONS_3, ensure_ascii=False)
-        if stage == "render":
-            return f"Конспект раздела {work_unit} (проверено)."
-        if stage in ("video_slides_classify", "frames_classify"):
-            n = len(images or [])
-            return json.dumps(
-                {"results": [{"index": i, "label": "slide"} for i in range(n)]},
+            content = json.dumps(_TOPICS_1, ensure_ascii=False)
+        elif stage == "subsplit":
+            content = json.dumps(_SECTIONS_3, ensure_ascii=False)
+        elif stage == "render":
+            content = f"Конспект раздела {work_unit} (проверено)."
+        elif stage == "frames_classify":
+            content = json.dumps(
+                [{"idx": i + 1, "kind": "slides"} for i in range(n_images)],
                 ensure_ascii=False,
             )
-        if stage in ("video_slides_qc", "frames_qc"):
-            n = len(images or [])
-            return json.dumps(
-                {
-                    "results": [
-                        {"index": i, "keep": True, "caption": f"Кадр {i + 1}"} for i in range(n)
-                    ]
-                },
+        elif stage == "frames_qc":
+            content = json.dumps(
+                [{"idx": i + 1, "keep": True, "caption": f"Кадр {i + 1}"} for i in range(n_images)],
                 ensure_ascii=False,
             )
-        if stage == "slide_catalog":
-            n = len(images or [])
-            return json.dumps(
+        elif stage == "slide_catalog":
+            content = json.dumps(
                 {
                     "slides": [
                         {
@@ -343,14 +377,34 @@ class _QuotaBackedScriptedLlm:
                             "terms": ["консенсус", "репликация"],
                             "role": "content",
                         }
-                        for i in range(n)
+                        for i in range(n_images)
                     ]
                 },
                 ensure_ascii=False,
             )
-        if stage == "slide_verify":
-            return json.dumps({"verdicts": []}, ensure_ascii=False)
-        return json.dumps({}, ensure_ascii=False)
+        elif stage == "slide_verify":
+            content = json.dumps({"verdicts": []}, ensure_ascii=False)
+        else:
+            content = json.dumps({}, ensure_ascii=False)
+        return _http_ok(model, content)
+
+    async def call(
+        self,
+        prompt: str,
+        models: list[str],
+        images: list[bytes] | None = None,
+        on_usage: Any = None,
+        effort: str = "medium",
+        **kwargs: Any,
+    ) -> str:
+        return await self._client.call(
+            prompt=prompt,
+            models=models,
+            images=images,
+            on_usage=on_usage,
+            effort=effort,
+            **kwargs,
+        )
 
 
 async def _ensure_bucket(*, endpoint: str, access_key: str, secret_key: str, bucket: str) -> None:
@@ -436,8 +490,8 @@ async def pg_minio_env(tmp_path: Path):
 def _make_pacer(
     session_factory, clock: _MutableClock, *, daily_limit: int = 100
 ) -> GlobalQuotaPacer:
-    store = PostgresQuotaStore(session_factory=session_factory)
-    lim = QuotaGroupLimit(rpm=60, tpm=1_000_000, rpd=daily_limit, max_inflight=4)
+    store = PostgresQuotaStore(session_factory=session_factory, clock=clock)
+    lim = QuotaGroupLimit(rpm=None, tpm=1_000_000, rpd=daily_limit, max_inflight=4)
     policy = QuotaPacingPolicy(
         global_max_inflight=4,
         limits={
@@ -451,20 +505,25 @@ def _make_pacer(
         store=store,
         policy=policy,
         cooldown=cooldown,
-        clock=clock.unix_now,
+        clock=time.monotonic,
         wall_clock=clock.unix_now,
     )
 
 
-def _make_structurizer(llm: _QuotaBackedScriptedLlm) -> GeminiStructurizer:
+def _make_structurizer(
+    llm: _QuotaBackedScriptedLlm,
+    *,
+    models: list[str] | None = None,
+) -> GeminiStructurizer:
+    m = models or ["google/gemini-2.5-flash"]
     return GeminiStructurizer(
         gemini_client=llm,
-        split_models=["google/gemini-2.5-pro"],
-        subsplit_models=["google/gemini-2.5-flash"],
-        render_models=["google/gemini-2.5-flash"],
+        split_models=m,
+        subsplit_models=m,
+        render_models=m,
         render_lite_models=["google/gemini-2.5-flash-lite"],
-        slide_catalog_models=["google/gemini-2.5-flash"],
-        slide_verify_models=["google/gemini-2.5-flash"],
+        slide_catalog_models=m,
+        slide_verify_models=m,
         effort_split="low",
         effort_subsplit="low",
         effort_render="low",
@@ -551,7 +610,7 @@ async def test_rpd_partial_sections_defers_frees_worker_restarts_and_resumes_tex
         row_a = await repo.get(task_a)
         assert row_a is not None
         assert row_a.status == TaskStatus.WAITING_QUOTA
-        assert row_a.defer_reason == "rpd_exhausted"
+        assert row_a.defer_reason == "rpd"
         assert row_a.deferred_quota_scope is not None
         assert row_a.next_retry_at == reset_at
         assert row_a.defer_count == 1
@@ -589,8 +648,9 @@ async def test_rpd_partial_sections_defers_frees_worker_restarts_and_resumes_tex
         assert sweep_res.artifacts_deleted == 0
         assert await storage.list_keys(f"tasks/{task_a}/")
 
-        # Worker slot is free for another lecture B that can finish (no RPD block on its path).
+        # Worker slot is free for another lecture B on an unblocked route while Task A waits.
         llm1._rpd_fail_on.clear()
+        service1._structurizer = _make_structurizer(llm1, models=["google/gemini-2.5-flash-lite"])
         resp_b = await client.post(
             "/api/v1/tasks",
             files={"audio": ("lecture_b.mp3", b"audio-b-bytes", "audio/mpeg")},
@@ -835,9 +895,11 @@ async def test_video_and_deck_modes_resume_after_rpd_and_work_dir_wipe_without_r
         await worker_v2._queue.join()
         assert (await repo.get(video_task_id)).status == TaskStatus.DONE
         assert transcriber_v2.calls == 0
+        v1_stages = {st for st, _, _ in llm_v1.calls}
+        assert "frames_classify" in v1_stages
         v2_stages = {st for st, _, _ in llm_v2.calls}
-        assert "video_slides_classify" not in v2_stages
-        assert "video_slides_qc" not in v2_stages
+        assert "frames_classify" not in v2_stages
+        assert "frames_qc" not in v2_stages
         assert "split_topics" not in v2_stages
         assert ("render", "section:0") not in [(st, wu) for st, wu, _ in llm_v2.calls]
         assert ("render", "section:1") in [(st, wu) for st, wu, _ in llm_v2.calls]
@@ -1087,7 +1149,38 @@ async def test_simultaneous_wakeup_stagger_brief_pause_wait_deadline_48h_and_zer
         webhook_notifier=webhook_srv.notifier,
     )
     await worker.start()
+    client_z: httpx.AsyncClient | None = None
     try:
+        # Проверяем ветку PostgresQuotaStore при effective_rpd == 0 (try_acquire + reserve).
+        pg_store = PostgresQuotaStore(session_factory, clock=clock)
+        zero_policy = QuotaPacingPolicy(
+            limits={
+                QuotaScope("default", "google/gemini-2.5-flash"): QuotaGroupLimit(
+                    rpm=5, tpm=250_000, rpd=0, max_inflight=1
+                )
+            }
+        )
+        zero_scope = zero_policy.resolve_scope("google/gemini-2.5-flash")
+        pg_acq = await pg_store.try_acquire(
+            scope=zero_scope,
+            model="google/gemini-2.5-flash",
+            holder_id="w-zero",
+            policy=zero_policy,
+            permit_ttl_s=60.0,
+            now=clock(),
+        )
+        assert pg_acq.granted is False
+        assert pg_acq.reason == "rpd_zero_limit"
+        pg_res = await pg_store.reserve_task_budget(
+            scope=zero_scope,
+            task_id="pg-zero-task",
+            required_requests=1,
+            policy=zero_policy,
+            now=clock(),
+        )
+        assert pg_res.granted is False
+        assert pg_res.reason == "rpd_zero_limit"
+
         # Clean up earlier stagger tasks so recover_once targets tid_dl directly.
         for tid in ids:
             await repo.delete(tid)
@@ -1130,9 +1223,11 @@ async def test_simultaneous_wakeup_stagger_brief_pause_wait_deadline_48h_and_zer
         assert auth_row.status == TaskStatus.FAILED
         assert auth_row.error_code == ErrorCode.INTERNAL
         assert auth_row.defer_count == 0
-        await client_z.aclose()
     finally:
+        if client_z is not None:
+            await client_z.aclose()
         await worker.stop()
+        await llm_zero.aclose()
         await pacer.aclose()
         await webhook_srv.aclose()
 

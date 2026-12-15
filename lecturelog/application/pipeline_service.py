@@ -131,17 +131,36 @@ def _extract_non_deferrable_fatal_llm(exc: BaseException) -> Exception | None:
 
 def _extract_deferrable_rpd_error(exc: BaseException) -> LlmCallError | None:
     leaves = _flatten_leaves(exc)
-    if any(
-        isinstance(leaf, TaskOwnershipLost) or _is_non_deferrable_fatal_llm(leaf) for leaf in leaves
+    non_cancelled = [leaf for leaf in leaves if not isinstance(leaf, asyncio.CancelledError)]
+    if not non_cancelled:
+        return None
+    if not all(
+        isinstance(leaf, LlmCallError)
+        and leaf.rpd_deferrable
+        and not _is_non_deferrable_fatal_llm(leaf)
+        for leaf in non_cancelled
     ):
         return None
-    deferrable = [leaf for leaf in leaves if isinstance(leaf, LlmCallError) and leaf.rpd_deferrable]
-    if not deferrable:
-        return None
+    deferrable: list[LlmCallError] = non_cancelled  # type: ignore[assignment]
     with_ts = [err for err in deferrable if err.next_available_at is not None]
     if with_ts:
         return min(with_ts, key=lambda err: err.next_available_at or 0.0)
     return deferrable[0]
+
+
+async def _await_uninterruptible(awaitable: Awaitable[Any]) -> Any:
+    """Дождаться завершения короткой операции очистки без прерывания отложенной отменой."""
+    task = asyncio.ensure_future(awaitable)
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
 def _resolve_next_retry_at(err: LlmCallError, now: datetime) -> datetime:
@@ -241,11 +260,13 @@ class PipelineService:
         """Best-effort освобождение суточного RPD-резерва задачи при откладывании/отказе."""
         if self._quota_pacer is not None and hasattr(self._quota_pacer, "release_task_reservation"):
             with contextlib.suppress(Exception):
-                await asyncio.shield(self._quota_pacer.release_task_reservation(task_id=task_id))
+                await _await_uninterruptible(
+                    self._quota_pacer.release_task_reservation(task_id=task_id)
+                )
             return
         if hasattr(self._structurizer, "release_task_budget"):
             with contextlib.suppress(Exception):
-                await asyncio.shield(self._structurizer.release_task_budget(task_id))
+                await _await_uninterruptible(self._structurizer.release_task_budget(task_id))
 
     async def _persist_task(self, task: Task, lease: TaskLease | None) -> None:
         """Зафиксировать состояние задачи; при наличии аренды — с fencing-проверкой в БД."""
@@ -697,12 +718,18 @@ class PipelineService:
             video_frames: list[SlideImage] = []
             if slide_provider is None and video_slide_provider_factory is not None and is_video:
                 acc.set_mode(source="video", slides_origin="video_extracted")
-                await self._set(
-                    task,
-                    stage=PipelineStage.VIDEO_SLIDES,
-                    progress=plan.stage_start(PipelineStage.VIDEO_SLIDES),
-                    lease=lease,
-                )
+                if task.stage not in (
+                    PipelineStage.STRUCTURIZE,
+                    PipelineStage.AUDIO_CUT,
+                    PipelineStage.VIDEO_CUT,
+                    PipelineStage.EXPORT,
+                ):
+                    await self._set(
+                        task,
+                        stage=PipelineStage.VIDEO_SLIDES,
+                        progress=plan.stage_start(PipelineStage.VIDEO_SLIDES),
+                        lease=lease,
+                    )
 
                 async def frames_usage(payload: dict):
                     acc.record_llm("video_slides", payload)
@@ -762,12 +789,18 @@ class PipelineService:
                     source="video" if is_video else "audio",
                     slides_origin="document",
                 )
-                await self._set(
-                    task,
-                    stage=PipelineStage.SLIDES,
-                    progress=plan.stage_start(PipelineStage.SLIDES),
-                    lease=lease,
-                )
+                if task.stage not in (
+                    PipelineStage.STRUCTURIZE,
+                    PipelineStage.AUDIO_CUT,
+                    PipelineStage.VIDEO_CUT,
+                    PipelineStage.EXPORT,
+                ):
+                    await self._set(
+                        task,
+                        stage=PipelineStage.SLIDES,
+                        progress=plan.stage_start(PipelineStage.SLIDES),
+                        lease=lease,
+                    )
                 loaded_deck_pages = None
                 deck_fp: str | None = None
                 deck_sha256: str | None = None
@@ -1166,6 +1199,11 @@ class PipelineService:
             sync_usage_if_applicable()
             raise
         except (Exception, BaseExceptionGroup) as exc:
+            if any(
+                not isinstance(leaf, (Exception, asyncio.CancelledError))
+                for leaf in _flatten_leaves(exc)
+            ):
+                raise
             ownership_err = _extract_ownership_loss(exc)
             if ownership_err is not None:
                 logger.warning(
@@ -1195,6 +1233,13 @@ class PipelineService:
                     sync_usage_if_applicable()
                     next_retry_at = _resolve_next_retry_at(deferrable_err, now)
                     reason = deferrable_err.quota_kind or deferrable_err.outcome or "rpd_exhausted"
+                    # Освобождаем резерв и останавливаем heartbeat ДО сброса аренды в БД,
+                    # чтобы renew_lease не увидел обнулённый owner_id и не отменил финализацию.
+                    await self._release_task_rpd_reservation(task.task_id)
+                    if on_terminal_persisted is not None:
+                        callback_result = on_terminal_persisted()
+                        if inspect.isawaitable(callback_result):
+                            await callback_result
                     deferred = await self._repo.defer_for_quota_fenced(
                         task,
                         owner_id=lease.owner_id if lease is not None else None,
@@ -1225,12 +1270,6 @@ class PipelineService:
                     task.first_deferred_at = deferred.first_deferred_at
                     task.wait_deadline_at = deferred.wait_deadline_at
                     task.deadline_at = deferred.deadline_at
-                    # Останавливаем heartbeat после сброса аренды без отправки вебхука.
-                    if on_terminal_persisted is not None:
-                        callback_result = on_terminal_persisted()
-                        if inspect.isawaitable(callback_result):
-                            await callback_result
-                    await self._release_task_rpd_reservation(task.task_id)
                     logger.info(
                         "Пайплайн отложил task=%s до сброса RPD "
                         "(reason=%s, scope=%s, next_retry_at=%s, defer_count=%d)",
