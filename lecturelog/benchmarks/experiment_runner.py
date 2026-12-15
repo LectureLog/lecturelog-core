@@ -179,6 +179,8 @@ class VariantConfig(BaseModel):
     effort_render_lite: str | None = None
     effort_slide_match: str = "low"
     compact_transcript: bool = False
+    unified_plan: bool = False
+    paired_render: bool = False
     render_profile: Literal["flash", "lite", "complexity"] = "flash"
     document_alignment_mode: Literal["legacy", "shadow", "v2"] = "legacy"
     lite_subsplit: bool = False
@@ -680,12 +682,23 @@ def _extract_prompt_text(payload: dict[str, Any]) -> str:
 
 
 _TIME_CODE_RE = re.compile(r"\b(\d{2}:\d{2}:\d{2})\b")
+_PAIRED_SECTION_ID_RE = re.compile(r"section_id:\s*(sec_\d+)")
+
+
+def _is_paired_render_payload(body: dict[str, Any]) -> bool:
+    rf = body.get("response_format")
+    if isinstance(rf, dict) and rf.get("type") == "json_schema":
+        js = rf.get("json_schema")
+        if isinstance(js, dict) and js.get("name") == "paired_section_render":
+            return True
+    return False
 
 
 def build_default_mock_transport(
     *,
     srt_start: str = "00:00:00",
     srt_end: str = "00:04:30",
+    cue_count: int = 1,
     recorded_requests: list[dict[str, Any]] | None = None,
 ) -> httpx.MockTransport:
     """Построить детерминированный offline-транспорт OpenRouter для mock-прогонов."""
@@ -716,7 +729,41 @@ def build_default_mock_transport(
         if t_end <= t_start:
             t_end = srt_end if srt_end > t_start else "00:05:00"
 
-        if "разбей транскрипт лекции на" in lower or "крупные темы" in lower:
+        if _is_paired_render_payload(body):
+            section_ids = _PAIRED_SECTION_ID_RE.findall(prompt_text)
+            templates = (
+                "В первом блоке вводятся исходные определения, базовые термины и постановка "
+                "задачи с аккуратным сохранением всех условий и ограничений.",
+                "Во втором блоке подробно разбирается практический механизм реализации, "
+                "приводится пошаговый пример работы алгоритма и ключевые выводы.",
+            )
+            content = json.dumps(
+                {
+                    "sections": [
+                        {
+                            "section_id": sid,
+                            "markdown": templates[idx % len(templates)],
+                        }
+                        for idx, sid in enumerate(section_ids)
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        elif "start_cue" in lower:
+            sections_spec: list[dict[str, Any]] = [
+                {"title": "Введение и постановка задачи", "start_cue": 1},
+            ]
+            if cue_count >= 2:
+                second_cue = max(2, (cue_count // 2) + 1)
+                if second_cue <= cue_count:
+                    sections_spec.append(
+                        {"title": "Основные механизмы и примеры", "start_cue": second_cue}
+                    )
+            content = json.dumps(
+                [{"title": "Основные положения лекции", "sections": sections_spec}],
+                ensure_ascii=False,
+            )
+        elif "разбей транскрипт лекции на" in lower or "крупные темы" in lower:
             content = json.dumps(
                 [{"title": "Основные положения лекции", "start": t_start, "end": t_end}],
                 ensure_ascii=False,
@@ -920,51 +967,75 @@ async def _execute_stage_plan(
         "split_topics_v1.md", "split_topics_compact_v1.md"
     )
     subsplit_file = structurizer._resolve_prompt_filename("split_v1.md", "split_compact_v1.md")
-    split_template = structurizer._read_prompt(split_file)
-    subsplit_template = structurizer._read_prompt(subsplit_file)
 
-    split_input = (
-        format_compact_planning_transcript(ordered_cues)
-        if structurizer._compact_transcript
-        else srt_content
-    )
-    with llm_operation(
-        stage="split_topics",
-        work_unit="lecture",
-        transcript_representation=representation.version,
-        representation_fingerprint=representation.fingerprint,
-    ) as op:
-        split_raw = await structurizer._gemini.call(
-            prompt=f"{split_template}\n{split_input}",
-            models=structurizer._split_models,
-            effort=structurizer._effort_split,
-        )
-        topics_data = _parse_json(split_raw)
-        if not isinstance(topics_data, list) or not topics_data:
-            op.reject("schema_error")
-            raise ValueError("Ответ split_topics должен быть непустым JSON-массивом")
-        _repair_section_timeline([topics_data], srt_content)
-        op.accept()
-
-    all_topics_sections: list[list[dict[str, Any]]] = []
-    for t_idx, topic_data in enumerate(topics_data):
+    if structurizer._unified_plan:
+        srt_sha256 = hashlib.sha256(srt_content.encode("utf-8")).hexdigest()
         (
-            _,
-            sections_raw,
-            _m,
-            _e,
-            _repaired,
-        ) = await structurizer._split_topic_into_sections_with_meta(
-            topic_index=t_idx,
-            topic_data=topic_data,
+            topics_data,
+            all_topics_sections,
+            _cue_ranges,
+            _plan_id,
+            _topics_fp,
+            _section_fp,
+        ) = await structurizer._plan_unified_or_fallback(
             srt_content=srt_content,
-            split_prompt_template=subsplit_template,
             ordered_cues=ordered_cues,
+            cue_count=len(ordered_cues),
+            srt_sha256=srt_sha256,
             representation=representation,
+            split_topics_prompt_file=split_file,
+            subsplit_prompt_file=subsplit_file,
+            on_progress=None,
+            on_usage=None,
+            checkpoints=None,
+            budget_task_id=None,
         )
-        all_topics_sections.append(sections_raw)
-    _repair_section_timeline(all_topics_sections, srt_content)
-    snap_sections_to_cues(all_topics_sections, srt_content)
+    else:
+        split_template = structurizer._read_prompt(split_file)
+        subsplit_template = structurizer._read_prompt(subsplit_file)
+
+        split_input = (
+            format_compact_planning_transcript(ordered_cues)
+            if structurizer._compact_transcript
+            else srt_content
+        )
+        with llm_operation(
+            stage="split_topics",
+            work_unit="lecture",
+            transcript_representation=representation.version,
+            representation_fingerprint=representation.fingerprint,
+        ) as op:
+            split_raw = await structurizer._gemini.call(
+                prompt=f"{split_template}\n{split_input}",
+                models=structurizer._split_models,
+                effort=structurizer._effort_split,
+            )
+            topics_data = _parse_json(split_raw)
+            if not isinstance(topics_data, list) or not topics_data:
+                op.reject("schema_error")
+                raise ValueError("Ответ split_topics должен быть непустым JSON-массивом")
+            _repair_section_timeline([topics_data], srt_content)
+            op.accept()
+
+        all_topics_sections = []
+        for t_idx, topic_data in enumerate(topics_data):
+            (
+                _,
+                sections_raw,
+                _m,
+                _e,
+                _repaired,
+            ) = await structurizer._split_topic_into_sections_with_meta(
+                topic_index=t_idx,
+                topic_data=topic_data,
+                srt_content=srt_content,
+                split_prompt_template=subsplit_template,
+                ordered_cues=ordered_cues,
+                representation=representation,
+            )
+            all_topics_sections.append(sections_raw)
+        _repair_section_timeline(all_topics_sections, srt_content)
+        snap_sections_to_cues(all_topics_sections, srt_content)
 
     topics_payload: list[dict[str, Any]] = []
     for topic_data, sections_raw in zip(topics_data, all_topics_sections, strict=True):
@@ -1572,7 +1643,11 @@ async def run_experiment(
                     format_srt_seconds(cues[0].start_s).split(",")[0] if cues else "00:00:00"
                 )
                 srt_end = format_srt_seconds(cues[-1].end_s).split(",")[0] if cues else "00:04:30"
-                transport = build_default_mock_transport(srt_start=srt_start, srt_end=srt_end)
+                transport = build_default_mock_transport(
+                    srt_start=srt_start,
+                    srt_end=srt_end,
+                    cue_count=len(cues),
+                )
 
             http_client = build_openrouter_http_client(
                 transport=transport,
@@ -1608,6 +1683,8 @@ async def run_experiment(
                 slide_verify_models=stage_models["slide_verify"],
                 document_alignment_mode=variant.document_alignment_mode,
                 compact_transcript=variant.compact_transcript,
+                unified_plan=variant.unified_plan,
+                paired_render=variant.paired_render,
                 concurrency_subsplit=1,
                 concurrency_render=1,
                 prompts_dir=cfg.prompts_dir,
@@ -1702,6 +1779,8 @@ async def run_experiment(
                 },
                 options={
                     "compact_transcript": variant.compact_transcript,
+                    "unified_plan": variant.unified_plan,
+                    "paired_render": variant.paired_render,
                     "render_profile": variant.render_profile,
                     "document_alignment_mode": variant.document_alignment_mode,
                     "lite_subsplit": variant.lite_subsplit,

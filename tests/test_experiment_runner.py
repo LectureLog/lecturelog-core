@@ -901,3 +901,64 @@ async def test_live_mode_probes_experiment_models_and_uses_env_pacing_policy(
     )
     loaded = load_preflight_report(pf_json)
     assert loaded.ready_for_live_run is True
+
+
+@pytest.mark.asyncio
+async def test_variant_config_supports_unified_plan_and_paired_render_with_safe_defaults(
+    tmp_path: Path,
+):
+    default_var = VariantConfig(name="ctrl", role="control")
+    assert default_var.unified_plan is False
+    assert default_var.paired_render is False
+
+    srt = tmp_path / "lec.srt"
+    srt.write_text(
+        "1\n00:00:00,000 --> 00:00:30,000\nВведение в тему и постановка задачи.\n\n"
+        "2\n00:00:30,000 --> 00:01:00,000\nРазбор основного механизма и примера.\n",
+        encoding="utf-8",
+    )
+
+    cfg = ExperimentConfig(
+        experiment_id="exp-unified-paired-defaults",
+        stage="full",
+        execution_mode="mock",
+        cache_mode="cold",
+        output_dir=tmp_path / "out_full",
+        lectures=[LectureInputSpec(lecture_id="dev-up-1", srt_path=srt)],
+        variants=[
+            VariantConfig(name="control", role="control"),
+            VariantConfig(
+                name="exp_unified_paired",
+                role="experiment",
+                unified_plan=True,
+                paired_render=True,
+            ),
+        ],
+    )
+    state = await run_experiment(cfg, git_revision="deadbeef")
+    assert state.series_status == "completed"
+    by_var = {r.variant_name: r for r in state.runs}
+    assert by_var["control"].options["unified_plan"] is False
+    assert by_var["control"].options["paired_render"] is False
+    assert by_var["exp_unified_paired"].options["unified_plan"] is True
+    assert by_var["exp_unified_paired"].options["paired_render"] is True
+    # Единый план (1 вызов) + парное оформление 2 разделов (1 вызов) = 2 HTTP-отправки
+    # против контроля (split + subsplit + render = 3 HTTP-отправки).
+    assert by_var["exp_unified_paired"].metrics.router_http_attempts == 2
+    assert by_var["control"].metrics.router_http_attempts == 3
+    assert "unified_plan" in by_var["exp_unified_paired"].prompt_versions
+
+    cfg_plan = ExperimentConfig(
+        experiment_id="exp-unified-plan-stage",
+        stage="plan",
+        execution_mode="mock",
+        cache_mode="cold",
+        output_dir=tmp_path / "out_plan",
+        lectures=[LectureInputSpec(lecture_id="dev-up-1", srt_path=srt)],
+        variants=[
+            VariantConfig(name="exp_unified", role="experiment", unified_plan=True),
+        ],
+    )
+    state_plan = await run_experiment(cfg_plan, git_revision="deadbeef")
+    assert state_plan.series_status == "completed"
+    assert state_plan.runs[0].metrics.router_http_attempts == 1
