@@ -604,3 +604,54 @@ async def test_visual_branches_and_structurizer_stages_restore_full_attribution(
     assert [e.attempt for e in catalog_attempts] == [1, 2]
     assert [e.http_attempt for e in catalog_attempts] == [1, 2]
     assert catalog_attempts[1].route_change_reason == "schema_repair"
+
+
+def test_record_skipped_operation_updates_summary_and_metrics_without_task_id():
+    from lecturelog.infrastructure.llm.telemetry import record_skipped_operation
+
+    registry = RouterTelemetryRegistry()
+    with bind_task_telemetry("task-skip-1", registry):
+        record_skipped_operation(
+            stage="slide_catalog",
+            work_unit="slides:3,4",
+            reason="budget_exhausted",
+        )
+        record_skipped_operation(
+            stage="frames_qc",
+            work_unit="batch:1:2",
+            reason="rate_limit",
+        )
+
+    events = registry.events_for("task-skip-1")
+    assert [e.event_type for e in events] == ["operation_skipped", "operation_skipped"]
+    assert [(e.stage, e.work_unit, e.outcome) for e in events] == [
+        ("slide_catalog", "slides:3,4", "budget_exhausted"),
+        ("frames_qc", "batch:1:2", "rate_limit"),
+    ]
+
+    summary = registry.summary_for("task-skip-1")
+    assert summary.skipped_operations == 2
+    assert summary.by_stage["slide_catalog"].skipped_operations == 1
+    assert summary.by_stage["slide_catalog"].skipped_reasons == (
+        ("slides:3,4", "budget_exhausted"),
+    )
+    assert summary.by_stage["frames_qc"].skipped_operations == 1
+    assert summary.by_stage["frames_qc"].skipped_reasons == (("batch:1:2", "rate_limit"),)
+
+    metrics = registry.metrics_snapshot()
+    skipped_series = [
+        item for item in metrics.series() if item["metric"] == "router_skipped_operations_total"
+    ]
+    assert skipped_series == [
+        {
+            "metric": "router_skipped_operations_total",
+            "labels": {"stage": "frames_qc", "reason": "rate_limit"},
+            "value": 1,
+        },
+        {
+            "metric": "router_skipped_operations_total",
+            "labels": {"stage": "slide_catalog", "reason": "budget_exhausted"},
+            "value": 1,
+        },
+    ]
+    assert "task-skip-1" not in json.dumps(metrics.to_dict(), ensure_ascii=False)

@@ -18,7 +18,11 @@ import numpy as np
 from lecturelog.domain.exceptions import LlmOutputError
 from lecturelog.domain.ports import SlideImage
 from lecturelog.infrastructure.frames.types import FramesTuning, Regime
-from lecturelog.infrastructure.llm.telemetry import llm_operation
+from lecturelog.infrastructure.llm.telemetry import (
+    llm_operation,
+    record_skipped_operation,
+    skip_reason_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +72,9 @@ def _valid_bbox(bbox: Any) -> tuple[float, float, float, float] | None:
     return (x, y, w, h)
 
 
+_skip_reason_for = skip_reason_for
+
+
 async def classify_regimes(
     llm: Any,
     models: list[str],
@@ -95,14 +102,25 @@ async def classify_regimes(
         images = [_encode_jpeg(f) for f in rep_frames[start : start + tuning.vlm_batch]]
         work_unit = f"batch:{start}:{start + len(batch) - 1}"
         with llm_operation(stage="frames_classify", work_unit=work_unit, optional=True) as op:
-            raw = await llm.call(
-                prompt=prompt,
-                models=models,
-                images=images,
-                on_usage=on_usage,
-                response_json=True,
-                effort=effort,
-            )
+            try:
+                raw = await llm.call(
+                    prompt=prompt,
+                    models=models,
+                    images=images,
+                    on_usage=on_usage,
+                    response_json=True,
+                    effort=effort,
+                )
+            except Exception as error:
+                skip_reason = _skip_reason_for(error)
+                for rem_start in range(start + tuning.vlm_batch, len(regimes), tuning.vlm_batch):
+                    rem_end = min(rem_start + tuning.vlm_batch, len(regimes)) - 1
+                    record_skipped_operation(
+                        stage="frames_classify",
+                        work_unit=f"batch:{rem_start}:{rem_end}",
+                        reason=skip_reason,
+                    )
+                raise
             verdicts = _parse_verdicts(raw)
             if not isinstance(verdicts, list):
                 op.reject("schema_error")
@@ -170,10 +188,18 @@ async def qc_frames(
                     effort=effort,
                 )
             except Exception as error:  # noqa: BLE001 — деградация при недоступности LLM
+                skip_reason = _skip_reason_for(error)
                 logger.warning(
                     "QC-стадия недоступна (%s): оставшиеся кадры сохраняются без подписей",
                     error,
                 )
+                for rem_start in range(start + tuning.vlm_batch, len(items), tuning.vlm_batch):
+                    rem_end = min(rem_start + tuning.vlm_batch, len(items)) - 1
+                    record_skipped_operation(
+                        stage="frames_qc",
+                        work_unit=f"batch:{rem_start}:{rem_end}",
+                        reason=skip_reason,
+                    )
                 result.extend(items[start:])
                 break
             try:
@@ -181,6 +207,10 @@ async def qc_frames(
                 by_idx = {int(v["idx"]): v for v in verdicts if isinstance(v, dict)}
                 op.accept()
             except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
+                reason = (
+                    "invalid_json" if isinstance(error, json.JSONDecodeError) else "schema_error"
+                )
+                op.reject(reason)
                 logger.warning("QC-батч не распарсен (%s): кадры остаются без QC", error)
                 result.extend(batch)
                 continue

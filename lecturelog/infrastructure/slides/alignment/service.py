@@ -13,7 +13,11 @@ from lecturelog.domain.slides import (
     SlideCatalogEntry,
 )
 from lecturelog.infrastructure.llm.llm_client import LlmClient
-from lecturelog.infrastructure.llm.telemetry import llm_operation
+from lecturelog.infrastructure.llm.telemetry import (
+    llm_operation,
+    record_skipped_operation,
+    skip_reason_for,
+)
 from lecturelog.infrastructure.slides.alignment.catalog import (
     catalog_batches,
     detect_boilerplate_lines,
@@ -122,6 +126,9 @@ class AlignmentResult:
     catalog: dict[int, SlideCatalogEntry]
 
 
+_skip_reason_for = skip_reason_for
+
+
 class DocumentAlignmentService:
     """Evidence-grounded document alignment with fail-closed LLM enrichment."""
 
@@ -158,9 +165,18 @@ class DocumentAlignmentService:
     ) -> AlignmentResult:
         blocks = parse_srt_blocks(srt_content)
         sections = self._section_refs(section_layout, blocks)
-        entries, verified_catalog_slides = await self._catalog(assets, on_usage)
+        catalog_llm_state: dict[str, object] = {"unavailable": False, "reason": None}
+        entries, verified_catalog_slides = await self._catalog(
+            assets, on_usage, llm_state=catalog_llm_state
+        )
         candidates: dict[int, tuple[SlideCandidate, ...]] = {}
-        verify_llm_state = {"unavailable": False}
+        same_route = bool(self._verify_models) and set(self._verify_models).issubset(
+            set(self._catalog_models)
+        )
+        verify_llm_state: dict[str, object] = {
+            "unavailable": bool(catalog_llm_state["unavailable"] and same_route),
+            "reason": catalog_llm_state["reason"] if same_route else None,
+        }
         for asset in assets:
             entry = entries.get(asset.slide_num)
             if entry is None or entry.role in _NON_MATCHABLE_ROLES:
@@ -228,26 +244,38 @@ class DocumentAlignmentService:
         return AlignmentResult(assignments, entries)
 
     async def _catalog(
-        self, assets: list[SlideAsset], on_usage
+        self,
+        assets: list[SlideAsset],
+        on_usage,
+        *,
+        llm_state: dict[str, object] | None = None,
     ) -> tuple[dict[int, SlideCatalogEntry], set[int]]:
         result: dict[int, SlideCatalogEntry] = {}
         verified: set[int] = set()
         # Колонтитулы колоды одинаковы на всех страницах и не различают слайды.
         boilerplate = detect_boilerplate_lines(assets)
-        llm_unavailable = False
+        llm_unavailable = bool(llm_state.get("unavailable")) if llm_state else False
+        unavailable_reason = str(llm_state.get("reason") or "") if llm_state else ""
         for batch in catalog_batches(assets):
             parsed: list[SlideCatalogEntry] | None = None
-            if (
-                not llm_unavailable
-                and self._llm is not None
-                and self._catalog_models
+            expected = [asset.slide_num for asset in batch]
+            work_unit = "slides:" + ",".join(str(n) for n in expected)
+            can_use_llm = (
+                self._llm is not None
+                and bool(self._catalog_models)
                 and all(_is_supported_image(asset.path) for asset in batch)
-            ):
-                expected = [asset.slide_num for asset in batch]
+            )
+            if llm_unavailable and can_use_llm:
+                record_skipped_operation(
+                    stage="slide_catalog",
+                    work_unit=work_unit,
+                    reason=unavailable_reason or "llm_unavailable",
+                )
+            elif can_use_llm:
+                assert self._llm is not None
                 prompt = self._prompt("document_slide_catalog_v3.md")
                 prompt += "\nslide_num в порядке изображений: " + json.dumps(expected)
                 images = [asset.path.read_bytes() for asset in batch]
-                work_unit = "slides:" + ",".join(str(n) for n in expected)
                 # Один повтор с текстом ошибки только при невалидном JSON/схеме полученного
                 # ответа и наличии остатка бюджета; транспортный/квотный отказ LLM не
                 # запускает schema_repair и переводит оставшиеся батчи на native fallback.
@@ -266,12 +294,17 @@ class DocumentAlignmentService:
                                 on_usage=on_usage,
                             )
                         except Exception as error:  # noqa: BLE001 — native fallback for optional stage
+                            unavailable_reason = _skip_reason_for(error)
                             logger.warning(
-                                "LLM slide catalog unavailable, skipping remaining batches "
+                                "LLM slide catalog unavailable (%s), skipping remaining batches "
                                 "(native fallback): %s",
+                                unavailable_reason,
                                 error,
                             )
                             llm_unavailable = True
+                            if llm_state is not None:
+                                llm_state["unavailable"] = True
+                                llm_state["reason"] = unavailable_reason
                             break
                         try:
                             parsed = parse_catalog_response(raw, expected)
@@ -317,16 +350,19 @@ class DocumentAlignmentService:
         on_usage,
         *,
         catalog_verified: bool,
-        llm_state: dict[str, bool] | None = None,
+        llm_state: dict[str, object] | None = None,
     ) -> tuple[SlideCandidate, ...]:
         if not candidates:
             return ()
-        if (
-            self._llm is None
-            or not self._verify_models
-            or not catalog_verified
-            or (llm_state is not None and llm_state.get("unavailable"))
-        ):
+        if self._llm is None or not self._verify_models or not catalog_verified:
+            grounded = self._lexical_ground(entry, candidates, blocks, self._tuning.weights)
+            return (grounded,) if grounded else ()
+        if llm_state is not None and llm_state.get("unavailable"):
+            record_skipped_operation(
+                stage="slide_semantic_verify",
+                work_unit=f"slide:{entry.slide_num}",
+                reason=str(llm_state.get("reason") or "llm_unavailable"),
+            )
             grounded = self._lexical_ground(entry, candidates, blocks, self._tuning.weights)
             return (grounded,) if grounded else ()
         payload = {
@@ -370,9 +406,10 @@ class DocumentAlignmentService:
                         temperature=0,
                         on_usage=on_usage,
                     )
-                except Exception:
+                except Exception as error:
                     if llm_state is not None:
                         llm_state["unavailable"] = True
+                        llm_state["reason"] = _skip_reason_for(error)
                     raise
                 first = validate_semantic_response(
                     raw, entry=entry, candidates=candidates, blocks=blocks
@@ -400,9 +437,10 @@ class DocumentAlignmentService:
                             temperature=0,
                             on_usage=on_usage,
                         )
-                    except Exception:
+                    except Exception as error:
                         if llm_state is not None:
                             llm_state["unavailable"] = True
+                            llm_state["reason"] = _skip_reason_for(error)
                         raise
                     second = validate_semantic_response(
                         second_raw,

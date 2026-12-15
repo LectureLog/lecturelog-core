@@ -23,6 +23,7 @@ from lecturelog.infrastructure.frames.segmentation import segment_regimes
 from lecturelog.infrastructure.frames.signals import compute_signals
 from lecturelog.infrastructure.frames.slides_policy import slide_candidates
 from lecturelog.infrastructure.frames.types import Candidate, FramesTuning, Regime, SignalTrack
+from lecturelog.infrastructure.llm.telemetry import record_skipped_operation, skip_reason_for
 from lecturelog.infrastructure.srt import parse_srt_time
 
 logger = logging.getLogger(__name__)
@@ -94,6 +95,7 @@ class VideoFrameProvider(SlideProvider):
         regimes = segment_regimes(track, t)
 
         # C: VLM-классификация; сбой → остаёмся на сигнатурах B (деградация)
+        classify_route_unavailable_reason: str | None = None
         try:
             reps, micro = self._representatives(regimes, track, store)
             regimes = await vlm.classify_regimes(
@@ -109,6 +111,15 @@ class VideoFrameProvider(SlideProvider):
             )
         except Exception as error:  # noqa: BLE001 — деградация по дизайну §10
             logger.warning("VLM-классификация недоступна (%s): типы из сигнатур", error)
+            reason = skip_reason_for(error)
+            if reason in {
+                "rate_limit",
+                "budget_exhausted",
+                "deadline_expired",
+                "auth_error",
+                "upstream_unavailable",
+            }:
+                classify_route_unavailable_reason = reason
 
         # D: пер-режимные политики
         candidates = await asyncio.to_thread(
@@ -132,19 +143,35 @@ class VideoFrameProvider(SlideProvider):
         items = await asyncio.to_thread(render_candidates, self._video, candidates, output_dir, t)
 
         # F: QC + подписи; сбой → кадры без QC (чуть грязнее, но стадия работает)
-        try:
-            items = await vlm.qc_frames(
-                self._llm,
-                self._models,
-                self._effort,
-                items,
-                srt_text_at=lambda ts: self._nearest_text(srt_blocks, ts),
-                tuning=t,
-                on_usage=on_usage,
-                prompts_dir=self._prompts_dir,
+        same_vlm_route = bool(self._models) and set(self._models).issubset(
+            set(self._classify_models)
+        )
+        if classify_route_unavailable_reason is not None and same_vlm_route:
+            logger.warning(
+                "VLM QC пропущен: маршрут уже недоступен (%s), кадры без подписей",
+                classify_route_unavailable_reason,
             )
-        except Exception as error:  # noqa: BLE001 — деградация по дизайну §10
-            logger.warning("VLM QC недоступен (%s): кадры без подписей", error)
+            for start in range(0, len(items), t.vlm_batch):
+                end = min(start + t.vlm_batch, len(items)) - 1
+                record_skipped_operation(
+                    stage="frames_qc",
+                    work_unit=f"batch:{start}:{end}",
+                    reason=classify_route_unavailable_reason,
+                )
+        else:
+            try:
+                items = await vlm.qc_frames(
+                    self._llm,
+                    self._models,
+                    self._effort,
+                    items,
+                    srt_text_at=lambda ts: self._nearest_text(srt_blocks, ts),
+                    tuning=t,
+                    on_usage=on_usage,
+                    prompts_dir=self._prompts_dir,
+                )
+            except Exception as error:  # noqa: BLE001 — деградация по дизайну §10
+                logger.warning("VLM QC недоступен (%s): кадры без подписей", error)
 
         return sorted(items, key=lambda i: i.timestamp)
 

@@ -30,7 +30,7 @@ from uuid import uuid4
 import httpx
 import openai
 
-from lecturelog.domain.exceptions import LlmOutputError
+from lecturelog.domain.exceptions import LlmCallError, LlmOutputError
 
 EventType = Literal[
     "operation_started",
@@ -40,6 +40,7 @@ EventType = Literal[
     "result_rejected",
     "attempt_indeterminate",
     "quota_cooldown",
+    "operation_skipped",
     "operation_finished",
 ]
 
@@ -136,6 +137,8 @@ class StageAttemptSummary:
     accepted_results: int = 0
     rejected_results: int = 0
     indeterminate_attempts: int = 0
+    skipped_operations: int = 0
+    skipped_reasons: tuple[tuple[str, str], ...] = ()
     prompt_tokens: int = 0
     output_tokens: int = 0
     sent_prompt_chars: int = 0
@@ -154,6 +157,7 @@ class TaskAttemptSummary:
     accepted_results: int = 0
     rejected_results: int = 0
     indeterminate_attempts: int = 0
+    skipped_operations: int = 0
     prompt_tokens: int = 0
     output_tokens: int = 0
     sent_prompt_chars: int = 0
@@ -200,6 +204,7 @@ class RouterTelemetryRegistry:
         self._accepted_results: Counter[tuple[str, str]] = Counter()
         self._rejected_results: Counter[tuple[str, str, str]] = Counter()
         self._indeterminate_attempts: Counter[tuple[str, str, str]] = Counter()
+        self._skipped_operations: Counter[tuple[str, str]] = Counter()
         self._prompt_tokens: Counter[tuple[str, str]] = Counter()
         self._output_tokens: Counter[tuple[str, str]] = Counter()
 
@@ -229,6 +234,8 @@ class RouterTelemetryRegistry:
             self._rejected_results[(event.stage, model, event.outcome)] += 1
         elif event.event_type == "attempt_indeterminate":
             self._indeterminate_attempts[(event.stage, model, event.outcome)] += 1
+        elif event.event_type == "operation_skipped":
+            self._skipped_operations[(event.stage, event.outcome)] += 1
 
     def events_for(self, task_id: str) -> tuple[RouterAttemptEvent, ...]:
         return tuple(self._events_by_task.get(task_id, ()))
@@ -250,6 +257,8 @@ class RouterTelemetryRegistry:
                     "accepted_results": 0,
                     "rejected_results": 0,
                     "indeterminate_attempts": 0,
+                    "skipped_operations": 0,
+                    "skipped_reasons": [],
                     "prompt_tokens": 0,
                     "output_tokens": 0,
                     "sent_prompt_chars": 0,
@@ -284,6 +293,9 @@ class RouterTelemetryRegistry:
                 st["rejected_results"] += 1
             elif ev.event_type == "attempt_indeterminate":
                 st["indeterminate_attempts"] += 1
+            elif ev.event_type == "operation_skipped":
+                st["skipped_operations"] += 1
+                st["skipped_reasons"].append((ev.work_unit, ev.outcome))
 
         by_stage = {
             name: StageAttemptSummary(
@@ -293,6 +305,8 @@ class RouterTelemetryRegistry:
                 accepted_results=vals["accepted_results"],
                 rejected_results=vals["rejected_results"],
                 indeterminate_attempts=vals["indeterminate_attempts"],
+                skipped_operations=vals["skipped_operations"],
+                skipped_reasons=tuple(vals["skipped_reasons"]),
                 prompt_tokens=vals["prompt_tokens"],
                 output_tokens=vals["output_tokens"],
                 sent_prompt_chars=vals["sent_prompt_chars"],
@@ -319,6 +333,7 @@ class RouterTelemetryRegistry:
             accepted_results=sum(s.accepted_results for s in by_stage.values()),
             rejected_results=sum(s.rejected_results for s in by_stage.values()),
             indeterminate_attempts=sum(s.indeterminate_attempts for s in by_stage.values()),
+            skipped_operations=sum(s.skipped_operations for s in by_stage.values()),
             prompt_tokens=sum(s.prompt_tokens for s in by_stage.values()),
             output_tokens=sum(s.output_tokens for s in by_stage.values()),
             sent_prompt_chars=sum(s.sent_prompt_chars for s in by_stage.values()),
@@ -381,6 +396,14 @@ class RouterTelemetryRegistry:
                 {
                     "metric": "router_indeterminate_attempts_total",
                     "labels": {"stage": stage, "model": model, "outcome": outcome},
+                    "value": value,
+                }
+            )
+        for (stage, reason), value in sorted(self._skipped_operations.items()):
+            series.append(
+                {
+                    "metric": "router_skipped_operations_total",
+                    "labels": {"stage": stage, "reason": reason},
                     "value": value,
                 }
             )
@@ -791,6 +814,46 @@ class ActiveOperation:
             ),
             fallback_sink=fallback_sink,
         )
+
+
+def record_skipped_operation(
+    *,
+    stage: str,
+    work_unit: str,
+    reason: str,
+    task_id: str | None = None,
+    sink: RouterTelemetrySink | None = None,
+    wall_clock: Callable[[], float] | None = None,
+) -> None:
+    """Зафиксировать пропуск опциональной LLM-операции и его причину в диагностике."""
+    resolved_sink = sink or _current_sink.get()
+    if resolved_sink is None:
+        return
+    resolved_task_id = task_id if task_id is not None else _current_task_id.get()
+    ts = (wall_clock or time.time)()
+    resolved_sink.record(
+        RouterAttemptEvent(
+            event_type="operation_skipped",
+            operation_id=uuid4().hex[:16],
+            task_id=resolved_task_id,
+            stage=_safe_token(stage),
+            work_unit=_safe_token(work_unit),
+            timestamp=ts,
+            outcome=_safe_token(reason),
+        )
+    )
+
+
+def skip_reason_for(error: Exception) -> str:
+    """Единая классификация причины пропуска опциональных операций по ошибке LLM."""
+    if isinstance(error, LlmCallError) and error.outcome:
+        return error.outcome
+    if (
+        isinstance(error, (openai.AuthenticationError, openai.PermissionDeniedError))
+        or type(error).__name__ == "ByokPolicyViolationError"
+    ):
+        return "auth_error"
+    return "llm_unavailable"
 
 
 @contextmanager

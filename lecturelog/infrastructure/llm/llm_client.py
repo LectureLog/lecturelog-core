@@ -14,6 +14,7 @@ import base64
 import inspect
 import json
 import logging
+import random
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
@@ -91,6 +92,47 @@ def _is_google_byok_auth_error(error: openai.AuthenticationError) -> bool:
         )
     except (AttributeError, ValueError, TypeError):
         return False
+
+
+def _is_overload_error_payload(error_obj: Any) -> bool:
+    """True, если error payload внутри HTTP 200 означает временную перегрузку (503/UNAVAILABLE)."""
+    if error_obj is None:
+        return False
+    if isinstance(error_obj, str):
+        lower = error_obj.lower()
+        return any(
+            tok in lower
+            for tok in (
+                "503",
+                "overloaded",
+                "high demand",
+                "temporarily unavailable",
+                "unavailable",
+            )
+        )
+    if isinstance(error_obj, dict):
+        code = error_obj.get("code")
+        status = str(error_obj.get("status") or "").upper()
+        message = str(error_obj.get("message") or "").lower()
+        metadata = error_obj.get("metadata") if isinstance(error_obj.get("metadata"), dict) else {}
+    else:
+        code = getattr(error_obj, "code", None)
+        status = str(getattr(error_obj, "status", "") or "").upper()
+        message = str(getattr(error_obj, "message", "") or "").lower()
+        raw_meta = getattr(error_obj, "metadata", None)
+        metadata = raw_meta if isinstance(raw_meta, dict) else {}
+
+    if str(code) == "503" or status == "UNAVAILABLE":
+        return True
+    if str(metadata.get("provider_error_code", "")) == "503":
+        return True
+    error_type = str(metadata.get("error_type") or "").lower()
+    if error_type in ("provider_overloaded", "overloaded", "unavailable"):
+        return True
+    return any(
+        tok in message
+        for tok in ("overloaded", "high demand", "temporarily unavailable", "provider_overloaded")
+    )
 
 
 class ByokPolicyViolationError(RuntimeError):
@@ -185,6 +227,7 @@ class LlmClient:
         request_timeout_s: float = _DEFAULT_REQUEST_TIMEOUT_S,
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
+        jitter: Callable[[], float] | None = None,
         telemetry: RouterTelemetrySink | None = None,
     ) -> None:
         self._client = async_openai_client
@@ -200,11 +243,19 @@ class LlmClient:
         self._request_timeout_s = float(request_timeout_s)
         self._clock = clock or time.monotonic
         self._sleep = sleep
+        self._jitter = jitter or random.random
         self._telemetry = telemetry
 
     async def _wait(self, delay: float) -> None:
         sleep_fn = self._sleep or asyncio.sleep
         await sleep_fn(delay)
+
+    def _compute_overload_backoff(self, retry_no: int) -> float:
+        base = _NETWORK_BACKOFF_S * (2 ** max(0, retry_no - 1))
+        if base <= 0:
+            return 0.0
+        jitter_val = min(1.0, max(0.0, float(self._jitter())))
+        return base * (0.75 + 0.5 * jitter_val)
 
     async def call(
         self,
@@ -313,6 +364,56 @@ class LlmClient:
         blocked_info: CooldownBlock | None = None
         tried: list[str] = []
         deadline_expired = False
+        preferred_model: str | None = None
+        local_excluded: set[str] = set()
+        overload_retries = 0
+
+        async def _handle_overload(
+            failed_model: str,
+            err: Exception,
+            attempt_num: int,
+        ) -> tuple[bool, bool]:
+            """Единая обработка HTTP 503 и overload payload внутри HTTP 200.
+
+            Возвращает (should_continue, expired_deadline).
+            """
+            nonlocal preferred_model, overload_retries
+            overload_retries += 1
+            circuit_opened = await self._cooldown.record_overload(failed_model)
+            if circuit_opened:
+                preferred_model = None
+                op.set_next_route_change_reason("upstream_5xx")
+            else:
+                # Одиночный 503: повторяем на той же модели с backoff+jitter,
+                # не переключая остальные разделы на резерв.
+                preferred_model = failed_model
+                op.set_next_route_change_reason("overload_retry_same_model")
+
+            if op.remaining_attempts is not None and op.remaining_attempts <= 0:
+                return False, False
+            remaining_after = op.remaining_seconds(self._clock())
+            if remaining_after is not None and remaining_after <= 0:
+                return False, True
+
+            if circuit_opened:
+                wait = await self._cooldown.seconds_until_free(safe_models)
+                if wait <= 0:
+                    wait = self._compute_overload_backoff(overload_retries)
+            else:
+                wait = self._compute_overload_backoff(overload_retries)
+
+            if remaining_after is not None and wait >= remaining_after:
+                return False, True
+            logger.warning(
+                "Апстрим перегружен (%s), попытка %d/%d, ждём %.2f с: %s",
+                failed_model,
+                attempt_num,
+                op.max_attempts or attempt_num,
+                wait,
+                err,
+            )
+            await self._wait(wait)
+            return True, False
 
         while True:
             if op.remaining_attempts is not None and op.remaining_attempts <= 0:
@@ -324,442 +425,522 @@ class LlmClient:
                     last_reason = "истёк срок операции"
                 break
 
-            if hasattr(self._cooldown, "try_acquire"):
-                model, block = await self._cooldown.try_acquire(safe_models)
-            else:
-                block = await self._cooldown.next_available(safe_models)
-                model = None if block is not None else await self._cooldown.acquire(safe_models)
-            if block is not None:
-                if block.kind == "unknown":
-                    all_unknown_exhausted = True
-                    for candidate in safe_models:
-                        if not await self._cooldown.unknown_probes_exhausted(candidate):
-                            all_unknown_exhausted = False
+            if type(self._cooldown).acquire is not ModelCooldown.acquire:
+                candidates = [m for m in safe_models if m not in local_excluded] or safe_models
+                model, is_probe = await self._cooldown.acquire(candidates), False
+            elif hasattr(self._cooldown, "try_acquire_with_probe"):
+                picked, block, wait_events = await self._cooldown.try_acquire_with_probe(
+                    safe_models,
+                    exclude=local_excluded or None,
+                    preferred=preferred_model,
+                )
+                if block is not None:
+                    if block.kind == "unknown":
+                        candidates = [
+                            m for m in safe_models if m not in local_excluded
+                        ] or safe_models
+                        all_unknown_exhausted = True
+                        for candidate in candidates:
+                            if not await self._cooldown.unknown_probes_exhausted(candidate):
+                                all_unknown_exhausted = False
+                                break
+                        if all_unknown_exhausted:
+                            blocked_info = block
+                            op.record_quota_cooldown(
+                                model=block.model,
+                                quota_kind=block.kind,
+                                retry_after_s=block.remaining_seconds,
+                                next_available_at=block.blocked_until,
+                                outcome="unknown_probes_exhausted",
+                                fallback_sink=self._telemetry,
+                            )
+                            logger.warning(
+                                "Исчерпаны пробы 429 unknown для всех моделей (%s); "
+                                "следующая попытка не ранее %s (через %.1f с)",
+                                ", ".join(candidates),
+                                _format_utc_iso(block.blocked_until),
+                                block.remaining_seconds,
+                            )
                             break
-                    if all_unknown_exhausted:
+
+                    op.record_quota_cooldown(
+                        model=block.model,
+                        quota_kind=block.kind,
+                        retry_after_s=block.remaining_seconds,
+                        next_available_at=block.blocked_until,
+                        outcome="all_models_blocked",
+                        fallback_sink=self._telemetry,
+                    )
+                    if remaining_s is not None and block.remaining_seconds >= remaining_s:
+                        deadline_expired = True
                         blocked_info = block
-                        op.record_quota_cooldown(
-                            model=block.model,
-                            quota_kind=block.kind,
-                            retry_after_s=block.remaining_seconds,
-                            next_available_at=block.blocked_until,
-                            outcome="unknown_probes_exhausted",
-                            fallback_sink=self._telemetry,
-                        )
                         logger.warning(
-                            "Исчерпаны пробы 429 unknown для всех моделей (%s); "
-                            "следующая попытка не ранее %s (через %.1f с)",
-                            ", ".join(safe_models),
+                            "Все модели заблокированы (%s, следующая попытка %s через %.1f с), "
+                            "что превышает остаток срока операции (%.1f с)",
+                            block.kind,
                             _format_utc_iso(block.blocked_until),
                             block.remaining_seconds,
+                            remaining_s,
                         )
                         break
-
-                op.record_quota_cooldown(
-                    model=block.model,
-                    quota_kind=block.kind,
-                    retry_after_s=block.remaining_seconds,
-                    next_available_at=block.blocked_until,
-                    outcome="all_models_blocked",
-                    fallback_sink=self._telemetry,
-                )
-                if remaining_s is not None and block.remaining_seconds >= remaining_s:
-                    deadline_expired = True
-                    blocked_info = block
                     logger.warning(
-                        "Все модели заблокированы (%s, следующая попытка %s через %.1f с), "
-                        "что превышает остаток срока операции (%.1f с)",
+                        "Все модели заблокированы (%s); ждём %.1f с до %s",
                         block.kind,
-                        _format_utc_iso(block.blocked_until),
                         block.remaining_seconds,
-                        remaining_s,
+                        _format_utc_iso(block.blocked_until),
                     )
+                    await self._wait(block.remaining_seconds)
+                    continue
+                if picked is None:
+                    try:
+                        await self._cooldown.wait_for_probe(wait_events, timeout_s=remaining_s)
+                    except TimeoutError:
+                        deadline_expired = True
+                        if last_error is None:
+                            last_reason = "истёк срок операции"
+                        break
+                    continue
+                model, is_probe = picked
+            else:
+                try:
+                    model, is_probe = await self._cooldown.acquire_with_probe(
+                        safe_models,
+                        exclude=local_excluded or None,
+                        preferred=preferred_model,
+                        wait_timeout_s=remaining_s,
+                    )
+                except TimeoutError:
+                    deadline_expired = True
+                    if last_error is None:
+                        last_reason = "истёк срок операции"
                     break
-                logger.warning(
-                    "Все модели заблокированы (%s); ждём %.1f с до %s",
-                    block.kind,
-                    block.remaining_seconds,
-                    _format_utc_iso(block.blocked_until),
-                )
-                await self._wait(block.remaining_seconds)
-                continue
-
-            assert model is not None
-            # Повторная проверка срока после acquire: ожидание или отмена до
-            # отправки не расходуют попытку.
-            remaining_s = op.remaining_seconds(self._clock())
-            if remaining_s is not None and remaining_s <= 0:
-                deadline_expired = True
-                if last_error is None:
-                    last_reason = "истёк срок операции"
-                break
-
-            if model not in tried:
-                tried.append(model)
-            attempt_timeout = (
-                min(self._request_timeout_s, remaining_s)
-                if remaining_s is not None
-                else self._request_timeout_s
-            )
-            kwargs: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens or self._max_tokens,
-                "extra_body": extra_body,
-                "timeout": attempt_timeout,
-            }
-            if response_schema is not None:
-                # strict-режим: провайдер обязан вернуть все поля схемы, тогда как
-                # json_object гарантирует лишь синтаксически валидный JSON.
-                kwargs["response_format"] = {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": response_schema_name,
-                        "strict": True,
-                        "schema": response_schema,
-                    },
-                }
-            elif response_json:
-                kwargs["response_format"] = {"type": "json_object"}
-            if temperature is not None:
-                kwargs["temperature"] = temperature
-
-            attempt_no = op.consume_attempt()
-            op.begin_attempt(attempt_no, model)
-            attempt_started = self._clock()
+            probe_settled = not is_probe
             try:
-                resp = await asyncio.wait_for(
-                    self._client.chat.completions.create(**kwargs),
-                    timeout=attempt_timeout,
+                # Повторная проверка срока после acquire: ожидание или отмена до
+                # отправки не расходуют попытку.
+                remaining_s = op.remaining_seconds(self._clock())
+                if remaining_s is not None and remaining_s <= 0:
+                    deadline_expired = True
+                    if last_error is None:
+                        last_reason = "истёк срок операции"
+                    break
+
+                if model not in tried:
+                    tried.append(model)
+                attempt_timeout = (
+                    min(self._request_timeout_s, remaining_s)
+                    if remaining_s is not None
+                    else self._request_timeout_s
                 )
-            except asyncio.CancelledError:
-                elapsed_ms = round((self._clock() - attempt_started) * 1000.0, 3)
-                if not op.transport_recorded_current:
-                    op.record_http_attempt(
-                        model=model,
-                        http_status=None,
-                        outcome="cancelled",
-                        duration_ms=elapsed_ms,
-                        indeterminate=True,
-                        fallback_sink=self._telemetry,
+                kwargs: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "max_tokens": max_tokens or self._max_tokens,
+                    "extra_body": extra_body,
+                    "timeout": attempt_timeout,
+                }
+                if response_schema is not None:
+                    # strict-режим: провайдер обязан вернуть все поля схемы, тогда как
+                    # json_object гарантирует лишь синтаксически валидный JSON.
+                    kwargs["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": response_schema_name,
+                            "strict": True,
+                            "schema": response_schema,
+                        },
+                    }
+                elif response_json:
+                    kwargs["response_format"] = {"type": "json_object"}
+                if temperature is not None:
+                    kwargs["temperature"] = temperature
+
+                attempt_no = op.consume_attempt()
+                op.begin_attempt(attempt_no, model)
+                attempt_started = self._clock()
+                try:
+                    resp = await asyncio.wait_for(
+                        self._client.chat.completions.create(**kwargs),
+                        timeout=attempt_timeout,
                     )
-                else:
-                    op.mark_indeterminate(
-                        "cancelled",
-                        model=model,
-                        duration_ms=elapsed_ms,
-                        fallback_sink=self._telemetry,
-                    )
-                raise
-            except openai.RateLimitError as error:
-                if not op.transport_recorded_current:
-                    op.record_http_attempt(
-                        model=model,
-                        http_status=429,
-                        outcome="rate_limited",
-                        duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
-                        fallback_sink=self._telemetry,
-                    )
-                op.set_next_route_change_reason("rate_limit_429")
-                last_error = error
-                last_reason = "429/RESOURCE_EXHAUSTED"
-                last_outcome = "rate_limit"
-                last_indeterminate = False
-                parsed = parse_rate_limit_error(
-                    error,
-                    seconds_to_midnight=self._cooldown.seconds_to_midnight(),
-                    now=self._cooldown.now(),
-                )
-                effective_ttl = await self._cooldown.mark_rate_limited(
-                    model, parsed.ttl_seconds, kind=parsed.kind
-                )
-                next_at = self._cooldown.now() + effective_ttl
-                last_quota_kind = parsed.kind
-                last_retry_after_s = effective_ttl
-                last_next_available_at = next_at
-                op.record_quota_cooldown(
-                    model=model,
-                    quota_kind=parsed.kind,
-                    retry_after_s=effective_ttl,
-                    next_available_at=next_at,
-                    outcome="rate_limited",
-                    fallback_sink=self._telemetry,
-                )
-                logger.warning(
-                    "Лимит квоты 429 (%s) для %s: блокировка %.1f с до %s",
-                    parsed.kind,
-                    model,
-                    effective_ttl,
-                    _format_utc_iso(next_at),
-                )
-                continue
-            except openai.AuthenticationError as error:
-                if not op.transport_recorded_current:
-                    op.record_http_attempt(
-                        model=model,
-                        http_status=getattr(error, "status_code", 401),
-                        outcome="auth_error",
-                        duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
-                        fallback_sink=self._telemetry,
-                    )
-                # Мёртвый BYOK-ключ (удалённый service account) — отказ конкретной
-                # модели, а не всего ключа: пробуем следующую вместо падения задачи.
-                if not _is_google_byok_auth_error(error):
+                except asyncio.CancelledError:
+                    elapsed_ms = round((self._clock() - attempt_started) * 1000.0, 3)
+                    if not op.transport_recorded_current:
+                        op.record_http_attempt(
+                            model=model,
+                            http_status=None,
+                            outcome="cancelled",
+                            duration_ms=elapsed_ms,
+                            indeterminate=True,
+                            fallback_sink=self._telemetry,
+                        )
+                    else:
+                        op.mark_indeterminate(
+                            "cancelled",
+                            model=model,
+                            duration_ms=elapsed_ms,
+                            fallback_sink=self._telemetry,
+                        )
                     raise
-                op.set_next_route_change_reason("byok_auth_error")
-                last_error = error
-                last_reason = "401: BYOK-ключ отклонён"
-                last_outcome = "auth_error"
-                last_quota_kind = "byok_auth"
-                last_indeterminate = False
-                logger.warning(
-                    "Google BYOK credential rejected for %s; trying next model",
-                    model,
-                )
-                effective_ttl = await self._cooldown.mark_rate_limited(
-                    model, _BYOK_AUTH_COOLDOWN_S, kind="byok_auth"
-                )
-                parsed_auth = parse_rate_limit_error(
-                    error,
-                    seconds_to_midnight=self._cooldown.seconds_to_midnight(),
-                    now=self._cooldown.now(),
-                )
-                prev_rpd = [p for p in parsed_auth.previous_errors if p.kind == "rpd"]
-                if prev_rpd:
-                    max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
-                    effective_ttl = await self._cooldown.mark_rate_limited(
-                        model, max_rpd_ttl, kind="rpd"
+                except openai.RateLimitError as error:
+                    preferred_model = None
+                    if not op.transport_recorded_current:
+                        op.record_http_attempt(
+                            model=model,
+                            http_status=429,
+                            outcome="rate_limited",
+                            duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                            fallback_sink=self._telemetry,
+                        )
+                    op.set_next_route_change_reason("rate_limit_429")
+                    last_error = error
+                    last_reason = "429/RESOURCE_EXHAUSTED"
+                    last_outcome = "rate_limit"
+                    last_indeterminate = False
+                    parsed = parse_rate_limit_error(
+                        error,
+                        seconds_to_midnight=self._cooldown.seconds_to_midnight(),
+                        now=self._cooldown.now(),
                     )
+                    effective_ttl = await self._cooldown.mark_rate_limited(
+                        model, parsed.ttl_seconds, kind=parsed.kind
+                    )
+                    probe_settled = True
+                    next_at = self._cooldown.now() + effective_ttl
+                    last_quota_kind = parsed.kind
+                    last_retry_after_s = effective_ttl
+                    last_next_available_at = next_at
                     op.record_quota_cooldown(
                         model=model,
-                        quota_kind="rpd",
+                        quota_kind=parsed.kind,
                         retry_after_s=effective_ttl,
-                        next_available_at=self._cooldown.now() + effective_ttl,
-                        outcome="byok_auth_previous_rpd",
+                        next_available_at=next_at,
+                        outcome="rate_limited",
                         fallback_sink=self._telemetry,
                     )
-                last_retry_after_s = effective_ttl
-                last_next_available_at = self._cooldown.now() + effective_ttl
-                continue
-            except openai.PermissionDeniedError as error:
+                    logger.warning(
+                        "Лимит квоты 429 (%s) для %s: блокировка %.1f с до %s",
+                        parsed.kind,
+                        model,
+                        effective_ttl,
+                        _format_utc_iso(next_at),
+                    )
+                    continue
+                except openai.AuthenticationError as error:
+                    preferred_model = None
+                    if not op.transport_recorded_current:
+                        op.record_http_attempt(
+                            model=model,
+                            http_status=getattr(error, "status_code", 401),
+                            outcome="auth_error",
+                            duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                            fallback_sink=self._telemetry,
+                        )
+                    # Невалидный общий ключ OpenRouter немедленно прекращает перебор.
+                    if not _is_google_byok_auth_error(error):
+                        raise
+                    op.set_next_route_change_reason("byok_auth_error")
+                    last_error = error
+                    last_reason = "401: BYOK-ключ отклонён"
+                    last_outcome = "auth_error"
+                    last_quota_kind = "byok_auth"
+                    last_indeterminate = False
+                    logger.warning(
+                        "Google BYOK credential rejected for %s; trying next model",
+                        model,
+                    )
+                    effective_ttl = await self._cooldown.mark_rate_limited(
+                        model, _BYOK_AUTH_COOLDOWN_S, kind="byok_auth"
+                    )
+                    probe_settled = True
+                    parsed_auth = parse_rate_limit_error(
+                        error,
+                        seconds_to_midnight=self._cooldown.seconds_to_midnight(),
+                        now=self._cooldown.now(),
+                    )
+                    prev_rpd = [p for p in parsed_auth.previous_errors if p.kind == "rpd"]
+                    if prev_rpd:
+                        max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
+                        effective_ttl = await self._cooldown.mark_rate_limited(
+                            model, max_rpd_ttl, kind="rpd"
+                        )
+                        op.record_quota_cooldown(
+                            model=model,
+                            quota_kind="rpd",
+                            retry_after_s=effective_ttl,
+                            next_available_at=self._cooldown.now() + effective_ttl,
+                            outcome="byok_auth_previous_rpd",
+                            fallback_sink=self._telemetry,
+                        )
+                    last_retry_after_s = effective_ttl
+                    last_next_available_at = self._cooldown.now() + effective_ttl
+                    continue
+                except openai.PermissionDeniedError as error:
+                    if not op.transport_recorded_current:
+                        op.record_http_attempt(
+                            model=model,
+                            http_status=getattr(error, "status_code", 403),
+                            outcome="auth_error",
+                            duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                            fallback_sink=self._telemetry,
+                        )
+                    raise
+                except openai.InternalServerError as error:
+                    status_code = getattr(error, "status_code", 503)
+                    is_gateway_timeout = status_code == 504
+                    if not op.transport_recorded_current:
+                        op.record_http_attempt(
+                            model=model,
+                            http_status=status_code,
+                            outcome="upstream_error",
+                            duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                            indeterminate=is_gateway_timeout,
+                            fallback_sink=self._telemetry,
+                        )
+                    last_error = error
+                    last_reason = f"HTTP {status_code} апстрима"
+                    last_outcome = (
+                        "gateway_timeout" if is_gateway_timeout else "upstream_unavailable"
+                    )
+                    last_quota_kind = None if is_gateway_timeout else "upstream_5xx"
+                    last_next_available_at = None
+                    last_retry_after_s = None
+                    last_indeterminate = is_gateway_timeout
+                    if is_gateway_timeout:
+                        preferred_model = None
+                        op.set_next_route_change_reason("gateway_timeout_504")
+                        if op.remaining_attempts is not None and op.remaining_attempts <= 0:
+                            break
+                        remaining_after = op.remaining_seconds(self._clock())
+                        if remaining_after is not None and remaining_after <= 0:
+                            deadline_expired = True
+                            break
+                        wait = self._compute_overload_backoff(attempt_no)
+                        if remaining_after is not None and wait >= remaining_after:
+                            deadline_expired = True
+                            break
+                        await self._wait(wait)
+                        continue
+                    should_continue, expired = await _handle_overload(model, error, attempt_no)
+                    probe_settled = True
+                    if expired:
+                        deadline_expired = True
+                    if should_continue:
+                        continue
+                    break
+                except (openai.APITimeoutError, openai.APIConnectionError, TimeoutError) as error:
+                    preferred_model = None
+                    is_timeout = isinstance(error, (openai.APITimeoutError, TimeoutError))
+                    outcome_name = "timeout" if is_timeout else "network_error"
+                    elapsed_ms = round((self._clock() - attempt_started) * 1000.0, 3)
+                    if not op.transport_recorded_current:
+                        op.record_http_attempt(
+                            model=model,
+                            http_status=None,
+                            outcome=outcome_name,
+                            duration_ms=elapsed_ms,
+                            indeterminate=True,
+                            fallback_sink=self._telemetry,
+                        )
+                    else:
+                        op.mark_indeterminate(
+                            outcome_name,
+                            model=model,
+                            duration_ms=elapsed_ms,
+                            fallback_sink=self._telemetry,
+                        )
+                    op.set_next_route_change_reason(outcome_name)
+                    # Таймаут/сетевой флап конкретного входа не закрывает здоровый маршрут.
+                    last_error = error
+                    last_reason = "таймаут запроса" if is_timeout else "сетевые ошибки"
+                    last_outcome = outcome_name
+                    last_quota_kind = None
+                    last_next_available_at = None
+                    last_retry_after_s = None
+                    last_indeterminate = True
+                    if op.remaining_attempts is not None and op.remaining_attempts <= 0:
+                        break
+                    remaining_after = op.remaining_seconds(self._clock())
+                    if remaining_after is not None and remaining_after <= 0:
+                        deadline_expired = True
+                        break
+                    wait = _NETWORK_BACKOFF_S * attempt_no
+                    if remaining_after is not None and wait >= remaining_after:
+                        deadline_expired = True
+                        break
+                    logger.warning(
+                        "Сетевая ошибка OpenRouter (%s), попытка %d/%d: %s",
+                        model,
+                        attempt_no,
+                        op.max_attempts or attempt_no,
+                        error,
+                    )
+                    await self._wait(wait)
+                    continue
                 if not op.transport_recorded_current:
                     op.record_http_attempt(
                         model=model,
-                        http_status=getattr(error, "status_code", 403),
-                        outcome="auth_error",
+                        http_status=200,
+                        outcome="ok",
                         duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
                         fallback_sink=self._telemetry,
                     )
-                raise
-            except openai.InternalServerError as error:
-                status_code = getattr(error, "status_code", 503)
-                is_gateway_timeout = status_code == 504
-                if not op.transport_recorded_current:
-                    op.record_http_attempt(
-                        model=model,
-                        http_status=status_code,
-                        outcome="upstream_error",
-                        duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
-                        indeterminate=is_gateway_timeout,
-                        fallback_sink=self._telemetry,
+                _assert_byok_usage(resp, model=model)
+
+                # Провайдер может отвалиться до начала генерации: тогда OpenRouter
+                # отдаёт 200 с телом из одной ошибки, а `choices` приходит пустым или
+                # отсутствует вовсе. Перегрузка в теле HTTP 200 обрабатывается так же,
+                # как сетевой HTTP 503.
+                choices = getattr(resp, "choices", None)
+                if not choices:
+                    resp_error = getattr(resp, "error", None)
+                    if _is_overload_error_payload(resp_error):
+                        op.reject("upstream_unavailable", fallback_sink=self._telemetry)
+                        last_error = RuntimeError(
+                            f"ответ модели {model} пришёл без choices (error={resp_error})"
+                        )
+                        last_reason = "HTTP 503 (перегрузка апстрима / без choices)"
+                        last_outcome = "upstream_unavailable"
+                        last_indeterminate = False
+                        should_continue, expired = await _handle_overload(
+                            model, last_error, attempt_no
+                        )
+                        probe_settled = True
+                        if expired:
+                            deadline_expired = True
+                        if should_continue:
+                            continue
+                        break
+                    preferred_model = None
+                    op.reject("empty_choices", fallback_sink=self._telemetry)
+                    op.set_next_route_change_reason("empty_choices")
+                    last_error = RuntimeError(
+                        f"ответ модели {model} пришёл без choices (error={resp_error})"
                     )
-                op.set_next_route_change_reason(
-                    "gateway_timeout_504" if is_gateway_timeout else "upstream_5xx"
-                )
-                last_error = error
-                last_reason = f"HTTP {status_code} апстрима"
-                last_outcome = "gateway_timeout" if is_gateway_timeout else "upstream_unavailable"
-                last_quota_kind = None if is_gateway_timeout else "upstream_5xx"
-                last_next_available_at = None
-                last_retry_after_s = None
-                last_indeterminate = is_gateway_timeout
-                await self._cooldown.mark_rate_limited(
-                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind="upstream_5xx"
-                )
-                if op.remaining_attempts is not None and op.remaining_attempts <= 0:
-                    break
-                remaining_after = op.remaining_seconds(self._clock())
-                if remaining_after is not None and remaining_after <= 0:
-                    deadline_expired = True
-                    break
-                next_block = await self._cooldown.next_available(safe_models)
-                wait = (
-                    next_block.remaining_seconds
-                    if next_block is not None
-                    else _NETWORK_BACKOFF_S * attempt_no
-                )
-                if remaining_after is not None and wait >= remaining_after:
-                    deadline_expired = True
-                    if next_block is not None:
-                        blocked_info = next_block
-                    break
-                logger.warning(
-                    "Апстрим недоступен (%s), попытка %d/%d, ждём %.0f с: %s",
-                    model,
-                    attempt_no,
-                    op.max_attempts or attempt_no,
-                    wait,
-                    error,
-                )
-                await self._wait(wait)
-                continue
-            except (openai.APITimeoutError, openai.APIConnectionError, TimeoutError) as error:
-                is_timeout = isinstance(error, (openai.APITimeoutError, TimeoutError))
-                outcome_name = "timeout" if is_timeout else "network_error"
-                elapsed_ms = round((self._clock() - attempt_started) * 1000.0, 3)
-                if not op.transport_recorded_current:
-                    op.record_http_attempt(
-                        model=model,
-                        http_status=None,
-                        outcome=outcome_name,
-                        duration_ms=elapsed_ms,
-                        indeterminate=True,
-                        fallback_sink=self._telemetry,
+                    last_reason = "ответы апстрима без choices"
+                    last_outcome = "empty_choices"
+                    last_quota_kind = None
+                    last_next_available_at = None
+                    last_retry_after_s = None
+                    last_indeterminate = False
+                    logger.warning("%s; пробуем следующую модель", last_error)
+                    await self._cooldown.mark_rate_limited(
+                        model, _UPSTREAM_ERROR_COOLDOWN_S, kind="empty_choices"
                     )
-                else:
-                    op.mark_indeterminate(
-                        outcome_name,
-                        model=model,
-                        duration_ms=elapsed_ms,
-                        fallback_sink=self._telemetry,
+                    probe_settled = True
+                    continue
+
+                choice = choices[0]
+                # Апстрим может оборвать генерацию посреди потока: HTTP-ошибки нет,
+                # приходит 200 с частичным контентом и признаком отказа (RECITATION,
+                # 503 provider_overloaded, ограничение длины max_tokens/length).
+                choice_error = getattr(choice, "error", None)
+                overload_error = (
+                    choice_error if choice_error is not None else getattr(resp, "error", None)
+                )
+                raw_finish = getattr(choice, "finish_reason", None)
+                raw_native_finish = getattr(choice, "native_finish_reason", None)
+                finish_lower = str(raw_finish or "").lower()
+                native_upper = str(raw_native_finish or "").upper()
+                if (
+                    finish_lower in ("error", "recitation")
+                    or native_upper == "RECITATION"
+                    or choice_error
+                ):
+                    is_recitation = finish_lower == "recitation" or native_upper == "RECITATION"
+                    if not is_recitation and _is_overload_error_payload(overload_error):
+                        op.reject("upstream_unavailable", fallback_sink=self._telemetry)
+                        last_error = RuntimeError(
+                            f"ответ модели {model} оборван перегрузкой апстрима "
+                            f"(error={overload_error})"
+                        )
+                        last_reason = "HTTP 503 (перегрузка апстрима)"
+                        last_outcome = "upstream_unavailable"
+                        last_quota_kind = "upstream_5xx"
+                        last_next_available_at = None
+                        last_retry_after_s = None
+                        last_indeterminate = False
+                        should_continue, expired = await _handle_overload(
+                            model, last_error, attempt_no
+                        )
+                        probe_settled = True
+                        if expired:
+                            deadline_expired = True
+                        if should_continue:
+                            continue
+                        break
+                    reject_reason = "recitation" if is_recitation else "truncated_response"
+                    op.reject(reject_reason, fallback_sink=self._telemetry)
+                    op.set_next_route_change_reason(reject_reason)
+                    last_error = RuntimeError(
+                        f"ответ модели {model} оборван апстримом "
+                        f"(native_finish_reason={raw_native_finish}, error={choice_error})"
                     )
-                op.set_next_route_change_reason(outcome_name)
-                # Сетевой флап (не 429): модель не виновата, cooldown не трогаем —
-                # ждём с нарастающим бэк-оффом в пределах срока и бюджета.
-                last_error = error
-                last_reason = "таймаут запроса" if is_timeout else "сетевые ошибки"
-                last_outcome = outcome_name
-                last_quota_kind = None
-                last_next_available_at = None
-                last_retry_after_s = None
-                last_indeterminate = True
-                if op.remaining_attempts is not None and op.remaining_attempts <= 0:
-                    break
-                remaining_after = op.remaining_seconds(self._clock())
-                if remaining_after is not None and remaining_after <= 0:
-                    deadline_expired = True
-                    break
-                wait = _NETWORK_BACKOFF_S * attempt_no
-                if remaining_after is not None and wait >= remaining_after:
-                    deadline_expired = True
-                    break
-                logger.warning(
-                    "Сетевая ошибка OpenRouter (%s), попытка %d/%d: %s",
-                    model,
-                    attempt_no,
-                    op.max_attempts or attempt_no,
-                    error,
-                )
-                await self._wait(wait)
-                continue
+                    last_reason = "оборванные ответы апстрима"
+                    last_outcome = reject_reason
+                    last_quota_kind = None
+                    last_next_available_at = None
+                    last_retry_after_s = None
+                    last_indeterminate = False
+                    preferred_model = None
+                    if is_recitation:
+                        # RECITATION — проблема конкретного входа, а не маршрута:
+                        # исключаем модель только в текущей операции, не закрывая её для остальных.
+                        local_excluded.add(model)
+                        logger.warning(
+                            "%s; пропускаем модель только для текущего запроса", last_error
+                        )
+                    else:
+                        logger.warning("%s; пробуем следующую модель", last_error)
+                        await self._cooldown.mark_rate_limited(
+                            model, _UPSTREAM_ERROR_COOLDOWN_S, kind=reject_reason
+                        )
+                        probe_settled = True
+                    continue
 
-            if not op.transport_recorded_current:
-                op.record_http_attempt(
-                    model=model,
-                    http_status=200,
-                    outcome="ok",
-                    duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
-                    fallback_sink=self._telemetry,
-                )
-            _assert_byok_usage(resp, model=model)
+                if finish_lower == "length" or native_upper in ("MAX_TOKENS", "LENGTH"):
+                    preferred_model = None
+                    op.reject("length_limit", fallback_sink=self._telemetry)
+                    op.set_next_route_change_reason("length_limit")
+                    last_error = RuntimeError(
+                        f"ответ модели {model} обрезан по лимиту длины "
+                        f"(finish_reason={raw_finish}, native_finish_reason={raw_native_finish})"
+                    )
+                    last_reason = "ограничение длины ответа (max_tokens/length)"
+                    last_outcome = "length_limit"
+                    last_quota_kind = None
+                    last_next_available_at = None
+                    last_retry_after_s = None
+                    last_indeterminate = False
+                    local_excluded.add(model)
+                    logger.warning("%s; пробуем следующую модель", last_error)
+                    continue
 
-            # Провайдер может отвалиться до начала генерации: тогда OpenRouter
-            # отдаёт 200 с телом из одной ошибки, а `choices` приходит пустым или
-            # отсутствует вовсе. Это отказ, а не ответ, и обращение к choices[0]
-            # роняло всю задачу с TypeError.
-            choices = getattr(resp, "choices", None)
-            if not choices:
-                op.reject("empty_choices", fallback_sink=self._telemetry)
-                op.set_next_route_change_reason("empty_choices")
-                resp_error = getattr(resp, "error", None)
-                last_error = RuntimeError(
-                    f"ответ модели {model} пришёл без choices (error={resp_error})"
-                )
-                last_reason = "ответы апстрима без choices"
-                last_outcome = "empty_choices"
-                last_quota_kind = None
-                last_next_available_at = None
-                last_retry_after_s = None
-                last_indeterminate = False
-                logger.warning("%s; пробуем следующую модель", last_error)
-                await self._cooldown.mark_rate_limited(
-                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind="empty_choices"
-                )
-                continue
+                message = getattr(choice, "message", None)
+                text = getattr(message, "content", None)
+                if not isinstance(text, str) or not text.strip():
+                    preferred_model = None
+                    op.reject("empty_content", fallback_sink=self._telemetry)
+                    op.set_next_route_change_reason("empty_content")
+                    last_error = RuntimeError(f"Пустой ответ от модели {model}")
+                    last_reason = "пустой ответ модели"
+                    last_outcome = "empty_content"
+                    last_quota_kind = None
+                    last_next_available_at = None
+                    last_retry_after_s = None
+                    last_indeterminate = False
+                    logger.warning("%s; пробуем следующую модель", last_error)
+                    await self._cooldown.mark_rate_limited(
+                        model, _UPSTREAM_ERROR_COOLDOWN_S, kind="empty_content"
+                    )
+                    probe_settled = True
+                    continue
 
-            choice = choices[0]
-            # Апстрим может оборвать генерацию посреди потока: HTTP-ошибки нет,
-            # приходит 200 с частичным контентом и признаком отказа (RECITATION,
-            # 503 provider_overloaded, ограничение длины max_tokens/length).
-            choice_error = getattr(choice, "error", None)
-            raw_finish = getattr(choice, "finish_reason", None)
-            raw_native_finish = getattr(choice, "native_finish_reason", None)
-            finish_lower = str(raw_finish or "").lower()
-            native_upper = str(raw_native_finish or "").upper()
-            if (
-                finish_lower in ("error", "recitation")
-                or native_upper == "RECITATION"
-                or choice_error
-            ):
-                is_recitation = finish_lower == "recitation" or native_upper == "RECITATION"
-                reject_reason = "recitation" if is_recitation else "truncated_response"
-                op.reject(reject_reason, fallback_sink=self._telemetry)
-                op.set_next_route_change_reason(reject_reason)
-                last_error = RuntimeError(
-                    f"ответ модели {model} оборван апстримом "
-                    f"(native_finish_reason={raw_native_finish}, error={choice_error})"
-                )
-                last_reason = "оборванные ответы апстрима"
-                last_outcome = reject_reason
-                last_quota_kind = None
-                last_next_available_at = None
-                last_retry_after_s = None
-                last_indeterminate = False
-                logger.warning("%s; пробуем следующую модель", last_error)
-                await self._cooldown.mark_rate_limited(
-                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind=reject_reason
-                )
-                continue
-
-            if finish_lower == "length" or native_upper in ("MAX_TOKENS", "LENGTH"):
-                op.reject("length_limit", fallback_sink=self._telemetry)
-                op.set_next_route_change_reason("length_limit")
-                last_error = RuntimeError(
-                    f"ответ модели {model} обрезан по лимиту длины "
-                    f"(finish_reason={raw_finish}, native_finish_reason={raw_native_finish})"
-                )
-                last_reason = "ограничение длины ответа (max_tokens/length)"
-                last_outcome = "length_limit"
-                last_quota_kind = None
-                last_next_available_at = None
-                last_retry_after_s = None
-                last_indeterminate = False
-                logger.warning("%s; пробуем следующую модель", last_error)
-                await self._cooldown.mark_rate_limited(
-                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind="length_limit"
-                )
-                continue
-
-            message = getattr(choice, "message", None)
-            text = getattr(message, "content", None)
-            if not isinstance(text, str) or not text.strip():
-                op.reject("empty_content", fallback_sink=self._telemetry)
-                op.set_next_route_change_reason("empty_content")
-                last_error = RuntimeError(f"Пустой ответ от модели {model}")
-                last_reason = "пустой ответ модели"
-                last_outcome = "empty_content"
-                last_quota_kind = None
-                last_next_available_at = None
-                last_retry_after_s = None
-                last_indeterminate = False
-                logger.warning("%s; пробуем следующую модель", last_error)
-                await self._cooldown.mark_rate_limited(
-                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind="empty_content"
-                )
-                continue
-
-            await self._cooldown.mark_success(model)
-
+                await self._cooldown.record_success(model)
+                probe_settled = True
+            finally:
+                if not probe_settled:
+                    self._cooldown.release_probe_nowait(model)
             usage = getattr(resp, "usage", None)
             prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
             completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)

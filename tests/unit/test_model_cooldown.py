@@ -163,3 +163,87 @@ def test_seconds_until_pacific_midnight_fall_dst():
     # 2026-11-01 00:30 PT — переход с летнего времени (DST fall-back).
     epoch = datetime(2026, 11, 1, 0, 30, tzinfo=_PACIFIC).timestamp()
     assert seconds_until_pacific_midnight(epoch) == 88200.0
+
+
+@pytest.mark.asyncio
+async def test_single_overload_does_not_open_circuit_for_other_callers():
+    clock = FakeClock()
+    cd = ModelCooldown(time_func=clock, overload_threshold=3, overload_cooldown_s=60.0)
+    opened = await cd.record_overload("A")
+    assert opened is False
+    # Другие разделы продолжают брать основную модель A, не уходя всей группой на B.
+    assert await cd.acquire(["A", "B"]) == "A"
+    model, is_probe = await cd.acquire_with_probe(["A", "B"], preferred="A")
+    assert (model, is_probe) == ("A", False)
+
+
+@pytest.mark.asyncio
+async def test_series_of_overloads_opens_circuit_and_allows_only_single_half_open_probe():
+    clock = FakeClock()
+    cd = ModelCooldown(time_func=clock, overload_threshold=3, overload_cooldown_s=60.0)
+    assert await cd.record_overload("A") is False
+    assert await cd.record_overload("A") is False
+    assert await cd.record_overload("A") is True
+
+    # Пока открыт circuit — все идут на B.
+    assert await cd.acquire(["A", "B"]) == "B"
+    assert await cd.seconds_until_free(["A"]) == 60.0
+
+    # После истечения cooldown — half-open: допускается ровно ОДНА проба восстановления на A.
+    clock.advance(60.0)
+    first_model, first_probe = await cd.acquire_with_probe(["A", "B"])
+    assert (first_model, first_probe) == ("A", True)
+
+    # Второй одновременный вызов не получает вторую пробу на A — идёт на B.
+    second_model, second_probe = await cd.acquire_with_probe(["A", "B"])
+    assert (second_model, second_probe) == ("B", False)
+
+    # При успехе пробы circuit закрывается — A снова доступна для всех.
+    await cd.record_success("A")
+    third_model, third_probe = await cd.acquire_with_probe(["A", "B"])
+    assert (third_model, third_probe) == ("A", False)
+
+
+@pytest.mark.asyncio
+async def test_failed_half_open_probe_reopens_circuit():
+    clock = FakeClock()
+    cd = ModelCooldown(time_func=clock, overload_threshold=2, overload_cooldown_s=30.0)
+    await cd.record_overload("A")
+    await cd.record_overload("A")
+    clock.advance(30.0)
+
+    model, is_probe = await cd.acquire_with_probe(["A", "B"])
+    assert (model, is_probe) == ("A", True)
+
+    # Проба снова получила перегрузку -> circuit вновь открывается на 30s.
+    reopened = await cd.record_overload("A")
+    assert reopened is True
+    assert await cd.acquire(["A", "B"]) == "B"
+    assert await cd.seconds_until_free(["A"]) == 30.0
+
+
+@pytest.mark.asyncio
+async def test_release_probe_frees_slot_without_closing_circuit():
+    clock = FakeClock()
+    cd = ModelCooldown(time_func=clock, overload_threshold=2, overload_cooldown_s=30.0)
+    await cd.record_overload("A")
+    await cd.record_overload("A")
+    clock.advance(30.0)
+
+    model, is_probe = await cd.acquire_with_probe(["A", "B"])
+    assert (model, is_probe) == ("A", True)
+
+    # Отмена/таймаут пробы освобождает слот, но не сбрасывает half-open.
+    await cd.release_probe("A")
+    next_model, next_probe = await cd.acquire_with_probe(["A", "B"])
+    assert (next_model, next_probe) == ("A", True)
+
+
+@pytest.mark.asyncio
+async def test_local_exclude_skips_model_without_blocking_other_callers():
+    clock = FakeClock()
+    cd = ModelCooldown(time_func=clock)
+    model, is_probe = await cd.acquire_with_probe(["A", "B"], exclude={"A"})
+    assert (model, is_probe) == ("B", False)
+    # Для других вызовов A остаётся здоровой.
+    assert await cd.acquire(["A", "B"]) == "A"

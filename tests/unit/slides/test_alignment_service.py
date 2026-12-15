@@ -623,3 +623,166 @@ def test_non_empty_model_entry_keeps_role():
     entry = SlideCatalogEntry(slide_num=4, role="content", title="Бэклог", visible_text="пункты")
 
     assert normalize_empty_entry(entry).role == "content"
+
+
+@pytest.mark.asyncio
+async def test_catalog_transport_error_no_schema_repair_and_skips_remaining_batches_and_verify(
+    tmp_path,
+):
+    from lecturelog.domain.exceptions import LlmCallError
+    from lecturelog.infrastructure.llm.telemetry import (
+        RouterTelemetryRegistry,
+        bind_task_telemetry,
+    )
+
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "document_slide_catalog_v3.md").write_text("catalog")
+    (prompts / "document_slide_semantic_match_v1.md").write_text("semantic")
+
+    assets = []
+    for num, text in enumerate(
+        [
+            "Бинарное дерево поиска",
+            "Операции вставки и удаления",
+            "Балансировка АВЛ",
+            "Красно-чёрные деревья",
+            "B-деревья",
+            "Кучи и приоритетные очереди",
+        ],
+        start=1,
+    ):
+        img = tmp_path / f"slide_{num}.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\nimage")
+        assets.append(
+            SlideAsset(
+                slide_num=num,
+                path=img,
+                origin="document",
+                extracted_text=text,
+                native_text_quality="good",
+            )
+        )
+
+    class FailOnSecondCatalogBatchLlm:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        async def call(self, prompt, **kwargs):
+            self.calls.append({"prompt": prompt, **kwargs})
+            if len(self.calls) == 1:
+                return json.dumps(
+                    {
+                        "slides": [
+                            {
+                                "slide_num": 1,
+                                "role": "content",
+                                "title": "Бинарное дерево поиска",
+                                "visible_text": "Бинарное дерево поиска",
+                                "source_concepts": ["бинарное дерево поиска"],
+                                "transcript_language_terms": [],
+                                "visual_summary": "",
+                                "formulas": [],
+                            },
+                            {
+                                "slide_num": 2,
+                                "role": "content",
+                                "title": "Операции вставки",
+                                "visible_text": "Операции вставки и удаления",
+                                "source_concepts": ["вставка"],
+                                "transcript_language_terms": [],
+                                "visual_summary": "",
+                                "formulas": [],
+                            },
+                        ]
+                    }
+                )
+            raise LlmCallError("SENSITIVE_TRANSPORT_ERR_429", outcome="budget_exhausted")
+
+    llm = FailOnSecondCatalogBatchLlm()
+    registry = RouterTelemetryRegistry()
+    service = DocumentAlignmentService(
+        llm=llm,
+        catalog_models=["google/gemini-3.5-flash"],
+        verify_models=["google/gemini-3.5-flash"],
+        prompts_dir=prompts,
+        effort="low",
+    )
+
+    with bind_task_telemetry("task-doc-skip", registry):
+        result = await service.align(
+            assets=assets,
+            section_layout=_layout(),
+            srt_content=_srt("Обсуждаем бинарное дерево поиска и операции вставки"),
+        )
+
+    # Батч 1 (1,2) успешен, батч 2 (3,4) упал по транспорту -> нет schema repair,
+    # батч 3 (5,6) пропущен, verify для 1 и 2 по тому же маршруту тоже пропущен.
+    assert len(llm.calls) == 2
+    assert all("SENSITIVE_TRANSPORT_ERR_429" not in c["prompt"] for c in llm.calls)
+    assert set(result.catalog) == {1, 2, 3, 4, 5, 6}
+
+    summary = registry.summary_for("task-doc-skip")
+    assert summary.by_stage["slide_catalog"].skipped_reasons == (
+        ("slides:5,6", "budget_exhausted"),
+    )
+    assert "slide_semantic_verify" in summary.by_stage
+    assert summary.by_stage["slide_semantic_verify"].skipped_operations >= 1
+    assert all(
+        reason == "budget_exhausted"
+        for _wu, reason in summary.by_stage["slide_semantic_verify"].skipped_reasons
+    )
+
+
+@pytest.mark.asyncio
+async def test_catalog_invalid_schema_repaired_at_most_once_within_budget(tmp_path):
+    from lecturelog.infrastructure.llm.telemetry import (
+        RouterTelemetryRegistry,
+        bind_task_telemetry,
+    )
+
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "document_slide_catalog_v3.md").write_text("catalog")
+    img = tmp_path / "slide_1.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nimage")
+
+    class AlwaysInvalidJsonLlm:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        async def call(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            return "{not valid json"
+
+    llm = AlwaysInvalidJsonLlm()
+    registry = RouterTelemetryRegistry()
+    service = DocumentAlignmentService(
+        llm=llm,
+        catalog_models=["google/gemini-3.5-flash"],
+        verify_models=[],
+        prompts_dir=prompts,
+        effort="low",
+    )
+
+    with bind_task_telemetry("task-schema-repair-cap", registry):
+        result = await service.align(
+            assets=[
+                SlideAsset(
+                    slide_num=1,
+                    path=img,
+                    origin="document",
+                    extracted_text="Бинарное дерево поиска",
+                    native_text_quality="good",
+                )
+            ],
+            section_layout=_layout(),
+            srt_content=_srt("Обсуждаем бинарное дерево поиска"),
+        )
+
+    # 1 исходная отправка + не более 1 schema_repair = 2 вызова максимум.
+    assert len(llm.prompts) == 2
+    assert "Предыдущий ответ отклонён валидацией" in llm.prompts[1]
+    assert result.catalog[1].title == "Бинарное дерево поиска"
+    summary = registry.summary_for("task-schema-repair-cap")
+    assert summary.by_stage["slide_catalog"].rejected_results == 2

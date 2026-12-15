@@ -498,7 +498,7 @@ async def test_response_schema_is_sent_in_strict_mode():
 
 @pytest.mark.asyncio
 async def test_recitation_truncation_retries_on_other_model():
-    """RECITATION обрывает генерацию детерминированно — повтор той же модели бесполезен."""
+    """RECITATION — проблема конкретного входа: этот вызов пробует резерв, не закрывая маршрут."""
     cooldown = SpyModelCooldown()
     fake = FakeAsyncOpenAI(
         [
@@ -516,7 +516,12 @@ async def test_recitation_truncation_retries_on_other_model():
         "google/gemini-3.6-flash",
         "google/gemini-3.5-flash",
     ]
-    assert [model for model, _ttl in cooldown.marked] == ["google/gemini-3.6-flash"]
+    # Здоровый маршрут не закрыт для других лекций.
+    assert cooldown.marked == []
+    assert (
+        await cooldown.acquire(["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+        == "google/gemini-3.6-flash"
+    )
 
 
 @pytest.mark.asyncio
@@ -544,8 +549,14 @@ async def test_provider_overloaded_truncation_is_retried():
 
 
 @pytest.mark.asyncio
-async def test_response_without_choices_falls_back_to_next_model():
-    """Тело без `choices` — отказ провайдера, а не ответ: нужен фолбэк, а не падение."""
+async def test_response_without_choices_overload_retries_same_model_like_http_503(monkeypatch):
+    """HTTP 200 с error payload 503/provider_overloaded обрабатывается как сетевой 503."""
+    slept: list[float] = []
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr(mod.asyncio, "sleep", fake_sleep)
     cooldown = SpyModelCooldown()
     fake = FakeAsyncOpenAI(
         [
@@ -559,16 +570,17 @@ async def test_response_without_choices_falls_back_to_next_model():
             _resp("полный ответ"),
         ]
     )
-    client = LlmClient(fake, cooldown)
+    client = LlmClient(fake, cooldown, jitter=lambda: 0.5)
 
     out = await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
 
     assert out == "полный ответ"
     assert [item["model"] for item in fake.chat.completions.kwargs_history] == [
         "google/gemini-3.6-flash",
-        "google/gemini-3.5-flash",
+        "google/gemini-3.6-flash",
     ]
-    assert [model for model, _ttl in cooldown.marked] == ["google/gemini-3.6-flash"]
+    assert cooldown.marked == []
+    assert slept == [_NETWORK_BACKOFF_S_EXPECTED]
 
 
 @pytest.mark.asyncio
@@ -585,7 +597,7 @@ async def test_empty_choices_list_falls_back_to_next_model():
 
 @pytest.mark.asyncio
 async def test_response_without_choices_exhausts_retries_with_clear_message():
-    """Когда фолбэк не помог, наверх идёт понятная ошибка, а не TypeError."""
+    """Когда повторы не помогли, наверх идёт понятная ошибка, а не TypeError."""
     clock = FakeClock()
     fake = FakeAsyncOpenAI([_no_choices_resp(error={"code": 503}) for _ in range(3)])
     client = LlmClient(
@@ -598,7 +610,7 @@ async def test_response_without_choices_exhausts_retries_with_clear_message():
     with pytest.raises(RuntimeError) as exc_info:
         await client.call("q", models=["google/gemini-3.6-flash"], retries=3)
 
-    assert "без choices" in str(exc_info.value)
+    assert "503" in str(exc_info.value) or "без choices" in str(exc_info.value)
 
 
 @pytest.mark.asyncio
@@ -641,22 +653,70 @@ async def test_usage_not_emitted_for_truncated_response():
 
 
 @pytest.mark.asyncio
-async def test_provider_unavailable_falls_back_to_next_model(monkeypatch):
-    """503 «high demand» транзиентен: задача не должна падать, пока есть другие модели."""
-    monkeypatch.setattr(mod.asyncio, "sleep", _no_sleep)
-    cooldown = SpyModelCooldown()
-    fake = FakeAsyncOpenAI([_upstream_unavailable_error(), _resp("вторая модель ответила")])
-    client = LlmClient(fake, cooldown)
+async def test_single_503_retries_same_model_without_switching_other_sections(monkeypatch):
+    """Одиночный 503 повторяет ту же модель с backoff+jitter, остальные остаются на основной."""
+    slept: list[float] = []
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr(mod.asyncio, "sleep", fake_sleep)
+    cooldown = ModelCooldown(overload_threshold=3, overload_cooldown_s=60.0)
+    fake = FakeAsyncOpenAI([_upstream_unavailable_error(), _resp("та же модель ответила")])
+    client = LlmClient(fake, cooldown, jitter=lambda: 0.5)
 
     out = await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
 
-    assert out == "вторая модель ответила"
+    assert out == "та же модель ответила"
     history = fake.chat.completions.kwargs_history
     assert [item["model"] for item in history] == [
         "google/gemini-3.6-flash",
+        "google/gemini-3.6-flash",
+    ]
+    assert slept == [_NETWORK_BACKOFF_S_EXPECTED]
+    # Остальные разделы остаются на основной модели, а не уходят на резерв.
+    assert (
+        await cooldown.acquire(["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+        == "google/gemini-3.6-flash"
+    )
+
+
+@pytest.mark.asyncio
+async def test_series_of_503_opens_circuit_and_allows_single_recovery_probe(monkeypatch):
+    """После серии 503 открывается circuit; после cooldown допускается ровно одна проба."""
+    clock = FakeClock()
+    monkeypatch.setattr(mod.asyncio, "sleep", clock.sleep)
+    cooldown = ModelCooldown(time_func=clock, overload_threshold=2, overload_cooldown_s=60.0)
+    fake = FakeAsyncOpenAI(
+        [
+            _upstream_unavailable_error(),
+            _upstream_unavailable_error(),
+            _resp("резерв ответил"),
+        ]
+    )
+    client = LlmClient(fake, cooldown, clock=clock, sleep=clock.sleep, jitter=lambda: 0.5)
+
+    out = await client.call(
+        "q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"], retries=3
+    )
+    assert out == "резерв ответил"
+    assert [item["model"] for item in fake.chat.completions.kwargs_history] == [
+        "google/gemini-3.6-flash",
+        "google/gemini-3.6-flash",
         "google/gemini-3.5-flash",
     ]
-    assert [model for model, _ttl in cooldown.marked] == ["google/gemini-3.6-flash"]
+
+    # После истечения cooldown одновременно допускается ровно одна проба на primary.
+    clock.now += 60.0
+    m1, probe1 = await cooldown.acquire_with_probe(
+        ["google/gemini-3.6-flash", "google/gemini-3.5-flash"]
+    )
+    m2, probe2 = await cooldown.acquire_with_probe(
+        ["google/gemini-3.6-flash", "google/gemini-3.5-flash"]
+    )
+    assert (m1, probe1) == ("google/gemini-3.6-flash", True)
+    assert (m2, probe2) == ("google/gemini-3.5-flash", False)
+    await cooldown.record_success("google/gemini-3.6-flash")
 
 
 class FakeClock:
@@ -680,8 +740,9 @@ async def test_provider_unavailable_waits_for_soonest_model_within_budget(monkey
     clock = FakeClock()
     monkeypatch.setattr(mod.asyncio, "sleep", clock.sleep)
     monkeypatch.setattr(mod, "_UPSTREAM_ERROR_COOLDOWN_S", 60.0)
+    cooldown = ModelCooldown(time_func=clock, overload_threshold=1, overload_cooldown_s=60.0)
     fake = FakeAsyncOpenAI([_upstream_unavailable_error() for _ in range(3)] + [_resp("ok")])
-    client = LlmClient(fake, ModelCooldown(time_func=clock), clock=clock)
+    client = LlmClient(fake, cooldown, clock=clock, sleep=clock.sleep, jitter=lambda: 0.5)
 
     assert (
         await client.call(
@@ -696,8 +757,6 @@ async def test_provider_unavailable_waits_for_soonest_model_within_budget(monkey
         "google/gemini-3.6-flash",
         "google/gemini-3.5-flash",
     ]
-    # m2 свободна — обычная пауза; обе остывают — ждём до освобождения m1 (t=60),
-    # затем до освобождения m2 (t=62).
     assert clock.slept == [_NETWORK_BACKOFF_S_EXPECTED, 58.0, 2.0]
 
 
@@ -705,8 +764,16 @@ async def test_provider_unavailable_waits_for_soonest_model_within_budget(monkey
 async def test_provider_unavailable_longer_than_budget_fails_with_models(monkeypatch):
     clock = FakeClock()
     monkeypatch.setattr(mod.asyncio, "sleep", clock.sleep)
+    cooldown = ModelCooldown(time_func=clock, overload_threshold=2, overload_cooldown_s=60.0)
     fake = FakeAsyncOpenAI([_upstream_unavailable_error() for _ in range(100)])
-    client = LlmClient(fake, ModelCooldown(time_func=clock), clock=clock, upstream_budget_s=200.0)
+    client = LlmClient(
+        fake,
+        cooldown,
+        clock=clock,
+        sleep=clock.sleep,
+        upstream_budget_s=200.0,
+        jitter=lambda: 0.5,
+    )
 
     with pytest.raises(RuntimeError) as exc_info:
         await client.call(
@@ -714,10 +781,9 @@ async def test_provider_unavailable_longer_than_budget_fails_with_models(monkeyp
         )
 
     message = str(exc_info.value)
-    assert "HTTP 503 апстрима" in message
+    assert "503" in message
     assert "google/gemini-3.6-flash" in message and "google/gemini-3.5-flash" in message
     assert classify_error(exc_info.value) is ErrorCode.RATE_LIMIT
-    # пауза не вылезает за бюджет срока и число попыток ограничено сроком
     assert clock.now <= 200.0
     assert fake.chat.completions.calls <= 10
 
@@ -728,7 +794,9 @@ async def test_provider_unavailable_respects_attempt_budget_without_bypass(monke
     clock = FakeClock()
     monkeypatch.setattr(mod.asyncio, "sleep", clock.sleep)
     fake_req = FakeAsyncOpenAI([_upstream_unavailable_error() for _ in range(10)])
-    client_req = LlmClient(fake_req, ModelCooldown(time_func=clock), clock=clock)
+    client_req = LlmClient(
+        fake_req, ModelCooldown(time_func=clock), clock=clock, sleep=clock.sleep, jitter=lambda: 0.5
+    )
 
     with pytest.raises(RuntimeError):
         await client_req.call(
@@ -742,7 +810,9 @@ async def test_provider_unavailable_respects_attempt_budget_without_bypass(monke
     assert fake_req.chat.completions.calls == 3
 
     fake_opt = FakeAsyncOpenAI([_upstream_unavailable_error() for _ in range(10)])
-    client_opt = LlmClient(fake_opt, ModelCooldown(time_func=clock), clock=clock)
+    client_opt = LlmClient(
+        fake_opt, ModelCooldown(time_func=clock), clock=clock, sleep=clock.sleep, jitter=lambda: 0.5
+    )
 
     with pytest.raises(RuntimeError):
         await client_opt.call(
@@ -754,18 +824,23 @@ async def test_provider_unavailable_respects_attempt_budget_without_bypass(monke
 
 
 @pytest.mark.asyncio
-async def test_provider_unavailable_backs_off_between_retries(monkeypatch):
-    """«Try again later» без паузы бессмыслен: все попытки сгорают за доли секунды."""
+async def test_provider_unavailable_backs_off_with_escalation_and_jitter(monkeypatch):
+    """Пауза при 503 нарастает и включает случайный разброс (jitter)."""
     slept: list[float] = []
 
     async def fake_sleep(delay):
         slept.append(delay)
 
-    monkeypatch.setattr(mod.asyncio, "sleep", fake_sleep)
+    jitter_values = iter([0.0, 1.0])
     fake = FakeAsyncOpenAI(
         [_upstream_unavailable_error(), _upstream_unavailable_error(), _resp("ok")]
     )
-    client = LlmClient(fake, SpyModelCooldown())
+    client = LlmClient(
+        fake,
+        ModelCooldown(overload_threshold=3),
+        sleep=fake_sleep,
+        jitter=lambda: next(jitter_values),
+    )
 
     assert (
         await client.call(
@@ -778,5 +853,40 @@ async def test_provider_unavailable_backs_off_between_retries(monkeypatch):
         )
         == "ok"
     )
-    # пауза нарастает с номером попытки, как и для сетевых ошибок
-    assert slept == [_NETWORK_BACKOFF_S_EXPECTED, _NETWORK_BACKOFF_S_EXPECTED * 2]
+    # 1-й повтор: base=2.0, jitter=0.0 -> 0.75 * 2.0 = 1.5
+    # 2-й повтор: base=4.0, jitter=1.0 -> 1.25 * 4.0 = 5.0
+    assert slept == [1.5, 5.0]
+    assert slept[1] > slept[0]
+
+
+@pytest.mark.asyncio
+async def test_http_200_choice_overload_handled_identically_to_http_503():
+    """Перегрузка в теле HTTP 200 (choice.error 503) повторяет ту же модель с backoff+jitter."""
+    slept: list[float] = []
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    cooldown = ModelCooldown(overload_threshold=3, overload_cooldown_s=60.0)
+    fake = FakeAsyncOpenAI(
+        [
+            _truncated_resp(
+                "partial",
+                choice_error={
+                    "code": 503,
+                    "message": "This model is currently experiencing high demand.",
+                    "metadata": {"error_type": "provider_overloaded"},
+                },
+            ),
+            _resp("ok"),
+        ]
+    )
+    client = LlmClient(fake, cooldown, sleep=fake_sleep, jitter=lambda: 0.5)
+
+    out = await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+    assert out == "ok"
+    assert [item["model"] for item in fake.chat.completions.kwargs_history] == [
+        "google/gemini-3.6-flash",
+        "google/gemini-3.6-flash",
+    ]
+    assert slept == [_NETWORK_BACKOFF_S_EXPECTED]

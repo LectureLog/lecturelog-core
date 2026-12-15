@@ -120,3 +120,44 @@ def test_cap_is_pair_aware():
 
     capped3 = VideoFrameProvider._cap_by_frames(cands, max_frames=3)
     assert [c.ts for c in capped3] == [10.0, 20.0]  # пара целиком, 3-й не влез
+
+
+async def test_classify_budget_error_skips_qc_on_same_route_and_records_diagnostics(tmp_path):
+    from lecturelog.domain.exceptions import LlmCallError
+    from lecturelog.infrastructure.llm.telemetry import (
+        RouterTelemetryRegistry,
+        bind_task_telemetry,
+    )
+
+    class QuotaBrokenLlm:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def call(self, *args, **kwargs):
+            self.calls += 1
+            raise LlmCallError("rate limit", outcome="rate_limit")
+
+    llm = QuotaBrokenLlm()
+    registry = RouterTelemetryRegistry()
+    provider = VideoFrameProvider(
+        video_path=_video(tmp_path),
+        srt_path=_srt(tmp_path),
+        llm=llm,
+        models=["google/gemini-3.5-flash-lite"],
+        classify_models=["google/gemini-3.5-flash-lite"],
+        effort="low",
+        tuning=FramesTuning(),
+    )
+    with bind_task_telemetry("task-provider-skip", registry):
+        items = await provider.get_slides(tmp_path / "out")
+
+    # После отказа classify по rate_limit на том же маршруте QC не вызывается вовсе.
+    assert llm.calls == 1
+    assert len(items) >= 1
+    assert all(i.caption is None for i in items)
+    summary = registry.summary_for("task-provider-skip")
+    assert "frames_qc" in summary.by_stage
+    assert summary.by_stage["frames_qc"].skipped_operations >= 1
+    assert all(
+        reason == "rate_limit" for _wu, reason in summary.by_stage["frames_qc"].skipped_reasons
+    )
