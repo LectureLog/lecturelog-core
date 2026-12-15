@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+
 
 class UsageAccumulator:
     """Накопитель расхода ресурсов по стадиям с двухуровневым расслоением.
@@ -15,6 +17,21 @@ class UsageAccumulator:
         self.usage: dict = {}
         self._source: str = "audio"
         self._slides_origin: str = "none"
+
+    @classmethod
+    def from_existing(cls, existing: dict | None) -> UsageAccumulator:
+        """Восстановить накопитель из ранее сохранённого usage без потери и удвоения."""
+        acc = cls()
+        if not isinstance(existing, dict) or not existing:
+            return acc
+        acc.usage = copy.deepcopy(existing)
+        total = acc.usage.get("total")
+        if isinstance(total, dict):
+            if isinstance(total.get("source"), str):
+                acc._source = total["source"]
+            if isinstance(total.get("slides_origin"), str):
+                acc._slides_origin = total["slides_origin"]
+        return acc
 
     def record_transcribe(self, payload: dict) -> None:
         """Зерно транскрибации: audio_seconds (из ffprobe), provider, model."""

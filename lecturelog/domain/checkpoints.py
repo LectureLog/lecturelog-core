@@ -1,0 +1,479 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from collections.abc import Sequence
+from pathlib import PurePosixPath
+from typing import Any
+
+from pydantic import BaseModel, Field, ValidationError
+
+from lecturelog.domain.durable_inputs import StoredArtifactRef
+from lecturelog.infrastructure.srt import parse_srt_time
+
+logger = logging.getLogger(__name__)
+
+CHECKPOINTS_SCHEMA_VERSION = 1
+TRANSCRIPT_PROCESSING_VERSION = "transcribe_v1"
+TOPICS_PLAN_PROCESSING_VERSION = "plan_v1"
+TOPIC_SUBSPLIT_PROCESSING_VERSION = "subsplit_v1"
+SECTION_PLAN_PROCESSING_VERSION = "section_plan_v1"
+DEFAULT_QUALITY_POLICY_VERSION = "v1"
+
+
+def task_checkpoints_prefix(task_id: str) -> str:
+    """Префикс чекпоинтов текущей задачи, строго изолированный от других задач и results/."""
+    return f"tasks/{task_id}/checkpoints/"
+
+
+def is_valid_checkpoint_key(task_id: str, key: str) -> bool:
+    """Проверить, что ключ объекта лежит внутри tasks/<task_id>/checkpoints/ без traversal."""
+    if not key or "\x00" in key:
+        return False
+    parts = PurePosixPath(key).parts
+    if ".." in parts:
+        return False
+    return key.startswith(task_checkpoints_prefix(task_id))
+
+
+def transcript_checkpoint_key(task_id: str, sha256: str) -> str:
+    return f"{task_checkpoints_prefix(task_id)}transcript/{sha256}.srt"
+
+
+def topics_plan_checkpoint_key(task_id: str, plan_id: str, sha256: str) -> str:
+    return f"{task_checkpoints_prefix(task_id)}plan/{plan_id}/{sha256}.json"
+
+
+def topic_subsplit_checkpoint_key(task_id: str, plan_id: str, topic_index: int, sha256: str) -> str:
+    return f"{task_checkpoints_prefix(task_id)}subsplit/{plan_id}/topic_{topic_index}_{sha256}.json"
+
+
+def section_plan_checkpoint_key(task_id: str, plan_id: str, sha256: str) -> str:
+    return f"{task_checkpoints_prefix(task_id)}section_plan/{plan_id}/{sha256}.json"
+
+
+def _canonical_sha256(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def canonical_models_set(models: Sequence[str]) -> list[str]:
+    """Канонический набор моделей стадии без зависимости от порядка равноценных резервов."""
+    return sorted({model.strip().lower() for model in models if model and model.strip()})
+
+
+def is_model_allowed(recorded_model: str | None, allowed_models: Sequence[str]) -> bool:
+    """Проверить, что фактическая модель чекпоинта по-прежнему разрешена политикой стадии."""
+    if not recorded_model:
+        return True
+    allowed = set(canonical_models_set(allowed_models))
+    if not allowed:
+        return True
+    return recorded_model.strip().lower() in allowed
+
+
+def compute_plan_id(plan_fingerprint: str, topics_data: Sequence[dict[str, Any]]) -> str:
+    """Детерминированный идентификатор версии плана (меняется при смене входа или состава тем)."""
+    digest = _canonical_sha256(
+        {
+            "plan_fingerprint": plan_fingerprint,
+            "topics": [
+                {
+                    "title": str(item["title"]),
+                    "start": str(item["start"]),
+                    "end": str(item["end"]),
+                }
+                for item in topics_data
+            ],
+        }
+    )
+    return f"plan-{digest[:24]}"
+
+
+def compute_transcript_fingerprint(
+    *,
+    media_sha256: str,
+    processing_version: str = TRANSCRIPT_PROCESSING_VERSION,
+    transcribe_settings: dict[str, Any] | None = None,
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+) -> str:
+    return _canonical_sha256(
+        {
+            "kind": "transcript",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "media_sha256": media_sha256,
+            "transcribe_settings": dict(sorted((transcribe_settings or {}).items())),
+        }
+    )
+
+
+def compute_topics_plan_fingerprint(
+    *,
+    srt_sha256: str,
+    cue_count: int,
+    compact_transcript: bool,
+    representation_version: str,
+    prompt_file: str,
+    prompt_sha256: str,
+    effort: str,
+    models: Sequence[str],
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = TOPICS_PLAN_PROCESSING_VERSION,
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+) -> str:
+    return _canonical_sha256(
+        {
+            "kind": "topics_plan",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "quality_policy_version": quality_policy_version,
+            "srt_sha256": srt_sha256,
+            "cue_count": int(cue_count),
+            "compact_transcript": bool(compact_transcript),
+            "representation_version": representation_version,
+            "prompt_file": prompt_file,
+            "prompt_sha256": prompt_sha256,
+            "effort": effort.strip().lower(),
+            "allowed_models": canonical_models_set(models),
+        }
+    )
+
+
+def compute_topic_subsplit_fingerprint(
+    *,
+    plan_id: str,
+    plan_fingerprint: str,
+    topic_index: int,
+    topic_title: str,
+    topic_start: str,
+    topic_end: str,
+    fragment_sha256: str,
+    srt_sha256: str,
+    compact_transcript: bool,
+    representation_version: str,
+    prompt_file: str,
+    prompt_sha256: str,
+    effort: str,
+    models: Sequence[str],
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = TOPIC_SUBSPLIT_PROCESSING_VERSION,
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+) -> str:
+    return _canonical_sha256(
+        {
+            "kind": "topic_subsplit",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "quality_policy_version": quality_policy_version,
+            "plan_id": plan_id,
+            "plan_fingerprint": plan_fingerprint,
+            "topic_index": int(topic_index),
+            "topic": {
+                "title": topic_title,
+                "start": topic_start,
+                "end": topic_end,
+            },
+            "fragment_sha256": fragment_sha256,
+            "srt_sha256": srt_sha256,
+            "compact_transcript": bool(compact_transcript),
+            "representation_version": representation_version,
+            "prompt_file": prompt_file,
+            "prompt_sha256": prompt_sha256,
+            "effort": effort.strip().lower(),
+            "allowed_models": canonical_models_set(models),
+        }
+    )
+
+
+def compute_section_plan_fingerprint(
+    *,
+    plan_id: str,
+    plan_fingerprint: str,
+    srt_sha256: str,
+    cue_count: int,
+    subsplit_deps: Sequence[tuple[int, str, str]],
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = SECTION_PLAN_PROCESSING_VERSION,
+) -> str:
+    return _canonical_sha256(
+        {
+            "kind": "section_plan",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "plan_id": plan_id,
+            "plan_fingerprint": plan_fingerprint,
+            "srt_sha256": srt_sha256,
+            "cue_count": int(cue_count),
+            "subsplits": [
+                {
+                    "topic_index": int(idx),
+                    "fingerprint": fp,
+                    "artifact_sha256": sha,
+                }
+                for idx, fp, sha in sorted(subsplit_deps, key=lambda item: item[0])
+            ],
+        }
+    )
+
+
+def _validate_time_item(item: Any, *, require_end: bool, label: str) -> dict[str, str]:
+    if not isinstance(item, dict):
+        raise ValueError(f"{label}: элемент должен быть словарём")
+    title = item.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError(f"{label}: отсутствует непустой title")
+    raw_start = item.get("start")
+    if not isinstance(raw_start, str) or not raw_start.strip():
+        raise ValueError(f"{label}: отсутствует start")
+    try:
+        start_s = parse_srt_time(raw_start)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{label}: некорректный start={raw_start!r}") from exc
+    if start_s < 0:
+        raise ValueError(f"{label}: отрицательный start={raw_start!r}")
+
+    raw_end = item.get("end")
+    result: dict[str, str] = {"title": title.strip(), "start": raw_start.strip()}
+    if raw_end in (None, ""):
+        if require_end:
+            raise ValueError(f"{label}: отсутствует end")
+        return result
+    if not isinstance(raw_end, str):
+        raise ValueError(f"{label}: некорректный тип end")
+    try:
+        end_s = parse_srt_time(raw_end)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{label}: некорректный end={raw_end!r}") from exc
+    if end_s <= start_s:
+        raise ValueError(f"{label}: end ({raw_end}) <= start ({raw_start})")
+    result["end"] = raw_end.strip()
+    return result
+
+
+def validate_topics_data(topics_data: Any) -> list[dict[str, str]]:
+    """Проверить полноту и корректность списка тем перед сохранением или загрузкой."""
+    if not isinstance(topics_data, list) or not topics_data:
+        raise ValueError("topics_plan должен быть непустым списком тем")
+    return [
+        _validate_time_item(item, require_end=True, label=f"topic[{idx}]")
+        for idx, item in enumerate(topics_data)
+    ]
+
+
+def validate_topic_sections(sections_data: Any) -> list[dict[str, str]]:
+    """Проверить полноту и корректность разбиения одной темы на разделы."""
+    if not isinstance(sections_data, list) or not sections_data:
+        raise ValueError("topic_subsplit должен быть непустым списком разделов")
+    return [
+        _validate_time_item(item, require_end=True, label=f"section[{idx}]")
+        for idx, item in enumerate(sections_data)
+    ]
+
+
+def validate_plan_boundaries(
+    topics_sections: Sequence[Sequence[dict[str, Any]]],
+    cue_ranges: Sequence[tuple[int, int]] | None,
+    cue_count: int,
+) -> list[list[dict[str, str]]]:
+    """Проверить инвариант границ: каждая исходная реплика 1..N покрыта ровно раз, пустых нет."""
+    if not isinstance(topics_sections, Sequence) or isinstance(topics_sections, (str, bytes)):
+        raise ValueError("topics_sections должен быть последовательностью списков разделов")
+
+    validated_topics: list[list[dict[str, str]]] = []
+    flat_count = 0
+    for topic_idx, sections in enumerate(topics_sections):
+        if not isinstance(sections, Sequence) or isinstance(sections, (str, bytes)):
+            raise ValueError(f"topics_sections[{topic_idx}] должен быть списком")
+        validated_sections = [
+            _validate_time_item(
+                section, require_end=True, label=f"topic[{topic_idx}].section[{sec_idx}]"
+            )
+            for sec_idx, section in enumerate(sections)
+        ]
+        validated_topics.append(validated_sections)
+        flat_count += len(validated_sections)
+
+    if flat_count == 0:
+        raise ValueError("план не содержит ни одного раздела")
+
+    if cue_count > 0:
+        if cue_ranges is None:
+            raise ValueError("отсутствуют cue_ranges при непустом транскрипте")
+        if len(cue_ranges) != flat_count:
+            raise ValueError(
+                f"число cue_ranges ({len(cue_ranges)}) не совпадает "
+                f"с числом разделов ({flat_count})"
+            )
+        expected_start = 1
+        for sec_idx, pair in enumerate(cue_ranges):
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(f"некорректный cue_range[{sec_idx}]")
+            first, last = int(pair[0]), int(pair[1])
+            if first > last:
+                raise ValueError(f"пустой раздел в cue_range[{sec_idx}]: ({first}, {last})")
+            if first != expected_start:
+                raise ValueError(
+                    f"нарушено покрытие реплик в cue_range[{sec_idx}]: "
+                    f"ожидалась реплика {expected_start}, получена {first}"
+                )
+            if last > cue_count:
+                raise ValueError(
+                    f"cue_range[{sec_idx}] выходит за число реплик ({last} > {cue_count})"
+                )
+            expected_start = last + 1
+        if expected_start != cue_count + 1:
+            raise ValueError(
+                f"не все реплики покрыты: завершено на {expected_start - 1} из {cue_count}"
+            )
+    return validated_topics
+
+
+class TranscriptCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = TRANSCRIPT_PROCESSING_VERSION
+    fingerprint: str
+    srt_sha256: str
+    cue_count: int
+    transcribe_provider: str | None = None
+    transcribe_model: str | None = None
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class TopicsPlanCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = TOPICS_PLAN_PROCESSING_VERSION
+    plan_id: str
+    fingerprint: str
+    srt_sha256: str
+    topic_count: int
+    model: str | None = None
+    effort: str | None = None
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class TopicSubsplitCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = TOPIC_SUBSPLIT_PROCESSING_VERSION
+    plan_id: str
+    topic_index: int
+    fingerprint: str
+    srt_sha256: str
+    section_count: int
+    model: str | None = None
+    effort: str | None = None
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION
+    fallback_used: bool = False
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class SectionPlanCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = SECTION_PLAN_PROCESSING_VERSION
+    plan_id: str
+    fingerprint: str
+    srt_sha256: str
+    topic_count: int
+    section_count: int
+    cue_count: int
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class TaskCheckpoints(BaseModel):
+    """Версионированный реестр чекпоинтов текущей задачи в БД (без содержимого лекции)."""
+
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    transcript: TranscriptCheckpointRef | None = None
+    topics_plan: TopicsPlanCheckpointRef | None = None
+    topic_subsplits: dict[str, TopicSubsplitCheckpointRef] = Field(default_factory=dict)
+    section_plan: SectionPlanCheckpointRef | None = None
+
+    def diagnostic_dict(self) -> dict[str, object]:
+        """Безопасная сводка для диагностики и логов: с моделью и effort, без хешей и ключей."""
+        return {
+            "schema_version": self.schema_version,
+            "transcript": (
+                {
+                    "present": True,
+                    "processing_version": self.transcript.processing_version,
+                    "cue_count": self.transcript.cue_count,
+                    "transcribe_provider": self.transcript.transcribe_provider,
+                    "transcribe_model": self.transcript.transcribe_model,
+                }
+                if self.transcript is not None
+                else {"present": False}
+            ),
+            "topics_plan": (
+                {
+                    "present": True,
+                    "plan_id": self.topics_plan.plan_id,
+                    "processing_version": self.topics_plan.processing_version,
+                    "topic_count": self.topics_plan.topic_count,
+                    "model": self.topics_plan.model,
+                    "effort": self.topics_plan.effort,
+                    "quality_policy_version": self.topics_plan.quality_policy_version,
+                }
+                if self.topics_plan is not None
+                else {"present": False}
+            ),
+            "topic_subsplits": {
+                key: {
+                    "plan_id": item.plan_id,
+                    "processing_version": item.processing_version,
+                    "section_count": item.section_count,
+                    "model": item.model,
+                    "effort": item.effort,
+                    "quality_policy_version": item.quality_policy_version,
+                    "fallback_used": item.fallback_used,
+                }
+                for key, item in sorted(
+                    self.topic_subsplits.items(),
+                    key=lambda pair: int(pair[0]) if pair[0].isdigit() else pair[0],
+                )
+            },
+            "section_plan": (
+                {
+                    "present": True,
+                    "plan_id": self.section_plan.plan_id,
+                    "processing_version": self.section_plan.processing_version,
+                    "topic_count": self.section_plan.topic_count,
+                    "section_count": self.section_plan.section_count,
+                    "cue_count": self.section_plan.cue_count,
+                }
+                if self.section_plan is not None
+                else {"present": False}
+            ),
+        }
+
+
+def parse_task_checkpoints(raw: dict | None) -> TaskCheckpoints:
+    """Разобрать состояние чекпоинтов задачи; повреждённые метаданные безопасно сбрасываются."""
+    if raw is None:
+        return TaskCheckpoints()
+    try:
+        parsed = TaskCheckpoints.model_validate(raw)
+    except ValidationError as exc:
+        logger.warning("Некорректная структура checkpoints в БД, пересобираем: %s", exc)
+        return TaskCheckpoints()
+    if parsed.schema_version != CHECKPOINTS_SCHEMA_VERSION:
+        logger.warning(
+            "Неподдерживаемая schema_version checkpoints (%s), пересобираем",
+            parsed.schema_version,
+        )
+        return TaskCheckpoints()
+    return parsed

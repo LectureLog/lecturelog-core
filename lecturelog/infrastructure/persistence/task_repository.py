@@ -78,6 +78,7 @@ class PostgresTaskRepository(TaskRepository):
                     result_path=fresh.result_path,
                     usage=fresh.usage,
                     input_manifest=fresh.input_manifest,
+                    checkpoints=fresh.checkpoints,
                     created_at=fresh.created_at,
                     updated_at=fresh.updated_at,
                 )
@@ -263,6 +264,7 @@ class PostgresTaskRepository(TaskRepository):
             "result_path": task.result_path,
             "usage": task.usage,
             "input_manifest": task.input_manifest,
+            "checkpoints": task.checkpoints,
             "updated_at": current,
         }
         if is_terminal:

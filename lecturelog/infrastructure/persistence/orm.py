@@ -38,6 +38,8 @@ class TaskRow(Base):
     usage: Mapped[dict] = mapped_column(JSON, default=dict)
     # Версионированный манифест долговечных входов (nullable для совместимости со старыми строками).
     input_manifest: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    # Версионированный реестр чекпоинтов транскрипта и плана (добавочная миграция 0008).
+    checkpoints: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # Поля исключительного владения и жизненного цикла задачи (добавочная миграция 0007).
     owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     lease_token: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
@@ -119,6 +121,7 @@ def task_to_row(task: Task) -> TaskRow:
         result_path=task.result_path,
         usage=task.usage,
         input_manifest=task.input_manifest,
+        checkpoints=task.checkpoints,
         owner_id=task.owner_id,
         lease_token=task.lease_token,
         lease_expires_at=_as_utc(task.lease_expires_at),
@@ -143,6 +146,7 @@ def row_to_task(row: TaskRow) -> Task:
         result_path=row.result_path,
         usage=row.usage or {},
         input_manifest=row.input_manifest,
+        checkpoints=row.checkpoints,
         owner_id=row.owner_id,
         lease_token=row.lease_token or 0,
         lease_expires_at=_as_utc(row.lease_expires_at),

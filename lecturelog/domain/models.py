@@ -57,6 +57,8 @@ class Task(BaseModel):
     usage: dict = Field(default_factory=dict)
     # Версионированный манифест долговечных входов задачи (None для прежних задач).
     input_manifest: dict | None = None
+    # Версионированный реестр чекпоинтов промежуточных результатов текущей задачи.
+    checkpoints: dict | None = None
     # Механизм исключительного владения (lease + fencing token + общий бюджет жизни).
     owner_id: str | None = None
     lease_token: int = 0
