@@ -2475,7 +2475,6 @@ def build_comparison_report(state: ExperimentState) -> ComparisonReport:
     """Построить сводный отчёт сравнения по состоянию серии `ExperimentState`."""
     measurement_kind = _measurement_kind_for(state.execution_mode)
     is_live = measurement_kind == "measured"
-    verification_passed = state.series_status == "completed" and is_live
 
     grouped: dict[tuple[CacheMode, str], list[ExperimentRunRecord]] = {}
     for run in state.runs:
@@ -2663,6 +2662,12 @@ def build_comparison_report(state: ExperimentState) -> ComparisonReport:
             )
 
     comparable_count = sum(1 for p in pairs if p.is_comparable)
+    verification_passed = (
+        state.series_status == "completed"
+        and is_live
+        and not any(s.degraded_runs > 0 for s in summaries)
+        and all(p.is_comparable for p in pairs)
+    )
     return ComparisonReport(
         experiment_id=state.experiment_id,
         stage=state.stage,

@@ -956,3 +956,219 @@ async def test_paired_render_length_limit_splits_immediately_and_transient_503_r
     assert calls_4 == ["plan", "pair_503", "pair_ok"]
     assert res_4.topics[0].sections[0].content == "Конспект первого раздела после ретрая пары."
     assert res_4.topics[0].sections[1].content == "Конспект второго раздела после ретрая пары."
+
+
+@pytest.mark.asyncio
+async def test_paired_render_falls_back_across_models_on_rpd_zero_limit_and_byok_401(
+    tmp_path: Path,
+) -> None:
+    srt_path = tmp_path / "lecture_fallback.srt"
+    srt_path.write_text(_build_synthetic_srt(2), encoding="utf-8")
+
+    plan_json = json.dumps(
+        [
+            {
+                "title": "Тема",
+                "sections": [
+                    {"title": "Первый", "start_cue": 1},
+                    {"title": "Второй", "start_cue": 2},
+                ],
+            }
+        ],
+        ensure_ascii=False,
+    )
+    pair_ok_json = json.dumps(
+        {
+            "sections": [
+                {
+                    "section_id": "sec_0",
+                    "markdown": "Конспект первого раздела на резервной модели.",
+                },
+                {
+                    "section_id": "sec_1",
+                    "markdown": "Конспект второго раздела на резервной модели.",
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+
+    model_a = "google/gemini-3.6-flash"
+    model_b = "google/gemini-3.8-flash"
+
+    # ── Кейс 1: model_A отдаёт 429 rpd_zero_limit (limit: 0) -> пара рендерится на model_B
+    calls_zero: list[str] = []
+
+    def handler_zero(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        prompt = str(body["messages"][0]["content"])
+        if "start_cue" in prompt:
+            calls_zero.append(f"plan:{model}")
+            return _chat_ok(plan_json, model=model)
+        if _is_paired_render_request(body):
+            if model == model_a:
+                calls_zero.append(f"pair_zero:{model}")
+                return httpx.Response(
+                    429,
+                    json={
+                        "error": {
+                            "code": 429,
+                            "message": "Provider returned error",
+                            "metadata": {
+                                "provider_name": "Google AI Studio",
+                                "raw": json.dumps(
+                                    {
+                                        "error": {
+                                            "code": 429,
+                                            "status": "RESOURCE_EXHAUSTED",
+                                            "message": (
+                                                "Quota exceeded for metric: "
+                                                "generativelanguage.googleapis.com/"
+                                                "generate_content_free_tier_requests, limit: 0"
+                                            ),
+                                            "details": [
+                                                {
+                                                    "@type": (
+                                                        "type.googleapis.com/"
+                                                        "google.rpc.QuotaFailure"
+                                                    ),
+                                                    "violations": [
+                                                        {
+                                                            "quotaId": (
+                                                                "GenerateRequestsPerDay"
+                                                                "PerProjectPerModel-FreeTier"
+                                                            ),
+                                                            "quotaMetric": (
+                                                                "generativelanguage.googleapis.com/"
+                                                                "generate_content_free_tier_requests"
+                                                            ),
+                                                            "quotaValue": "0",
+                                                        }
+                                                    ],
+                                                }
+                                            ],
+                                        }
+                                    }
+                                ),
+                            },
+                        }
+                    },
+                )
+            calls_zero.append(f"pair_ok:{model}")
+            return _chat_ok(pair_ok_json, model=model)
+        calls_zero.append(f"unexpected_single:{model}")
+        return _chat_ok("Не должен вызываться.", model=model)
+
+    s_zero = GeminiStructurizer(
+        gemini_client=_make_llm(handler_zero, RouterTelemetryRegistry(), max_attempts_required=3),
+        split_models=[model_b],
+        subsplit_models=[model_b],
+        render_models=[model_a, model_b],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=Path("prompts"),
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        unified_plan=True,
+        paired_render=True,
+    )
+    res_zero = await s_zero.structurize(srt_path, tmp_path / "out_zero")
+    assert calls_zero == [f"plan:{model_b}", f"pair_zero:{model_a}", f"pair_ok:{model_b}"]
+    assert res_zero.topics[0].sections[0].content == "Конспект первого раздела на резервной модели."
+    assert res_zero.topics[0].sections[1].content == "Конспект второго раздела на резервной модели."
+
+    # ── Кейс 2: model_A отдаёт Google BYOK 401 -> пара рендерится на model_B
+    calls_byok: list[str] = []
+
+    def handler_byok(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        prompt = str(body["messages"][0]["content"])
+        if "start_cue" in prompt:
+            calls_byok.append(f"plan:{model}")
+            return _chat_ok(plan_json, model=model)
+        if _is_paired_render_request(body):
+            if model == model_a:
+                calls_byok.append(f"pair_401:{model}")
+                return httpx.Response(
+                    401,
+                    json={
+                        "error": {
+                            "code": 401,
+                            "message": "Provider returned error",
+                            "metadata": {
+                                "provider_name": "Google AI Studio",
+                                "is_byok": True,
+                                "raw": "API key not valid",
+                            },
+                        }
+                    },
+                )
+            calls_byok.append(f"pair_ok:{model}")
+            return _chat_ok(pair_ok_json, model=model)
+        calls_byok.append(f"unexpected_single:{model}")
+        return _chat_ok("Не должен вызываться.", model=model)
+
+    s_byok = GeminiStructurizer(
+        gemini_client=_make_llm(handler_byok, RouterTelemetryRegistry(), max_attempts_required=3),
+        split_models=[model_b],
+        subsplit_models=[model_b],
+        render_models=[model_a, model_b],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=Path("prompts"),
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        unified_plan=True,
+        paired_render=True,
+    )
+    res_byok = await s_byok.structurize(srt_path, tmp_path / "out_byok")
+    assert calls_byok == [f"plan:{model_b}", f"pair_401:{model_a}", f"pair_ok:{model_b}"]
+    assert res_byok.topics[0].sections[0].content == "Конспект первого раздела на резервной модели."
+    assert res_byok.topics[0].sections[1].content == "Конспект второго раздела на резервной модели."
+
+    # ── Кейс 3: stop_on_outcomes при finish_reason=length на цепочке [model_A, model_B]
+    # не тратит 2-ю попытку пары на model_B, а сразу дробит пару в 2 одиночных рендера.
+    calls_split: list[str] = []
+
+    def handler_split(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        prompt = str(body["messages"][0]["content"])
+        if "start_cue" in prompt:
+            calls_split.append(f"plan:{model}")
+            return _chat_ok(plan_json, model=model)
+        if _is_paired_render_request(body):
+            calls_split.append(f"pair_length:{model}")
+            return _chat_length_truncated(model=model)
+        calls_split.append(f"single:{model}")
+        return _chat_ok("Одиночный конспект после мгновенного дробления.", model=model)
+
+    s_split = GeminiStructurizer(
+        gemini_client=_make_llm(handler_split, RouterTelemetryRegistry(), max_attempts_required=3),
+        split_models=[model_a],
+        subsplit_models=[model_a],
+        render_models=[model_a, model_b],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=Path("prompts"),
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        unified_plan=True,
+        paired_render=True,
+    )
+    res_split = await s_split.structurize(srt_path, tmp_path / "out_split")
+    assert calls_split == [
+        f"plan:{model_a}",
+        f"pair_length:{model_a}",
+        f"single:{model_a}",
+        f"single:{model_a}",
+    ]
+    assert all(
+        s.content == "Одиночный конспект после мгновенного дробления."
+        for s in res_split.topics[0].sections
+    )

@@ -16,7 +16,7 @@ import json
 import logging
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -549,6 +549,7 @@ class LlmClient:
         deadline_s: float | None = None,
         stage: str | None = None,
         work_unit: str | None = None,
+        stop_on_outcomes: Collection[str] = (),
     ) -> str:
         outer_op = current_operation()
         if outer_op is not None:
@@ -579,6 +580,7 @@ class LlmClient:
                 retries=retries,
                 optional=optional,
                 deadline_s=deadline_s,
+                stop_on_outcomes=stop_on_outcomes,
             )
 
     async def _call_with_operation(
@@ -598,7 +600,9 @@ class LlmClient:
         retries: int | None,
         optional: bool | None,
         deadline_s: float | None,
+        stop_on_outcomes: Collection[str] = (),
     ) -> str:
+        stop_outcomes = frozenset(stop_on_outcomes)
         # Защитная проверка на границе клиента: ни одна Hydrogen/неразрешённая
         # модель не должна уйти в HTTP-запрос, даже если список собрали в обход Settings.
         safe_models = sanitize_stage_models(models, stage="LlmClient.call")
@@ -1686,6 +1690,8 @@ class LlmClient:
             if should_break:
                 break
             if should_retry:
+                if stop_outcomes and last_outcome in stop_outcomes:
+                    break
                 if pending_backoff_wait is not None:
                     await self._wait(pending_backoff_wait)
                 continue

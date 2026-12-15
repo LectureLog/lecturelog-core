@@ -431,3 +431,154 @@ async def test_inmemory_fairness_handoff_yields_to_competing_holder() -> None:
     )
     assert d_b_grant.granted and d_b_grant.permit is not None
     await store.release_permit(d_b_grant.permit.permit_id, holder_id="proc-B", outcome="ok")
+
+
+@pytest.mark.asyncio
+async def test_sql_quota_store_wake_listener_closes_conn_on_add_listener_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import sys
+    import types
+
+    from sqlalchemy.engine import make_url
+
+    from lecturelog.infrastructure.llm.quota_store import PostgresQuotaStore
+
+    class _FakeConn:
+        def __init__(self, exc_to_raise: BaseException) -> None:
+            self._exc = exc_to_raise
+            self.closed = False
+            self.removed: list[tuple[str, object]] = []
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def add_listener(self, channel: str, cb: object) -> None:
+            raise self._exc
+
+        async def remove_listener(self, channel: str, cb: object) -> None:
+            self.removed.append((channel, cb))
+
+        async def close(self) -> None:
+            self.closed = True
+
+    def _make_pg_store() -> PostgresQuotaStore:
+        store = PostgresQuotaStore(session_factory=object())
+        store._is_pg = True
+        store._bind_url = make_url("postgresql+asyncpg://user:pass@localhost:5432/lecturelog")
+        return store
+
+    # 1) Обычная ошибка в add_listener -> conn закрыт, ensure_wake_listener возвращает False.
+    conn_err = _FakeConn(RuntimeError("add_listener boom"))
+
+    async def _connect_err(_dsn: str) -> _FakeConn:
+        return conn_err
+
+    fake_asyncpg = types.SimpleNamespace(connect=_connect_err)
+    monkeypatch.setitem(sys.modules, "asyncpg", fake_asyncpg)
+
+    store1 = _make_pg_store()
+    ok1 = await store1.ensure_wake_listener(lambda: None)
+    assert ok1 is False
+    assert conn_err.closed is True
+    assert store1.is_wake_listener_active() is False
+
+    # 2) CancelledError (BaseException) в add_listener -> conn закрыт и отмена пробрасывается.
+    conn_cancel = _FakeConn(asyncio.CancelledError())
+
+    async def _connect_cancel(_dsn: str) -> _FakeConn:
+        return conn_cancel
+
+    monkeypatch.setitem(sys.modules, "asyncpg", types.SimpleNamespace(connect=_connect_cancel))
+    store2 = _make_pg_store()
+    with pytest.raises(asyncio.CancelledError):
+        await store2.ensure_wake_listener(lambda: None)
+    assert conn_cancel.closed is True
+    assert store2.is_wake_listener_active() is False
+
+
+@pytest.mark.asyncio
+async def test_sql_quota_store_wake_listener_race_with_aclose_and_remove_closes_conn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import sys
+    import types
+
+    from sqlalchemy.engine import make_url
+
+    from lecturelog.infrastructure.llm.quota_store import PostgresQuotaStore
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.closed = False
+            self.add_calls = 0
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def add_listener(self, channel: str, cb: object) -> None:
+            self.add_calls += 1
+
+        async def remove_listener(self, channel: str, cb: object) -> None:
+            return None
+
+        async def close(self) -> None:
+            self.closed = True
+
+    def _make_pg_store() -> PostgresQuotaStore:
+        store = PostgresQuotaStore(session_factory=object())
+        store._is_pg = True
+        store._bind_url = make_url("postgresql+asyncpg://user:pass@localhost:5432/lecturelog")
+        return store
+
+    # Гонка 1: aclose() вызывается пока идёт asyncpg.connect(dsn) -> новое conn закрыто.
+    connect_started = asyncio.Event()
+    release_connect = asyncio.Event()
+    conn_race1 = _FakeConn()
+
+    async def _slow_connect_1(_dsn: str) -> _FakeConn:
+        connect_started.set()
+        await release_connect.wait()
+        return conn_race1
+
+    monkeypatch.setitem(sys.modules, "asyncpg", types.SimpleNamespace(connect=_slow_connect_1))
+    store1 = _make_pg_store()
+    cb1 = lambda: None  # noqa: E731
+    ensure_task1 = asyncio.create_task(store1.ensure_wake_listener(cb1))
+    await connect_started.wait()
+    close_task1 = asyncio.create_task(store1.aclose())
+    await asyncio.sleep(0)
+    release_connect.set()
+    ok1 = await ensure_task1
+    await close_task1
+    assert ok1 is False
+    assert conn_race1.closed is True
+    assert conn_race1.add_calls == 0
+    assert store1.is_wake_listener_active() is False
+
+    # Гонка 2: remove_wake_listener(cb) вызывается пока идёт asyncpg.connect(dsn).
+    connect_started2 = asyncio.Event()
+    release_connect2 = asyncio.Event()
+    conn_race2 = _FakeConn()
+
+    async def _slow_connect_2(_dsn: str) -> _FakeConn:
+        connect_started2.set()
+        await release_connect2.wait()
+        return conn_race2
+
+    monkeypatch.setitem(sys.modules, "asyncpg", types.SimpleNamespace(connect=_slow_connect_2))
+    store2 = _make_pg_store()
+    cb2 = lambda: None  # noqa: E731
+    ensure_task2 = asyncio.create_task(store2.ensure_wake_listener(cb2))
+    await connect_started2.wait()
+    remove_task2 = asyncio.create_task(store2.remove_wake_listener(cb2))
+    await asyncio.sleep(0)
+    release_connect2.set()
+    ok2 = await ensure_task2
+    await remove_task2
+    assert ok2 is False
+    assert conn_race2.closed is True
+    assert conn_race2.add_calls == 0
+    assert store2.is_wake_listener_active() is False

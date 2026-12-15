@@ -1852,3 +1852,111 @@ async def test_er11_manifest_loader_roles_natural_slide_order_missing_srt_and_ho
     assert st_skip.runs[0].status == "skipped"
     assert st_skip.runs[0].metrics.router_http_attempts == 0
     assert st_skip.runs[0].skip_reasons
+
+
+def test_build_comparison_report_verification_passed_requires_clean_comparable_live_runs() -> None:
+    from lecturelog.benchmarks.experiment_runner import (
+        ExperimentRunRecord,
+        ExperimentState,
+        RunMetrics,
+    )
+
+    def _make_run(
+        *,
+        experiment_id: str,
+        variant_name: str,
+        role: str,
+        skipped_operations: int = 0,
+        model_fallback_events: list[str] | None = None,
+    ) -> ExperimentRunRecord:
+        return ExperimentRunRecord(
+            run_id=f"{experiment_id}-{variant_name}",
+            experiment_id=experiment_id,
+            lecture_id="dev-01",
+            split="development",
+            modality="audio_only",
+            stage="full",
+            execution_mode="live",
+            cache_mode="cold",
+            cache_namespace="ns-test",
+            git_revision="deadbeef",
+            variant_name=variant_name,
+            role=role,  # type: ignore[arg-type]
+            status="completed",
+            measurement_kind="measured",
+            started_at="2026-12-15T00:00:00Z",
+            finished_at="2026-12-15T00:01:00Z",
+            metrics=RunMetrics(
+                router_http_attempts=3,
+                responses_with_usage=3,
+                accepted_results=3,
+                prompt_tokens=1000,
+                output_tokens=300,
+                generation_duration_ms=500.0,
+                wall_duration_ms=550.0,
+                skipped_operations=skipped_operations,
+            ),
+            skip_reasons=["optional_skipped"] if skipped_operations > 0 else [],
+            model_fallback_events=list(model_fallback_events or []),
+        )
+
+    # 1) Чистая live-серия с сопоставимыми парами и без деградации -> verification_passed=True.
+    clean_state = ExperimentState(
+        experiment_id="exp-live-clean",
+        stage="full",
+        execution_mode="live",
+        cache_mode="cold",
+        series_status="completed",
+        runs=[
+            _make_run(experiment_id="exp-live-clean", variant_name="ctrl", role="control"),
+            _make_run(experiment_id="exp-live-clean", variant_name="exp", role="experiment"),
+        ],
+    )
+    clean_report = build_comparison_report(clean_state)
+    assert clean_report.is_live_measured is True
+    assert clean_report.comparable_pairs_count == 1
+    assert clean_report.verification_passed is True
+
+    # 2) Live-серия с degraded_runs > 0 (skipped_operations > 0) -> verification_passed=False.
+    degraded_state = ExperimentState(
+        experiment_id="exp-live-degraded",
+        stage="full",
+        execution_mode="live",
+        cache_mode="cold",
+        series_status="completed",
+        runs=[
+            _make_run(experiment_id="exp-live-degraded", variant_name="ctrl", role="control"),
+            _make_run(
+                experiment_id="exp-live-degraded",
+                variant_name="exp",
+                role="experiment",
+                skipped_operations=1,
+            ),
+        ],
+    )
+    degraded_report = build_comparison_report(degraded_state)
+    assert any(s.degraded_runs > 0 for s in degraded_report.variant_summaries)
+    assert degraded_report.pairs[0].is_comparable is False
+    assert degraded_report.verification_passed is False
+
+    # 3) Live-серия с is_comparable == False из-за fallback модели (без degraded_runs) -> False.
+    fallback_state = ExperimentState(
+        experiment_id="exp-live-fallback",
+        stage="full",
+        execution_mode="live",
+        cache_mode="cold",
+        series_status="completed",
+        runs=[
+            _make_run(experiment_id="exp-live-fallback", variant_name="ctrl", role="control"),
+            _make_run(
+                experiment_id="exp-live-fallback",
+                variant_name="exp",
+                role="experiment",
+                model_fallback_events=["google/gemini-3.6-flash->google/gemini-3.8-flash"],
+            ),
+        ],
+    )
+    fallback_report = build_comparison_report(fallback_state)
+    assert not any(s.degraded_runs > 0 for s in fallback_report.variant_summaries)
+    assert fallback_report.pairs[0].is_comparable is False
+    assert fallback_report.verification_passed is False

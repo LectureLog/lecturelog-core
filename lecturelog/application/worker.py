@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import socket
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,7 @@ from lecturelog.domain.models import Task, TaskLease
 from lecturelog.domain.ports import SlideProvider, Storage, TaskRepository, WebhookNotifier
 from lecturelog.infrastructure.export.structure import (
     is_valid_task_result_prefix,
+    structure_result_key,
     task_results_prefix,
 )
 
@@ -309,6 +311,44 @@ class WorkDirSweeper:
                     if not exported_keys:
                         continue
                     attempts_base = f"results/{task_id}/attempts/"
+                    if task.result_path.startswith(attempts_base):
+                        canonical_key = structure_result_key(task_id)
+                        attempt_structure_key = structure_result_key(
+                            task_id, result_prefix=task.result_path
+                        )
+                        if (
+                            canonical_key not in keys_by_task[task_id]
+                            and attempt_structure_key in exported_keys
+                        ):
+                            try:
+                                with tempfile.TemporaryDirectory(
+                                    prefix=f"ll-canonical-{task_id[:8]}-"
+                                ) as tmp_dir:
+                                    tmp_structure = Path(tmp_dir) / "structure.json"
+                                    await self._storage.download_file(
+                                        attempt_structure_key, tmp_structure
+                                    )
+                                    await self._storage.upload_file(tmp_structure, canonical_key)
+                                with contextlib.suppress(Exception):
+                                    if await self._repo.get(task_id) is None:
+                                        await self._storage.delete_prefix(
+                                            task_results_prefix(task_id)
+                                        )
+                                        continue
+                                logger.info(
+                                    "Sweeper: восстановлен канонический %s из %s для task=%s",
+                                    canonical_key,
+                                    attempt_structure_key,
+                                    task_id,
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Sweeper: не удалось восстановить канонический %s "
+                                    "для task=%s: %s",
+                                    canonical_key,
+                                    task_id,
+                                    exc,
+                                )
                     orphan_prefixes: set[str] = set()
                     for key in keys_by_task[task_id]:
                         if not key.startswith(attempts_base):

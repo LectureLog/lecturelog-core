@@ -3299,80 +3299,48 @@ class GeminiStructurizer(Structurizer):
                             attempts_used=pair_prior,
                             indeterminate=True,
                         )
-                _terminal_pair_call_outcomes = frozenset(
-                    {
-                        "quota_blocked",
-                        "rpd_zero_limit",
-                        "auth_error",
-                        "tpm_oversized",
-                        "deadline_expired",
-                        "all_models_blocked",
-                        "unknown_probes_exhausted",
-                        "budget_exhausted",
-                        "cancelled",
-                    }
-                )
                 try:
-                    # Ограничиваем каждый вызов пары +1 попыткой, чтобы обрыв длины
-                    # (finish_reason=length / truncated_response / recitation / empty_content)
-                    # немедленно переводил пару в одиночные запросы до исчерпания retry-бюджета,
-                    # не отменяя при этом повторы пары на транзиентных 503/429.
-                    while True:
-                        attempts_before = op.attempts_used
-                        step_cap = attempts_before + 1
-                        op.max_attempts = step_cap
-                        try:
-                            raw_response = await self._gemini.call(
-                                prompt=pair_prompt,
-                                models=primary_models,
-                                response_schema=PAIRED_RENDER_RESPONSE_SCHEMA,
-                                response_schema_name="paired_section_render",
-                                on_usage=effective_on_usage,
-                                effort=primary_effort,
-                                retries=step_cap,
+                    # Передаём stop_on_outcomes внутрь одного LlmClient.call(), чтобы
+                    # обрыв длины/recitation/пустой ответ сразу уводил пару в одиночный
+                    # рендер до исчерпания retry-бюджета, а перебор резервных моделей
+                    # (rpd_zero_limit, BYOK 401) и backoff на 503 работали штатно.
+                    raw_response = await self._gemini.call(
+                        prompt=pair_prompt,
+                        models=primary_models,
+                        response_schema=PAIRED_RENDER_RESPONSE_SCHEMA,
+                        response_schema_name="paired_section_render",
+                        on_usage=effective_on_usage,
+                        effort=primary_effort,
+                        stop_on_outcomes=_splittable_call_outcomes,
+                    )
+                except LlmCallError as exc:
+                    actual_attempts = max(op.attempts_used, exc.attempts_used)
+                    op.attempts_used = actual_attempts
+                    if (
+                        exc.outcome in _splittable_call_outcomes
+                        and actual_attempts < max_attempts_budget
+                    ):
+                        op.reject(exc.outcome or "pair_truncated")
+                        split_after_call_error = max(actual_attempts, pair_prior + 1)
+                    else:
+                        if exc.indeterminate and checkpoints is not None:
+                            delta = max(1, actual_attempts - pair_prior)
+                            err_model = (
+                                captured_model
+                                or op.current_model
+                                or (primary_models[0] if primary_models else None)
                             )
-                            break
-                        except LlmCallError as exc:
-                            actual_attempts = max(op.attempts_used, exc.attempts_used)
-                            op.attempts_used = actual_attempts
-                            if (
-                                exc.outcome in _splittable_call_outcomes
-                                and actual_attempts < max_attempts_budget
-                            ):
-                                op.reject(exc.outcome or "pair_truncated")
-                                split_after_call_error = max(actual_attempts, pair_prior + 1)
-                                break
-                            remaining_s = op.remaining_seconds()
-                            can_retry_pair = (
-                                exc.outcome not in _splittable_call_outcomes
-                                and exc.outcome not in _terminal_pair_call_outcomes
-                                and not exc.rpd_deferrable
-                                and actual_attempts > attempts_before
-                                and actual_attempts < max_attempts_budget
-                                and (remaining_s is None or remaining_s > 0)
-                            )
-                            if can_retry_pair:
-                                continue
-                            if exc.indeterminate and checkpoints is not None:
-                                delta = max(1, actual_attempts - pair_prior)
-                                err_model = (
-                                    captured_model
-                                    or op.current_model
-                                    or (primary_models[0] if primary_models else None)
-                                )
-                                for gidx_err in (gidx_a, gidx_b):
-                                    with contextlib.suppress(Exception):
-                                        await checkpoints.record_indeterminate_unit(
-                                            stage="render",
-                                            work_unit=f"section:{gidx_err}",
-                                            reason=exc.outcome or "llm_indeterminate",
-                                            attempts_delta=delta,
-                                            model=err_model,
-                                            effort=op.effort or primary_effort,
-                                        )
-                            raise
-                finally:
-                    op.max_attempts = max_attempts_budget
+                            for gidx_err in (gidx_a, gidx_b):
+                                with contextlib.suppress(Exception):
+                                    await checkpoints.record_indeterminate_unit(
+                                        stage="render",
+                                        work_unit=f"section:{gidx_err}",
+                                        reason=exc.outcome or "llm_indeterminate",
+                                        attempts_delta=delta,
+                                        model=err_model,
+                                        effort=op.effort or primary_effort,
+                                    )
+                        raise
 
                 if split_after_call_error is None:
                     assert raw_response is not None

@@ -1213,38 +1213,64 @@ class PostgresQuotaStore:
             await session.rollback()
         return self._is_pg
 
-    async def ensure_wake_listener(self, callback: Callable[[], None]) -> None:
+    def is_wake_listener_active(self) -> bool:
+        """Проверить, активно ли фоновое LISTEN-соединение."""
+        return self._listener_conn is not None and not self._listener_conn.is_closed()
+
+    async def ensure_wake_listener(self, callback: Callable[[], None]) -> bool:
         """Подписать локальный диспетчер на PostgreSQL LISTEN/NOTIFY при освобождении слотов."""
         self._wake_callbacks.add(callback)
         try:
             if not await self._is_postgresql():
-                return
+                self._wake_callbacks.discard(callback)
+                return False
             async with self._listener_lock:
+                if not self._wake_callbacks:
+                    return False
                 if self._listener_conn is not None and not self._listener_conn.is_closed():
-                    return
+                    return True
+                self._listener_conn = None
+                self._listener_cb = None
                 if self._bind_url is None:
-                    return
+                    return False
                 import asyncpg
 
                 dsn = self._bind_url.set(drivername="postgresql").render_as_string(
                     hide_password=False
                 )
                 conn = await asyncpg.connect(dsn)
+                if not self._wake_callbacks:
+                    with contextlib.suppress(Exception):
+                        await conn.close()
+                    return False
 
                 def _on_notify(_conn: Any, _pid: int, _channel: str, _payload: str) -> None:
                     for cb in list(self._wake_callbacks):
                         with contextlib.suppress(Exception):
                             cb()
 
-                await conn.add_listener(_PG_WAKE_CHANNEL, _on_notify)
+                try:
+                    await conn.add_listener(_PG_WAKE_CHANNEL, _on_notify)
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await conn.close()
+                    raise
+                if not self._wake_callbacks:
+                    with contextlib.suppress(Exception):
+                        await conn.remove_listener(_PG_WAKE_CHANNEL, _on_notify)
+                    with contextlib.suppress(Exception):
+                        await conn.close()
+                    return False
                 self._listener_conn = conn
                 self._listener_cb = _on_notify
+                return True
         except Exception:
             logger.debug(
                 "Не удалось запустить LISTEN-подписку %s; продолжаем работу через опрос",
                 _PG_WAKE_CHANNEL,
                 exc_info=True,
             )
+            return False
 
     async def _close_listener_locked(self) -> None:
         conn = self._listener_conn

@@ -229,6 +229,8 @@ class GlobalQuotaPacer:
         self._last_unproductive_gen: int = -1
         self._next_poll_mono: float = 0.0
         self._wake_listener_registered: bool = False
+        self._wake_listener_ensuring: bool = False
+        self._closed: bool = False
         self._waiter_seq = 0
         self._queues_by_task: dict[str, deque[_Waiter]] = {}
         self._rr_order: deque[str] = deque()
@@ -1013,14 +1015,33 @@ class GlobalQuotaPacer:
                             self._notify_waiters()
                             raise TimeoutError
                         delay = remaining if delay is None else min(delay, remaining)
-                    if self._sleep is None and not self._wake_listener_registered:
-                        self._wake_listener_registered = True
-                        need_wake_listener = True
+                    ensure_fn = getattr(self._store, "ensure_wake_listener", None)
+                    if callable(ensure_fn) and self._sleep is None and not self._closed:
+                        listener_active = self._wake_listener_registered
+                        if listener_active:
+                            active_fn = getattr(self._store, "is_wake_listener_active", None)
+                            if callable(active_fn) and not active_fn():
+                                listener_active = False
+                                self._wake_listener_registered = False
+                        if not listener_active and not self._wake_listener_ensuring:
+                            self._wake_listener_ensuring = True
+                            need_wake_listener = True
 
                 if need_wake_listener:
-                    ensure_fn = getattr(self._store, "ensure_wake_listener", None)
-                    if callable(ensure_fn):
-                        await ensure_fn(self._notify_waiters)
+                    registered = False
+                    try:
+                        ensure_fn = getattr(self._store, "ensure_wake_listener", None)
+                        if callable(ensure_fn):
+                            registered = bool(await ensure_fn(self._notify_waiters))
+                    finally:
+                        async with self._dispatch_lock:
+                            self._wake_listener_ensuring = False
+                            if registered and not self._closed:
+                                self._wake_listener_registered = True
+                    if registered and self._closed:
+                        remove_fn = getattr(self._store, "remove_wake_listener", None)
+                        if callable(remove_fn):
+                            await remove_fn(self._notify_waiters)
 
                 await self._wait_step(
                     waiter=waiter,
@@ -1341,6 +1362,7 @@ class GlobalQuotaPacer:
 
     async def aclose(self) -> None:
         """Остановить все фоновые heartbeat-задачи и LISTEN-подписку при завершении приложения."""
+        self._closed = True
         tasks = list(self._heartbeats.values())
         self._heartbeats.clear()
         for task in tasks:
@@ -1348,8 +1370,7 @@ class GlobalQuotaPacer:
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        if self._wake_listener_registered:
-            self._wake_listener_registered = False
-            remove_fn = getattr(self._store, "remove_wake_listener", None)
-            if callable(remove_fn):
-                await remove_fn(self._notify_waiters)
+        self._wake_listener_registered = False
+        remove_fn = getattr(self._store, "remove_wake_listener", None)
+        if callable(remove_fn):
+            await remove_fn(self._notify_waiters)

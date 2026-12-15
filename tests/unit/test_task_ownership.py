@@ -1727,3 +1727,112 @@ async def test_done_commit_transient_db_error_retries_lost_ack_and_full_outage(r
     assert row2 is not None
     assert row2.owner_id is None
     assert row2.status != TaskStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_canonical_structure_publish_failure_suppresses_done_webhook_and_sweeper_restores(
+    repo, tmp_path
+):
+    """Отказ публикации канонического results/<id>/output/structure.json:
+    1) DONE остаётся зафиксированным в БД, done-вебхук НЕ отправляется;
+    2) WorkDirSweeper идемпотентно восстанавливает отсутствующий канонический указатель
+       из results/<id>/attempts/.../output/structure.json."""
+    clock = _MutableClock()
+    tid = "7c" * 16
+    audio = tmp_path / "lec.mp3"
+    audio.write_bytes(b"audio-bytes")
+
+    await repo.create(Task(task_id=tid, source_kind="audio"))
+    claimed = await repo.try_claim(tid, "worker-1", timedelta(seconds=60), now=clock())
+    assert claimed is not None
+    lease = TaskLease(
+        task_id=tid,
+        owner_id="worker-1",
+        lease_token=claimed.lease_token,
+        lease_expires_at=claimed.lease_expires_at,
+    )
+
+    canonical_key = f"results/{tid}/output/structure.json"
+    base_storage = FakeStorage()
+
+    class _FailCanonicalUploadStorage:
+        def __init__(self, inner: FakeStorage) -> None:
+            self._inner = inner
+            self.canonical_attempts = 0
+            self.fail_canonical = True
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        async def upload_file(self, local_path: Path, key: str) -> None:
+            if key == canonical_key and self.fail_canonical:
+                self.canonical_attempts += 1
+                raise RuntimeError("S3 canonical pointer outage")
+            await self._inner.upload_file(local_path, key)
+
+    storage = _FailCanonicalUploadStorage(base_storage)
+    webhook = _RecordingWebhook()
+
+    svc = PipelineService(
+        repository=repo,
+        transcriber=_FakeTranscriber(),
+        structurizer=_FakeStructurizer(),
+        audio_cutter=_FakeCutter(),
+        exporter=_FakeExporter(),
+        progress_plan_factory=ProgressPlan.for_audio,
+        storage=storage,  # type: ignore[arg-type]
+        webhook_notifier=webhook,
+        clock=clock,
+        db_retry_attempts=3,
+        db_retry_base_delay_s=0.0,
+    )
+    result_path = await svc.run(
+        task=claimed,
+        source=AudioSource(path=audio),
+        slide_provider=None,
+        work_dir=tmp_path / "w_canon",
+        lease=lease,
+    )
+
+    # DONE зафиксирован в БД с attempt result_path, но done-вебхук не ушёл.
+    done = await repo.get(tid)
+    assert done is not None
+    assert done.status == TaskStatus.DONE
+    assert done.result_path == result_path
+    assert result_path.startswith(f"results/{tid}/attempts/")
+    assert storage.canonical_attempts == 3
+    assert canonical_key not in base_storage.objects
+    attempt_structure_key = f"{result_path}output/structure.json"
+    assert attempt_structure_key in base_storage.objects
+    assert webhook.events == []
+
+    # Storage ожил -> WorkDirSweeper идемпотентно докопирует канонический указатель.
+    storage.fail_canonical = False
+    upload_calls = 0
+    orig_upload = base_storage.upload_file
+
+    async def _counting_upload(local_path: Path, key: str) -> None:
+        nonlocal upload_calls
+        upload_calls += 1
+        await orig_upload(local_path, key)
+
+    base_storage.upload_file = _counting_upload  # type: ignore[method-assign]
+
+    sweep_dir = tmp_path / "sweep_canon"
+    sweep_dir.mkdir()
+    sweeper = WorkDirSweeper(
+        repo,
+        sweep_dir,
+        failed_retention=timedelta(hours=24),
+        clock=clock,
+        storage=base_storage,
+    )
+    await sweeper.sweep()
+
+    assert canonical_key in base_storage.objects
+    assert base_storage.objects[canonical_key] == base_storage.objects[attempt_structure_key]
+    assert upload_calls == 1
+
+    # Повторный проход sweeper идемпотентен: не перезаливает уже существующий канонический ключ.
+    await sweeper.sweep()
+    assert upload_calls == 1

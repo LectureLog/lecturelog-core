@@ -1009,3 +1009,36 @@ async def test_http200_malformed_choices_type_and_json_decode_error_failover() -
     assert len(fake.chat.completions.kwargs_history) == 3
     blk_json = await cooldown.next_available(["google/gemini-3.5-flash"])
     assert blk_json is not None and blk_json.kind == "invalid_json"
+
+
+@pytest.mark.asyncio
+async def test_call_stop_on_outcomes_aborts_retry_loop_immediately() -> None:
+    from types import SimpleNamespace
+
+    from lecturelog.domain.exceptions import LlmCallError
+
+    length_resp = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content="truncated"),
+                finish_reason="length",
+                native_finish_reason="MAX_TOKENS",
+                error=None,
+            )
+        ],
+        error=None,
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=10, is_byok=True),
+        model="google/gemini-3.6-flash",
+    )
+    fake = FakeAsyncOpenAI([length_resp, _resp("should-not-run")])
+    client = LlmClient(fake, ModelCooldown(), max_attempts_required=3)
+
+    with pytest.raises(LlmCallError) as exc_info:
+        await client.call(
+            "q",
+            models=["google/gemini-3.6-flash", "google/gemini-3.8-flash"],
+            stop_on_outcomes=("length_limit", "truncated_response", "recitation", "empty_content"),
+        )
+    assert exc_info.value.outcome == "length_limit"
+    assert exc_info.value.attempts_used == 1
+    assert len(fake.chat.completions.kwargs_history) == 1

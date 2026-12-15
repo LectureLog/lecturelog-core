@@ -608,3 +608,86 @@ async def test_pacer_scope_cache_deduplicates_db_calls_in_single_pass() -> None:
     await asyncio.gather(*waiters, return_exceptions=True)
     await pacer.release(first, outcome="ok")
     await pacer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pacer_wake_listener_recovers_after_connect_failure_and_closed_conn() -> None:
+    base_store = InMemoryQuotaStore()
+    scope = QuotaScope("default", "gemini-3.6-flash")
+    policy = QuotaPacingPolicy(
+        global_max_inflight=4,
+        scarce_max_inflight=1,
+        limits={scope: QuotaGroupLimit(rpm=60000.0, max_inflight=1)},
+    )
+
+    class _FlakyWakeStore:
+        def __init__(self, inner: InMemoryQuotaStore) -> None:
+            self._inner = inner
+            self.ensure_calls = 0
+            self.remove_calls = 0
+            self.active = False
+            self._outcomes: list[bool] = [False, True, True]
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def is_wake_listener_active(self) -> bool:
+            return self.active
+
+        async def ensure_wake_listener(self, _cb) -> bool:
+            self.ensure_calls += 1
+            ok = self._outcomes.pop(0) if self._outcomes else True
+            self.active = ok
+            return ok
+
+        async def remove_wake_listener(self, _cb) -> None:
+            self.remove_calls += 1
+            self.active = False
+
+    store = _FlakyWakeStore(base_store)
+    pacer = GlobalQuotaPacer(
+        store=store,  # type: ignore[arg-type]
+        policy=policy,
+        cooldown=ModelCooldown(),
+        poll_interval_s=0.01,
+        heartbeat_interval_s=None,
+    )
+
+    # 1) Первая попытка ensure_wake_listener возвращает False -> повторная попытка НЕ заблокирована
+    # и при следующем цикле ожидания подписка успешно восстанавливается.
+    first = await pacer.acquire(["google/gemini-3.6-flash"], task_id="t1")
+    assert isinstance(first, AcquiredPermit)
+
+    waiter1 = asyncio.create_task(
+        pacer.acquire(["google/gemini-3.6-flash"], task_id="t2", wait_timeout_s=0.5)
+    )
+    deadline = asyncio.get_running_loop().time() + 0.5
+    while store.ensure_calls < 2 and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+    assert store.ensure_calls == 2
+    assert pacer._wake_listener_registered is True
+    assert store.active is True
+
+    await pacer.release(first, outcome="ok")
+    second = await waiter1
+    assert isinstance(second, AcquiredPermit)
+
+    # 2) Имитируем обрыв LISTEN-соединения: следующий ожидающий замечает
+    # is_wake_listener_active=False и заново вызывает ensure_wake_listener.
+    store.active = False
+    waiter2 = asyncio.create_task(
+        pacer.acquire(["google/gemini-3.6-flash"], task_id="t3", wait_timeout_s=0.5)
+    )
+    deadline2 = asyncio.get_running_loop().time() + 0.5
+    while store.ensure_calls < 3 and asyncio.get_running_loop().time() < deadline2:
+        await asyncio.sleep(0.01)
+    assert store.ensure_calls == 3
+    assert store.active is True
+    assert pacer._wake_listener_registered is True
+
+    await pacer.release(second, outcome="ok")
+    third = await waiter2
+    assert isinstance(third, AcquiredPermit)
+    await pacer.release(third, outcome="ok")
+    await pacer.aclose()
+    assert store.remove_calls == 1

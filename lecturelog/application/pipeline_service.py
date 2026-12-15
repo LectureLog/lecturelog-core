@@ -391,10 +391,16 @@ class PipelineService:
 
     async def _publish_canonical_structure_pointer(
         self, task_id: str, structure_path: Path
-    ) -> None:
+    ) -> bool:
         """Выложить канонический results/<id>/output/structure.json от единственного победителя."""
-        if self._storage is None or not structure_path.is_file():
-            return
+        if self._storage is None:
+            return True
+        if not structure_path.is_file():
+            logger.error(
+                "Не найден локальный structure.json для публикации канонического указателя task=%s",
+                task_id,
+            )
+            return False
         canonical_key = structure_result_key(task_id)
         attempts = 3
         for attempt in range(1, attempts + 1):
@@ -407,16 +413,18 @@ class PipelineService:
                     if delay > 0:
                         await self._sleep(delay)
                     continue
-                logger.warning(
+                logger.error(
                     "Не удалось выложить канонический structure.json для task=%s: %s",
                     task_id,
                     exc,
                 )
-                return
+                return False
         # Защита от гонки с DELETE сразу после DONE: если задача уже удалена, подчищаем.
         with contextlib.suppress(Exception):
             if await self._repo.get(task_id) is None:
                 await self._storage.delete_prefix(task_results_prefix(task_id))
+                return False
+        return True
 
     async def _cleanup_stray_artifacts_if_deleted(
         self, task_id: str, *, include_results: bool = False, captured_only: bool = False
@@ -454,7 +462,7 @@ class PipelineService:
         terminal_state: dict[str, bool] | None = None,
         lease: TaskLease | None = None,
         on_terminal_persisted: Callable[[], Awaitable[None] | None] | None = None,
-        after_terminal_persisted: Callable[[], Awaitable[None] | None] | None = None,
+        after_terminal_persisted: Callable[[], Awaitable[bool | None] | bool | None] | None = None,
     ):
         is_terminal = status in _TERMINAL
         if is_terminal and terminal_state is not None and terminal_state.get("published"):
@@ -516,18 +524,22 @@ class PipelineService:
                 callback_result = on_terminal_persisted()
                 if inspect.isawaitable(callback_result):
                     await callback_result
+            should_notify_webhook = True
             if after_terminal_persisted is not None:
                 try:
                     post_result = after_terminal_persisted()
                     if inspect.isawaitable(post_result):
-                        await post_result
+                        post_result = await post_result
+                    if post_result is False:
+                        should_notify_webhook = False
                 except Exception as exc:  # noqa: BLE001 — не откатываем уже зафиксированный DONE
-                    logger.warning(
-                        "Пост-фиксация для task=%s завершилась с предупреждением: %s",
+                    should_notify_webhook = False
+                    logger.error(
+                        "Пост-фиксация для task=%s завершилась с ошибкой; вебхук не отправлен: %s",
                         task.task_id,
                         exc,
                     )
-            if self._webhook is not None:
+            if self._webhook is not None and should_notify_webhook:
                 try:
                     await self._webhook.notify(
                         task.task_id,
@@ -1355,11 +1367,19 @@ class PipelineService:
                     zip_dir(output_root, local_zip, base=output_root.parent)
                     result_path = str(local_zip)
 
-                async def _after_done_persisted() -> None:
+                async def _after_done_persisted() -> bool:
                     if self._storage is not None:
-                        await self._publish_canonical_structure_pointer(
+                        published = await self._publish_canonical_structure_pointer(
                             task.task_id, structure_path
                         )
+                        if not published:
+                            logger.error(
+                                "Канонический structure.json для task=%s не опубликован; "
+                                "done-вебхук не отправлен (DONE уже зафиксирован в БД)",
+                                task.task_id,
+                            )
+                            return False
+                    return True
 
                 try:
                     await self._set(
