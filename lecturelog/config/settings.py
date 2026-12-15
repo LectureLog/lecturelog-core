@@ -129,6 +129,21 @@ class LlmConfig(BaseSettings):
     unified_plan_max_input_tokens: int = Field(
         120_000, alias="LLM_UNIFIED_PLAN_MAX_INPUT_TOKENS", ge=1000
     )
+    # Оформление разделов парами (до 2 соседних подходящих разделов одной темы за запрос).
+    # Выключено по умолчанию до живой проверки полноты; отключение не теряет готовые разделы.
+    paired_render: bool = Field(False, alias="LLM_PAIRED_RENDER")
+    paired_render_max_input_tokens: int = Field(
+        16_000, alias="LLM_PAIRED_RENDER_MAX_INPUT_TOKENS", ge=1000
+    )
+    paired_render_max_section_input_tokens: int = Field(
+        6_000, alias="LLM_PAIRED_RENDER_MAX_SECTION_INPUT_TOKENS", ge=500
+    )
+    paired_render_max_output_tokens: int = Field(
+        32_768, alias="LLM_PAIRED_RENDER_MAX_OUTPUT_TOKENS", ge=1000
+    )
+    paired_render_max_total_tokens: int = Field(
+        48_000, alias="LLM_PAIRED_RENDER_MAX_TOTAL_TOKENS", ge=2000
+    )
     # Общий fallback-список для стадий привязки слайдов (обратная совместимость
     # со старыми установками). Пусто — берётся разрешённый Flash-профиль, а не
     # LLM_MODELS_SUBSPLIT, чтобы смена subsplit не переключала привязку неявно.

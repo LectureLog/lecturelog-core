@@ -33,6 +33,20 @@ from lecturelog.domain.checkpoints import (
 )
 from lecturelog.domain.exceptions import LlmCallError, LlmOutputError, TaskOwnershipLost
 from lecturelog.domain.models import Section, Topic
+from lecturelog.domain.paired_render import (
+    DEFAULT_PAIRED_MAX_INPUT_TOKENS,
+    DEFAULT_PAIRED_MAX_OUTPUT_TOKENS,
+    DEFAULT_PAIRED_MAX_SECTION_INPUT_TOKENS,
+    DEFAULT_PAIRED_MAX_TOTAL_TOKENS,
+    PAIRED_RENDER_RESPONSE_SCHEMA,
+    PairedRenderBudget,
+    PairedRenderUnit,
+    PairedSectionCandidate,
+    PairedSectionInput,
+    build_paired_render_prompt,
+    plan_paired_render_units,
+    validate_paired_render_response,
+)
 from lecturelog.domain.ports import ProgressCallback, Structurizer, UsageCallback
 from lecturelog.domain.render_routing import (
     RenderProfile,
@@ -438,6 +452,11 @@ class GeminiStructurizer(Structurizer):
         effort_render_lite: str | None = None,
         unified_plan: bool = False,
         unified_plan_max_input_tokens: int = 120_000,
+        paired_render: bool = False,
+        paired_render_max_input_tokens: int = DEFAULT_PAIRED_MAX_INPUT_TOKENS,
+        paired_render_max_section_input_tokens: int = DEFAULT_PAIRED_MAX_SECTION_INPUT_TOKENS,
+        paired_render_max_output_tokens: int = DEFAULT_PAIRED_MAX_OUTPUT_TOKENS,
+        paired_render_max_total_tokens: int = DEFAULT_PAIRED_MAX_TOTAL_TOKENS,
     ) -> None:
         self._gemini = gemini_client
         self._split_models = split_models
@@ -465,6 +484,13 @@ class GeminiStructurizer(Structurizer):
         self._compact_transcript = compact_transcript
         self._unified_plan = unified_plan
         self._unified_plan_max_input_tokens = max(1000, int(unified_plan_max_input_tokens))
+        self._paired_render = bool(paired_render)
+        self._paired_render_budget = PairedRenderBudget(
+            max_input_tokens=max(1000, int(paired_render_max_input_tokens)),
+            max_section_input_tokens=max(500, int(paired_render_max_section_input_tokens)),
+            max_output_tokens=max(1000, int(paired_render_max_output_tokens)),
+            max_total_tokens=max(2000, int(paired_render_max_total_tokens)),
+        )
         self._quality_policy_version = quality_policy_version
         shared_slide_models = slide_match_models or subsplit_models
         self._slide_match_legacy_pass1_models = (
@@ -2654,48 +2680,7 @@ class GeminiStructurizer(Structurizer):
                 on_progress, min(init_pct, 99) if checkpoints is not None else init_pct
             )
 
-        async def _render_worker(
-            item: tuple[
-                int, dict[str, Any], list[int], str, str, list[bytes], str, SectionRenderRoute
-            ],
-        ) -> tuple[int, Section, str | None, str | None]:
-            (
-                gidx,
-                sec_data,
-                sec_slides,
-                sec_fragment,
-                sec_slide_context,
-                sec_related_images,
-                _sec_fp,
-                sec_route,
-            ) = item
-            prior_attempts = (
-                checkpoints.get_indeterminate_attempts(stage="render", work_unit=f"section:{gidx}")
-                if checkpoints is not None
-                else 0
-            )
-            return await self._render_section_with_meta(
-                global_index=gidx,
-                section_data=sec_data,
-                srt_content=srt_content,
-                section_prompt_template=section_prompt_template,
-                slide_indices=sec_slides,
-                slide_bytes=effective_slide_bytes,
-                slide_context=sec_slide_context,
-                on_usage=on_usage,
-                cue_range=cue_ranges[gidx] if cue_ranges else None,
-                ordered_cues=ordered_cues,
-                representation=representation,
-                fragment=sec_fragment,
-                related_images=sec_related_images,
-                capture_model_from_usage=checkpoints is not None,
-                validate_content=checkpoints is not None,
-                prior_attempts=prior_attempts,
-                checkpoints=checkpoints,
-                route=sec_route,
-            )
-
-        async def _on_render_done(
+        async def _persist_rendered_section(
             item: tuple[
                 int, dict[str, Any], list[int], str, str, list[bytes], str, SectionRenderRoute
             ],
@@ -2704,6 +2689,8 @@ class GeminiStructurizer(Structurizer):
             nonlocal render_done
             gidx, _sec_data, _sec_slides, _frag, _ctx, _imgs, sec_fp, _sec_route = item
             idx, section, used_model, used_effort = result
+            if idx in rendered:
+                return
             render_done += 1
             pct = 50 + int((render_done / max(total_renders, 1)) * 50)
             if checkpoints is not None:
@@ -2750,15 +2737,405 @@ class GeminiStructurizer(Structurizer):
                 rendered[idx] = section
                 await _emit_progress(on_progress, pct)
 
+        async def _render_single_item(
+            item: tuple[
+                int, dict[str, Any], list[int], str, str, list[bytes], str, SectionRenderRoute
+            ],
+            *,
+            prior_attempts_override: int | None = None,
+            route_override: SectionRenderRoute | None = None,
+        ) -> tuple[int, Section, str | None, str | None]:
+            (
+                gidx,
+                sec_data,
+                sec_slides,
+                sec_fragment,
+                sec_slide_context,
+                sec_related_images,
+                _sec_fp,
+                sec_route,
+            ) = item
+            prior_attempts = (
+                checkpoints.get_indeterminate_attempts(stage="render", work_unit=f"section:{gidx}")
+                if checkpoints is not None
+                else 0
+            )
+            if prior_attempts_override is not None:
+                prior_attempts = max(prior_attempts, prior_attempts_override)
+            return await self._render_section_with_meta(
+                global_index=gidx,
+                section_data=sec_data,
+                srt_content=srt_content,
+                section_prompt_template=section_prompt_template,
+                slide_indices=sec_slides,
+                slide_bytes=effective_slide_bytes,
+                slide_context=sec_slide_context,
+                on_usage=on_usage,
+                cue_range=cue_ranges[gidx] if cue_ranges else None,
+                ordered_cues=ordered_cues,
+                representation=representation,
+                fragment=sec_fragment,
+                related_images=sec_related_images,
+                capture_model_from_usage=checkpoints is not None,
+                validate_content=checkpoints is not None,
+                prior_attempts=prior_attempts,
+                checkpoints=checkpoints,
+                route=route_override or sec_route,
+            )
+
         if pending_render_items:
+            item_by_gidx = {item[0]: item for item in pending_render_items}
+            pair_prompt_template: str | None = None
+            effective_pair_budget = self._paired_render_budget
+            if self._paired_render:
+                pair_prompt_file = self._resolve_prompt_filename(
+                    "section_pair_v1.md", "section_pair_compact_v1.md"
+                )
+                pair_prompt_template = self._read_prompt(pair_prompt_file)
+                prompt_overhead = (
+                    estimate_input_tokens(
+                        prompt=pair_prompt_template,
+                        response_schema=PAIRED_RENDER_RESPONSE_SCHEMA,
+                        response_schema_name="paired_section_render",
+                    ).total_tokens
+                    + 64
+                )
+                llm_max_tokens = int(getattr(self._gemini, "_max_tokens", 65536))
+                effective_pair_budget = PairedRenderBudget(
+                    max_input_tokens=self._paired_render_budget.max_input_tokens,
+                    max_section_input_tokens=self._paired_render_budget.max_section_input_tokens,
+                    max_output_tokens=min(
+                        self._paired_render_budget.max_output_tokens, llm_max_tokens
+                    ),
+                    max_total_tokens=self._paired_render_budget.max_total_tokens,
+                    prompt_overhead_tokens=prompt_overhead,
+                )
+
+            pair_candidates: list[PairedSectionCandidate] = []
+            for item in pending_render_items:
+                (
+                    gidx,
+                    sec_data,
+                    _sec_slides,
+                    sec_fragment,
+                    sec_slide_context,
+                    sec_related_images,
+                    _sec_fp,
+                    sec_route,
+                ) = item
+                tidx, sidx = index_map[gidx]
+                sec_input_tokens = estimate_input_tokens(
+                    prompt=f"{sec_data['title']}\n{sec_fragment}\n{sec_slide_context}",
+                    images=sec_related_images if sec_related_images else None,
+                ).total_tokens
+                sec_speech_tokens = estimate_input_tokens(prompt=sec_fragment).text_tokens
+                pair_candidates.append(
+                    PairedSectionCandidate(
+                        global_index=gidx,
+                        topic_index=tidx,
+                        section_index=sidx,
+                        input_tokens=sec_input_tokens,
+                        speech_tokens=sec_speech_tokens,
+                        route=sec_route,
+                        has_legacy_images=bool(sec_related_images),
+                    )
+                )
+
+            planned_units = plan_paired_render_units(
+                pair_candidates,
+                enabled=self._paired_render,
+                budget=effective_pair_budget,
+            )
+            max_attempts_budget = int(getattr(self._gemini, "_max_attempts_required", 3))
+            _splittable_call_outcomes = frozenset(
+                {"length_limit", "truncated_response", "recitation", "empty_content"}
+            )
+
+            def _build_section_from_item(
+                item: tuple[
+                    int, dict[str, Any], list[int], str, str, list[bytes], str, SectionRenderRoute
+                ],
+                content: str,
+            ) -> Section:
+                _gidx, sec_data, sec_slides, *_rest = item
+                return Section(
+                    title=str(sec_data["title"]),
+                    start=format_time(str(sec_data["start"])),
+                    end=format_time(str(sec_data["end"])),
+                    content=content,
+                    slide_indices=list(sec_slides),
+                )
+
+            def _repair_route_for_failed_lite(route: SectionRenderRoute) -> SectionRenderRoute:
+                if not route.uses_lite or not route.repair_models:
+                    return route
+                return SectionRenderRoute(
+                    route="flash_control",
+                    models=route.repair_models,
+                    effort=route.repair_effort,
+                    uses_lite=False,
+                    complexity=route.complexity,
+                    repair_models=(),
+                    repair_effort=route.repair_effort,
+                )
+
+            async def _render_pair_unit(unit: PairedRenderUnit) -> None:
+                assert pair_prompt_template is not None
+                cand_a, cand_b = unit.items
+                item_a = item_by_gidx[cand_a.global_index]
+                item_b = item_by_gidx[cand_b.global_index]
+                gidx_a, sec_a, _, frag_a, ctx_a, _, _, route_a = item_a
+                gidx_b, sec_b, _, frag_b, ctx_b, _, _, _route_b = item_b
+                id_a = f"sec_{gidx_a}"
+                id_b = f"sec_{gidx_b}"
+                input_a = PairedSectionInput(
+                    section_id=id_a,
+                    title=str(sec_a["title"]),
+                    start=str(sec_a["start"]),
+                    end=str(sec_a["end"]),
+                    fragment=frag_a,
+                    slide_context=ctx_a,
+                )
+                input_b = PairedSectionInput(
+                    section_id=id_b,
+                    title=str(sec_b["title"]),
+                    start=str(sec_b["start"]),
+                    end=str(sec_b["end"]),
+                    fragment=frag_b,
+                    slide_context=ctx_b,
+                )
+                pair_prompt = build_paired_render_prompt(
+                    pair_prompt_template,
+                    input_a,
+                    input_b,
+                    compact_transcript=self._compact_transcript,
+                )
+                prior_a = (
+                    checkpoints.get_indeterminate_attempts(
+                        stage="render", work_unit=f"section:{gidx_a}"
+                    )
+                    if checkpoints is not None
+                    else 0
+                )
+                prior_b = (
+                    checkpoints.get_indeterminate_attempts(
+                        stage="render", work_unit=f"section:{gidx_b}"
+                    )
+                    if checkpoints is not None
+                    else 0
+                )
+                pair_prior = max(prior_a, prior_b)
+
+                captured_model: str | None = None
+
+                async def _capture_pair_usage(payload: dict) -> None:
+                    nonlocal captured_model
+                    model_val = payload.get("model")
+                    if isinstance(model_val, str) and model_val.strip():
+                        captured_model = model_val.strip()
+                    if on_usage is not None:
+                        maybe = on_usage(payload)
+                        if inspect.isawaitable(maybe):
+                            await maybe
+
+                effective_on_usage = _capture_pair_usage if checkpoints is not None else on_usage
+                primary_models = list(route_a.models)
+                primary_effort = route_a.effort
+
+                split_after_call_error: int | None = None
+                raw_response: str | None = None
+                pair_attempts_used = pair_prior
+                actual_model: str | None = None
+                actual_effort: str | None = None
+
+                with llm_operation(
+                    stage="render",
+                    work_unit=f"pair:{gidx_a}-{gidx_b}",
+                    transcript_representation=representation.version,
+                    representation_fingerprint=representation.fingerprint,
+                ) as op:
+                    op.record_render_route(
+                        route=route_a.route,
+                        model=primary_models[0] if primary_models else None,
+                        effort=primary_effort,
+                        complexity=route_a.complexity.complexity,
+                        complexity_signals=route_a.complexity.signals,
+                    )
+                    if pair_prior > 0:
+                        op.attempts_used = pair_prior
+                        if pair_prior >= max_attempts_budget:
+                            op.reject("budget_exhausted")
+                            raise LlmCallError(
+                                f"Бюджет попыток для пары {id_a}/{id_b} исчерпан "
+                                f"({pair_prior}/{max_attempts_budget})",
+                                outcome="budget_exhausted",
+                                attempts_used=pair_prior,
+                                indeterminate=True,
+                            )
+                    try:
+                        raw_response = await self._gemini.call(
+                            prompt=pair_prompt,
+                            models=primary_models,
+                            response_schema=PAIRED_RENDER_RESPONSE_SCHEMA,
+                            response_schema_name="paired_section_render",
+                            on_usage=effective_on_usage,
+                            effort=primary_effort,
+                        )
+                    except LlmCallError as exc:
+                        if (
+                            exc.outcome in _splittable_call_outcomes
+                            and exc.attempts_used < max_attempts_budget
+                        ):
+                            op.reject(exc.outcome or "pair_truncated")
+                            split_after_call_error = max(exc.attempts_used, pair_prior + 1)
+                        else:
+                            if exc.indeterminate and checkpoints is not None:
+                                delta = max(1, exc.attempts_used - pair_prior)
+                                err_model = (
+                                    captured_model
+                                    or op.current_model
+                                    or (primary_models[0] if primary_models else None)
+                                )
+                                for gidx_err in (gidx_a, gidx_b):
+                                    with contextlib.suppress(Exception):
+                                        await checkpoints.record_indeterminate_unit(
+                                            stage="render",
+                                            work_unit=f"section:{gidx_err}",
+                                            reason=exc.outcome or "llm_indeterminate",
+                                            attempts_delta=delta,
+                                            model=err_model,
+                                            effort=op.effort or primary_effort,
+                                        )
+                            raise
+                    else:
+                        pair_attempts_used = max(op.attempts_used, pair_prior + 1)
+                        actual_model = (
+                            captured_model
+                            or op.current_model
+                            or (primary_models[0] if primary_models else None)
+                        )
+                        actual_effort = op.effort or primary_effort
+                        validation = validate_paired_render_response(
+                            raw_response,
+                            input_a,
+                            input_b,
+                            uses_lite=route_a.uses_lite,
+                            validate_checkpoint_content=checkpoints is not None,
+                        )
+                        if validation.status == "both_valid":
+                            op.accept()
+                        elif validation.status == "partial_valid":
+                            failed_id = validation.failed_ids[0]
+                            failed_reasons = validation.section_errors.get(failed_id, ())
+                            op.reject(
+                                f"partial_defect:{failed_reasons[0]}"
+                                if failed_reasons
+                                else "partial_defect"
+                            )
+                        else:
+                            op.reject(validation.pair_error or "pair_invalid")
+
+                # Одноуровневый переход к одиночным запросам при обрыве пары на уровне вызова.
+                if split_after_call_error is not None:
+                    for single_item in (item_a, item_b):
+                        single_res = await _render_single_item(
+                            single_item,
+                            prior_attempts_override=split_after_call_error,
+                        )
+                        await _persist_rendered_section(single_item, single_res)
+                    return
+
+                assert raw_response is not None
+                if validation.status == "both_valid":
+                    await _persist_rendered_section(
+                        item_a,
+                        (
+                            gidx_a,
+                            _build_section_from_item(item_a, validation.valid_contents[id_a]),
+                            actual_model,
+                            actual_effort,
+                        ),
+                    )
+                    await _persist_rendered_section(
+                        item_b,
+                        (
+                            gidx_b,
+                            _build_section_from_item(item_b, validation.valid_contents[id_b]),
+                            actual_model,
+                            actual_effort,
+                        ),
+                    )
+                    return
+
+                if validation.status == "partial_valid":
+                    # Немедленно фиксируем валидный раздел в чекпоинт и результат
+                    # до восстановления дефектного (гарантия не повторять его после рестарта).
+                    item_by_sid = {id_a: item_a, id_b: item_b}
+                    for valid_sid, valid_md in validation.valid_contents.items():
+                        v_item = item_by_sid[valid_sid]
+                        await _persist_rendered_section(
+                            v_item,
+                            (
+                                v_item[0],
+                                _build_section_from_item(v_item, valid_md),
+                                actual_model,
+                                actual_effort,
+                            ),
+                        )
+                    failed_sid = validation.failed_ids[0]
+                    failed_item = item_by_sid[failed_sid]
+                    failed_prior = max(
+                        prior_a if failed_sid == id_a else prior_b,
+                        pair_attempts_used,
+                    )
+                    if failed_prior >= max_attempts_budget:
+                        failed_reasons = validation.section_errors.get(failed_sid, ())
+                        reason = failed_reasons[0] if failed_reasons else "pair_partial_defect"
+                        raise LlmOutputError(
+                            f"Раздел {failed_sid} из пары не прошёл проверку ({reason}), "
+                            f"бюджет попыток исчерпан ({failed_prior}/{max_attempts_budget})",
+                            reason=reason,
+                        )
+                    recovery_route = _repair_route_for_failed_lite(failed_item[7])
+                    recovered = await _render_single_item(
+                        failed_item,
+                        prior_attempts_override=failed_prior,
+                        route_override=recovery_route,
+                    )
+                    await _persist_rendered_section(failed_item, recovered)
+                    return
+
+                # both_invalid: сомнительный текст не принимается, один переход к одиночным
+                # запросам в остатке бюджета (без рекурсивного дробления).
+                if pair_attempts_used >= max_attempts_budget:
+                    reason = validation.pair_error or "pair_invalid"
+                    raise LlmOutputError(
+                        f"Пара разделов {id_a}/{id_b} отклонена ({reason}), "
+                        f"бюджет попыток исчерпан ({pair_attempts_used}/{max_attempts_budget})",
+                        reason=reason,
+                    )
+                for single_item in (item_a, item_b):
+                    single_res = await _render_single_item(
+                        single_item,
+                        prior_attempts_override=pair_attempts_used,
+                    )
+                    await _persist_rendered_section(single_item, single_res)
+
+            async def _unit_worker(unit: PairedRenderUnit) -> None:
+                if unit.is_pair:
+                    await _render_pair_unit(unit)
+                    return
+                single_item = item_by_gidx[unit.items[0].global_index]
+                single_res = await _render_single_item(single_item)
+                await _persist_rendered_section(single_item, single_res)
+
             if budget_task_id is not None:
-                render_demands = [(list(item[7].models), 1) for item in pending_render_items]
+                render_demands = [(list(unit.route.models), 1) for unit in planned_units]
                 await self._reserve_required_budget(budget_task_id, render_demands)
             await run_bounded_stage(
-                pending_render_items,
-                _render_worker,
+                planned_units,
+                _unit_worker,
                 concurrency=self._concurrency_render,
-                on_item_done=_on_render_done,
             )
 
         # Собираем результат: list[Topic]

@@ -144,6 +144,11 @@ async def lifespan(app: FastAPI):
         compact_transcript=cfg.llm.compact_transcript,
         unified_plan=cfg.llm.unified_plan,
         unified_plan_max_input_tokens=cfg.llm.unified_plan_max_input_tokens,
+        paired_render=cfg.llm.paired_render,
+        paired_render_max_input_tokens=cfg.llm.paired_render_max_input_tokens,
+        paired_render_max_section_input_tokens=cfg.llm.paired_render_max_section_input_tokens,
+        paired_render_max_output_tokens=cfg.llm.paired_render_max_output_tokens,
+        paired_render_max_total_tokens=cfg.llm.paired_render_max_total_tokens,
     )
     # Опциональный вебхук: включается только при заданных URL и секрете.
     notifier = webhook_notifier_factory(cfg.webhook.callback_url, cfg.webhook.secret)
