@@ -216,7 +216,10 @@ def build_pacing_policy_from_env(
             raise ValueError(
                 f"LLM_QUOTA_MODEL_ALIASES_JSON[{k!r}]: значение должно быть непустой строкой"
             )
-        aliases[str(k)] = v
+        canon_k = canonical_model_group(str(k))
+        canon_v = canonical_model_group(v)
+        if canon_k and canon_v:
+            aliases[canon_k] = canon_v
 
     raw_keys = _parse_json_object(key_projects_json, env_name="LLM_QUOTA_KEY_PROJECTS_JSON")
     key_projects: dict[str, str] = {}
@@ -241,7 +244,8 @@ def build_pacing_policy_from_env(
         else:
             proj = default_project_group
             model_part = scope_spec
-        model_group = canonical_model_group(aliases.get(model_part.strip().lower(), model_part))
+        norm_model = canonical_model_group(model_part)
+        model_group = canonical_model_group(aliases.get(norm_model, norm_model))
         if not model_group:
             raise ValueError(f"LLM_QUOTA_LIMITS_JSON[{scope_spec!r}]: пустая группа модели")
         rpm_raw = entry.get("rpm")
@@ -266,7 +270,7 @@ def build_pacing_policy_from_env(
         )
 
     scarce_groups = frozenset(
-        canonical_model_group(aliases.get(m.strip().lower(), m))
+        canonical_model_group(aliases.get(canonical_model_group(m), canonical_model_group(m)))
         for m in scarce_models
         if m and m.strip()
     )

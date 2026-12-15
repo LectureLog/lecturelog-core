@@ -542,6 +542,17 @@ class PostgresQuotaStore:
                 )
             )
 
+            # Явно закрываем протухшие разрешения внутри транзакции под блокировкой,
+            # чтобы конкурирующий heartbeat (renew_permit) не мог «воскресить» истёкший слот.
+            await session.execute(
+                sa_update(QuotaPermitRow)
+                .where(
+                    QuotaPermitRow.released_at.is_(None),
+                    QuotaPermitRow.expires_at <= current,
+                )
+                .values(released_at=current, outcome="expired")
+            )
+
             active_rows = (
                 await session.execute(
                     select(QuotaPermitRow.scope_key, QuotaPermitRow.expires_at).where(
@@ -716,7 +727,22 @@ class PostgresQuotaStore:
             raise ValueError("ttl_s должен быть > 0")
         current = _ensure_utc(now, self._clock)
         new_expires = current + timedelta(seconds=ttl_s)
-        async with self._session_factory() as session:
+        if await self._is_postgresql():
+            async with self._session_factory() as session:
+                await self._acquire_xact_lock(session)
+                result = await session.execute(
+                    sa_update(QuotaPermitRow)
+                    .where(
+                        QuotaPermitRow.permit_id == permit_id,
+                        QuotaPermitRow.holder_id == holder_id,
+                        QuotaPermitRow.released_at.is_(None),
+                        QuotaPermitRow.expires_at > current,
+                    )
+                    .values(expires_at=new_expires)
+                )
+                await session.commit()
+                return bool(result.rowcount and result.rowcount > 0)
+        async with self._sqlite_lock, self._session_factory() as session:
             result = await session.execute(
                 sa_update(QuotaPermitRow)
                 .where(

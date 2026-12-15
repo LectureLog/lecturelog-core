@@ -541,6 +541,13 @@ class GlobalQuotaPacer:
                         break
                 if global_full:
                     break
+            if global_full:
+                # Остальные ожидающие не были опрошены из-за global_full: задаём им
+                # poll_interval_s, чтобы в multi-process PG они не уснули до дедлайна.
+                for q in self._queues_by_task.values():
+                    for pending_waiter in q:
+                        if pending_waiter.next_wait_s is None:
+                            pending_waiter.next_wait_s = self._poll_interval_s
             if not made_progress or global_full:
                 break
 
@@ -651,6 +658,7 @@ class GlobalQuotaPacer:
                         remaining = deadline_mono - self._clock()
                         if remaining <= 0:
                             self._remove_waiter_locked(waiter)
+                            self._notify_waiters()
                             raise TimeoutError
                         delay = remaining if delay is None else min(delay, remaining)
 
@@ -664,6 +672,7 @@ class GlobalQuotaPacer:
             if not returned_result:
                 async with self._dispatch_lock:
                     self._remove_waiter_locked(waiter)
+                    self._notify_waiters()
                 # Защита от гонки отмены в момент выдачи разрешения: не оставляем
                 # «висящий» permit и слот half-open пробы.
                 if isinstance(waiter.result, AcquiredPermit):
