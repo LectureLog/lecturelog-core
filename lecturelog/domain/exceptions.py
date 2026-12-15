@@ -80,6 +80,9 @@ class LlmCallError(RuntimeError):
         attempts_used: int = 0,
         indeterminate: bool = False,
         tried_models: tuple[str, ...] = (),
+        quota_kind: str | None = None,
+        next_available_at: float | None = None,
+        retry_after_s: float | None = None,
     ):
         super().__init__(detail)
         self.detail = detail
@@ -87,6 +90,9 @@ class LlmCallError(RuntimeError):
         self.attempts_used = attempts_used
         self.indeterminate = indeterminate
         self.tried_models = tried_models
+        self.quota_kind = quota_kind
+        self.next_available_at = next_available_at
+        self.retry_after_s = retry_after_s
 
 
 class MediaIngestReason(StrEnum):

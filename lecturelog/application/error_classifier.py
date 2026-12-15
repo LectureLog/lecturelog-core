@@ -10,6 +10,7 @@ import openai
 from lecturelog.domain.enums import ErrorCode
 from lecturelog.domain.exceptions import (
     InvalidSlidesDocument,
+    LlmCallError,
     LlmOutputError,
     MediaIngestError,
     MediaIngestReason,
@@ -83,6 +84,13 @@ def classify_error(exc: BaseException) -> ErrorCode:
         }:
             return ErrorCode.BAD_INPUT
         return ErrorCode.INTERNAL
+    if isinstance(exc, LlmCallError):
+        if exc.outcome == "auth_error" or exc.quota_kind == "byok_auth":
+            return ErrorCode.INTERNAL
+        if exc.outcome in ("rate_limit", "quota_blocked", "upstream_unavailable"):
+            return ErrorCode.RATE_LIMIT
+        if exc.outcome == "deadline_expired" and exc.quota_kind in ("rpd", "rpm", "tpm", "unknown"):
+            return ErrorCode.RATE_LIMIT
     # 2) Ошибки генерации/схемы/ключа/транспорта LLM не связаны со входом пользователя.
     if isinstance(
         exc,

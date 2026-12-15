@@ -39,6 +39,7 @@ EventType = Literal[
     "result_accepted",
     "result_rejected",
     "attempt_indeterminate",
+    "quota_cooldown",
     "operation_finished",
 ]
 
@@ -92,6 +93,9 @@ class RouterAttemptEvent:
     has_usage: bool = False
     result_accepted: bool | None = None
     indeterminate: bool = False
+    quota_kind: str | None = None
+    retry_after_s: float | None = None
+    next_available_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -118,6 +122,9 @@ class RouterAttemptEvent:
             "has_usage": self.has_usage,
             "result_accepted": self.result_accepted,
             "indeterminate": self.indeterminate,
+            "quota_kind": self.quota_kind,
+            "retry_after_s": self.retry_after_s,
+            "next_available_at": self.next_available_at,
         }
 
 
@@ -723,6 +730,38 @@ class ActiveOperation:
                 http_attempt=self.http_attempt,
                 outcome="accepted",
                 result_accepted=True,
+            ),
+            fallback_sink=fallback_sink,
+        )
+
+    def record_quota_cooldown(
+        self,
+        *,
+        model: str | None,
+        quota_kind: str,
+        retry_after_s: float,
+        next_available_at: float | None = None,
+        outcome: str = "cooldown_applied",
+        fallback_sink: RouterTelemetrySink | None = None,
+    ) -> None:
+        resolved_model = (
+            _safe_token(model or self.current_model) if (model or self.current_model) else None
+        )
+        self.emit(
+            RouterAttemptEvent(
+                event_type="quota_cooldown",
+                operation_id=self.operation_id,
+                task_id=self.task_id,
+                stage=self.stage,
+                work_unit=self.work_unit,
+                timestamp=self._wall_clock(),
+                model=resolved_model,
+                attempt=self.attempt,
+                http_attempt=self.http_attempt,
+                outcome=_safe_token(outcome),
+                quota_kind=_safe_token(quota_kind),
+                retry_after_s=round(max(0.0, float(retry_after_s)), 3),
+                next_available_at=next_available_at,
             ),
             fallback_sink=fallback_sink,
         )

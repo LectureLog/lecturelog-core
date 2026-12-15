@@ -266,7 +266,7 @@ async def test_e2e_section_failure_stops_in_flight_queued_and_backoff_then_next_
     )
     llm_client = LlmClient(
         sdk_client,
-        ModelCooldown(),
+        ModelCooldown(time_func=lambda: now, sleep_func=fake_sleep),
         clock=lambda: now,
         sleep=fake_sleep,
         telemetry=telemetry,
@@ -275,7 +275,7 @@ async def test_e2e_section_failure_stops_in_flight_queued_and_backoff_then_next_
         gemini_client=llm_client,
         split_models=["google/gemini-3.8-flash"],
         subsplit_models=["google/gemini-3.6-flash"],
-        render_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"],
         slide_match_legacy_pass1_models=["google/gemini-3.6-flash"],
         slide_match_legacy_pass2_models=["google/gemini-3.6-flash"],
         concurrency_subsplit=2,
@@ -473,7 +473,7 @@ async def test_e2e_delete_during_wait_cancels_drains_and_allows_next_lecture(
     )
     llm_client = LlmClient(
         sdk_client,
-        ModelCooldown(),
+        ModelCooldown(time_func=lambda: now, sleep_func=fake_sleep),
         clock=lambda: now,
         sleep=fake_sleep,
         telemetry=telemetry,
@@ -482,7 +482,7 @@ async def test_e2e_delete_during_wait_cancels_drains_and_allows_next_lecture(
         gemini_client=llm_client,
         split_models=["google/gemini-3.8-flash"],
         subsplit_models=["google/gemini-3.6-flash"],
-        render_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"],
         slide_match_legacy_pass1_models=["google/gemini-3.6-flash"],
         slide_match_legacy_pass2_models=["google/gemini-3.6-flash"],
         concurrency_subsplit=2,

@@ -17,14 +17,15 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from typing import Any
 
 import openai
 
 from lecturelog.config.model_policy import BYOK_PROVIDER, sanitize_stage_models
 from lecturelog.domain.exceptions import LlmCallError
-from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
-from lecturelog.infrastructure.llm.rate_limit import parse_cooldown_ttl
+from lecturelog.infrastructure.llm.model_cooldown import CooldownBlock, ModelCooldown
+from lecturelog.infrastructure.llm.rate_limit import parse_rate_limit_error
 from lecturelog.infrastructure.llm.telemetry import (
     ActiveOperation,
     RouterTelemetrySink,
@@ -60,28 +61,8 @@ async def _emit_usage(on_usage: UsageCallback | None, payload: dict) -> None:
         await maybe_awaitable
 
 
-def _extract_rate_limit_raw(error: openai.RateLimitError) -> str:
-    """Достать error.metadata.raw (JSON-строка Google) из тела 429-ответа.
-
-    Тело может быть уже распарсенным dict (`err.body`) либо доступно только
-    через `err.response` (httpx.Response). Пробуем оба пути защитно —
-    любой сбой возвращает "", что даёт parse_cooldown_ttl фолбэк 60с.
-    """
-    body: Any = getattr(error, "body", None)
-    if body is None:
-        response = getattr(error, "response", None)
-        if response is not None:
-            try:
-                body = response.json()
-            except Exception:
-                body = None
-    try:
-        if isinstance(body, str):
-            body = json.loads(body)
-        raw = body.get("error", {}).get("metadata", {}).get("raw", "")
-        return raw if isinstance(raw, str) else ""
-    except Exception:
-        return ""
+def _format_utc_iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=UTC).isoformat(timespec="seconds")
 
 
 def _is_google_byok_auth_error(error: openai.AuthenticationError) -> bool:
@@ -103,6 +84,8 @@ def _is_google_byok_auth_error(error: openai.AuthenticationError) -> bool:
             body = json.loads(body)
         error_body = body.get("error", body)
         metadata = error_body.get("metadata", {})
+        if isinstance(metadata, str):
+            metadata = json.loads(metadata)
         return (
             metadata.get("is_byok") is True and metadata.get("provider_name") == "Google AI Studio"
         )
@@ -216,8 +199,12 @@ class LlmClient:
         )
         self._request_timeout_s = float(request_timeout_s)
         self._clock = clock or time.monotonic
-        self._sleep = sleep or asyncio.sleep
+        self._sleep = sleep
         self._telemetry = telemetry
+
+    async def _wait(self, delay: float) -> None:
+        sleep_fn = self._sleep or asyncio.sleep
+        await sleep_fn(delay)
 
     async def call(
         self,
@@ -320,6 +307,10 @@ class LlmClient:
         last_reason = "ни одной попытки"
         last_outcome = "budget_exhausted"
         last_indeterminate = False
+        last_quota_kind: str | None = None
+        last_next_available_at: float | None = None
+        last_retry_after_s: float | None = None
+        blocked_info: CooldownBlock | None = None
         tried: list[str] = []
         deadline_expired = False
 
@@ -332,6 +323,62 @@ class LlmClient:
                 if last_error is None:
                     last_reason = "истёк срок операции"
                 break
+
+            block = await self._cooldown.next_available(safe_models)
+            if block is not None:
+                if block.kind == "unknown":
+                    all_unknown_exhausted = True
+                    for candidate in safe_models:
+                        if not await self._cooldown.unknown_probes_exhausted(candidate):
+                            all_unknown_exhausted = False
+                            break
+                    if all_unknown_exhausted:
+                        blocked_info = block
+                        op.record_quota_cooldown(
+                            model=block.model,
+                            quota_kind=block.kind,
+                            retry_after_s=block.remaining_seconds,
+                            next_available_at=block.blocked_until,
+                            outcome="unknown_probes_exhausted",
+                            fallback_sink=self._telemetry,
+                        )
+                        logger.warning(
+                            "Исчерпаны пробы 429 unknown для всех моделей (%s); "
+                            "следующая попытка не ранее %s (через %.1f с)",
+                            ", ".join(safe_models),
+                            _format_utc_iso(block.blocked_until),
+                            block.remaining_seconds,
+                        )
+                        break
+
+                op.record_quota_cooldown(
+                    model=block.model,
+                    quota_kind=block.kind,
+                    retry_after_s=block.remaining_seconds,
+                    next_available_at=block.blocked_until,
+                    outcome="all_models_blocked",
+                    fallback_sink=self._telemetry,
+                )
+                if remaining_s is not None and block.remaining_seconds >= remaining_s:
+                    deadline_expired = True
+                    blocked_info = block
+                    logger.warning(
+                        "Все модели заблокированы (%s, следующая попытка %s через %.1f с), "
+                        "что превышает остаток срока операции (%.1f с)",
+                        block.kind,
+                        _format_utc_iso(block.blocked_until),
+                        block.remaining_seconds,
+                        remaining_s,
+                    )
+                    break
+                logger.warning(
+                    "Все модели заблокированы (%s); ждём %.1f с до %s",
+                    block.kind,
+                    block.remaining_seconds,
+                    _format_utc_iso(block.blocked_until),
+                )
+                await self._wait(block.remaining_seconds)
+                continue
 
             model = await self._cooldown.acquire(safe_models)
             # Повторная проверка срока после acquire: ожидание или отмена до
@@ -414,11 +461,33 @@ class LlmClient:
                 last_reason = "429/RESOURCE_EXHAUSTED"
                 last_outcome = "rate_limit"
                 last_indeterminate = False
-                raw = _extract_rate_limit_raw(error)
-                ttl, _kind = parse_cooldown_ttl(
-                    raw, seconds_to_midnight=self._cooldown.seconds_to_midnight()
+                parsed = parse_rate_limit_error(
+                    error,
+                    seconds_to_midnight=self._cooldown.seconds_to_midnight(),
+                    now=self._cooldown.now(),
                 )
-                await self._cooldown.mark_rate_limited(model, ttl)
+                effective_ttl = await self._cooldown.mark_rate_limited(
+                    model, parsed.ttl_seconds, kind=parsed.kind
+                )
+                next_at = self._cooldown.now() + effective_ttl
+                last_quota_kind = parsed.kind
+                last_retry_after_s = effective_ttl
+                last_next_available_at = next_at
+                op.record_quota_cooldown(
+                    model=model,
+                    quota_kind=parsed.kind,
+                    retry_after_s=effective_ttl,
+                    next_available_at=next_at,
+                    outcome="rate_limited",
+                    fallback_sink=self._telemetry,
+                )
+                logger.warning(
+                    "Лимит квоты 429 (%s) для %s: блокировка %.1f с до %s",
+                    parsed.kind,
+                    model,
+                    effective_ttl,
+                    _format_utc_iso(next_at),
+                )
                 continue
             except openai.AuthenticationError as error:
                 if not op.transport_recorded_current:
@@ -437,12 +506,36 @@ class LlmClient:
                 last_error = error
                 last_reason = "401: BYOK-ключ отклонён"
                 last_outcome = "auth_error"
+                last_quota_kind = "byok_auth"
                 last_indeterminate = False
                 logger.warning(
                     "Google BYOK credential rejected for %s; trying next model",
                     model,
                 )
-                await self._cooldown.mark_rate_limited(model, _BYOK_AUTH_COOLDOWN_S)
+                effective_ttl = await self._cooldown.mark_rate_limited(
+                    model, _BYOK_AUTH_COOLDOWN_S, kind="byok_auth"
+                )
+                parsed_auth = parse_rate_limit_error(
+                    error,
+                    seconds_to_midnight=self._cooldown.seconds_to_midnight(),
+                    now=self._cooldown.now(),
+                )
+                prev_rpd = [p for p in parsed_auth.previous_errors if p.kind == "rpd"]
+                if prev_rpd:
+                    max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
+                    effective_ttl = await self._cooldown.mark_rate_limited(
+                        model, max_rpd_ttl, kind="rpd"
+                    )
+                    op.record_quota_cooldown(
+                        model=model,
+                        quota_kind="rpd",
+                        retry_after_s=effective_ttl,
+                        next_available_at=self._cooldown.now() + effective_ttl,
+                        outcome="byok_auth_previous_rpd",
+                        fallback_sink=self._telemetry,
+                    )
+                last_retry_after_s = effective_ttl
+                last_next_available_at = self._cooldown.now() + effective_ttl
                 continue
             except openai.PermissionDeniedError as error:
                 if not op.transport_recorded_current:
@@ -472,19 +565,29 @@ class LlmClient:
                 last_error = error
                 last_reason = f"HTTP {status_code} апстрима"
                 last_outcome = "gateway_timeout" if is_gateway_timeout else "upstream_unavailable"
+                last_quota_kind = None if is_gateway_timeout else "upstream_5xx"
+                last_next_available_at = None
+                last_retry_after_s = None
                 last_indeterminate = is_gateway_timeout
-                await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
+                await self._cooldown.mark_rate_limited(
+                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind="upstream_5xx"
+                )
                 if op.remaining_attempts is not None and op.remaining_attempts <= 0:
                     break
                 remaining_after = op.remaining_seconds(self._clock())
                 if remaining_after is not None and remaining_after <= 0:
                     deadline_expired = True
                     break
-                wait = await self._cooldown.seconds_until_free(safe_models)
-                if wait <= 0:
-                    wait = _NETWORK_BACKOFF_S * attempt_no
+                next_block = await self._cooldown.next_available(safe_models)
+                wait = (
+                    next_block.remaining_seconds
+                    if next_block is not None
+                    else _NETWORK_BACKOFF_S * attempt_no
+                )
                 if remaining_after is not None and wait >= remaining_after:
                     deadline_expired = True
+                    if next_block is not None:
+                        blocked_info = next_block
                     break
                 logger.warning(
                     "Апстрим недоступен (%s), попытка %d/%d, ждём %.0f с: %s",
@@ -494,7 +597,7 @@ class LlmClient:
                     wait,
                     error,
                 )
-                await self._sleep(wait)
+                await self._wait(wait)
                 continue
             except (openai.APITimeoutError, openai.APIConnectionError, TimeoutError) as error:
                 is_timeout = isinstance(error, (openai.APITimeoutError, TimeoutError))
@@ -522,6 +625,9 @@ class LlmClient:
                 last_error = error
                 last_reason = "таймаут запроса" if is_timeout else "сетевые ошибки"
                 last_outcome = outcome_name
+                last_quota_kind = None
+                last_next_available_at = None
+                last_retry_after_s = None
                 last_indeterminate = True
                 if op.remaining_attempts is not None and op.remaining_attempts <= 0:
                     break
@@ -540,7 +646,7 @@ class LlmClient:
                     op.max_attempts or attempt_no,
                     error,
                 )
-                await self._sleep(wait)
+                await self._wait(wait)
                 continue
 
             if not op.transport_recorded_current:
@@ -567,9 +673,14 @@ class LlmClient:
                 )
                 last_reason = "ответы апстрима без choices"
                 last_outcome = "empty_choices"
+                last_quota_kind = None
+                last_next_available_at = None
+                last_retry_after_s = None
                 last_indeterminate = False
                 logger.warning("%s; пробуем следующую модель", last_error)
-                await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
+                await self._cooldown.mark_rate_limited(
+                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind="empty_choices"
+                )
                 continue
 
             choice = choices[0]
@@ -596,9 +707,14 @@ class LlmClient:
                 )
                 last_reason = "оборванные ответы апстрима"
                 last_outcome = reject_reason
+                last_quota_kind = None
+                last_next_available_at = None
+                last_retry_after_s = None
                 last_indeterminate = False
                 logger.warning("%s; пробуем следующую модель", last_error)
-                await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
+                await self._cooldown.mark_rate_limited(
+                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind=reject_reason
+                )
                 continue
 
             if finish_lower == "length" or native_upper in ("MAX_TOKENS", "LENGTH"):
@@ -610,9 +726,14 @@ class LlmClient:
                 )
                 last_reason = "ограничение длины ответа (max_tokens/length)"
                 last_outcome = "length_limit"
+                last_quota_kind = None
+                last_next_available_at = None
+                last_retry_after_s = None
                 last_indeterminate = False
                 logger.warning("%s; пробуем следующую модель", last_error)
-                await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
+                await self._cooldown.mark_rate_limited(
+                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind="length_limit"
+                )
                 continue
 
             message = getattr(choice, "message", None)
@@ -623,10 +744,17 @@ class LlmClient:
                 last_error = RuntimeError(f"Пустой ответ от модели {model}")
                 last_reason = "пустой ответ модели"
                 last_outcome = "empty_content"
+                last_quota_kind = None
+                last_next_available_at = None
+                last_retry_after_s = None
                 last_indeterminate = False
                 logger.warning("%s; пробуем следующую модель", last_error)
-                await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
+                await self._cooldown.mark_rate_limited(
+                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind="empty_content"
+                )
                 continue
+
+            await self._cooldown.mark_success(model)
 
             usage = getattr(resp, "usage", None)
             prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -645,6 +773,22 @@ class LlmClient:
             return text
 
         if deadline_expired and last_error is None:
+            if blocked_info is not None:
+                next_iso = _format_utc_iso(blocked_info.blocked_until)
+                is_quota = blocked_info.kind in ("rpd", "rpm", "tpm", "unknown")
+                marker = ", 429/RESOURCE_EXHAUSTED" if is_quota else ""
+                raise LlmCallError(
+                    f"Все модели заблокированы ({blocked_info.kind}{marker}); "
+                    f"следующая попытка не ранее {next_iso} "
+                    f"(через {blocked_info.remaining_seconds:.1f} с)",
+                    outcome="quota_blocked" if is_quota else "deadline_expired",
+                    attempts_used=op.attempts_used,
+                    indeterminate=False,
+                    tried_models=tuple(tried),
+                    quota_kind=blocked_info.kind,
+                    next_available_at=blocked_info.blocked_until,
+                    retry_after_s=blocked_info.remaining_seconds,
+                )
             raise LlmCallError(
                 f"Истёк срок операции LLM до отправки (использовано попыток: {op.attempts_used})",
                 outcome="deadline_expired",
@@ -652,12 +796,39 @@ class LlmClient:
                 indeterminate=False,
                 tried_models=tuple(tried),
             )
-        final_outcome = "deadline_expired" if deadline_expired else last_outcome
+        final_quota_kind = last_quota_kind
+        final_next_available_at = last_next_available_at
+        final_retry_after_s = last_retry_after_s
+        if blocked_info is not None and last_outcome != "auth_error":
+            final_quota_kind = blocked_info.kind
+            final_next_available_at = blocked_info.blocked_until
+            final_retry_after_s = blocked_info.remaining_seconds
+
+        if last_outcome == "auth_error":
+            final_outcome = "auth_error"
+        elif deadline_expired and final_quota_kind in ("rpd", "rpm", "tpm", "unknown"):
+            final_outcome = "quota_blocked"
+        elif deadline_expired:
+            final_outcome = "deadline_expired"
+        else:
+            final_outcome = last_outcome
+
+        quota_suffix = ""
+        if final_quota_kind is not None and final_next_available_at is not None:
+            next_iso = _format_utc_iso(final_next_available_at)
+            retry_text = (
+                f", через {final_retry_after_s:.1f} с" if final_retry_after_s is not None else ""
+            )
+            quota_suffix = f" [квота: {final_quota_kind}, доступно после {next_iso}{retry_text}]"
+
         raise LlmCallError(
             f"OpenRouter не дал ответ за {op.attempts_used} попыток ({last_reason}), "
-            f"модели: {', '.join(tried)}: {last_error}",
+            f"модели: {', '.join(tried)}{quota_suffix}: {last_error}",
             outcome=final_outcome,
             attempts_used=op.attempts_used,
             indeterminate=last_indeterminate,
             tried_models=tuple(tried),
+            quota_kind=final_quota_kind,
+            next_available_at=final_next_available_at,
+            retry_after_s=final_retry_after_s,
         )

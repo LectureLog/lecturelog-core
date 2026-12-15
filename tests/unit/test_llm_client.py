@@ -288,9 +288,9 @@ class SpyModelCooldown(ModelCooldown):
         super().__init__()
         self.marked: list[tuple[str, float]] = []
 
-    async def mark_rate_limited(self, model: str, ttl: float) -> None:
+    async def mark_rate_limited(self, model: str, ttl: float, *, kind: str = "unknown") -> float:
         self.marked.append((model, ttl))
-        await super().mark_rate_limited(model, ttl)
+        return await super().mark_rate_limited(model, ttl, kind=kind)
 
 
 @pytest.mark.asyncio
@@ -322,13 +322,15 @@ async def test_rate_limit_retries_other_model_and_marks_cooldown():
 
 @pytest.mark.asyncio
 async def test_raises_after_retries_exhausted_with_429_marker():
-    cooldown = ModelCooldown()
+    clock = FakeClock()
+    cooldown = ModelCooldown(time_func=clock, sleep_func=clock.sleep)
     fake = FakeAsyncOpenAI([_rate_limit_error(_RPM_RAW) for _ in range(3)])
-    client = LlmClient(fake, cooldown)
+    client = LlmClient(fake, cooldown, clock=clock, sleep=clock.sleep)
     with pytest.raises(RuntimeError) as exc_info:
         await client.call("q", models=["google/gemini-3.6-flash"], retries=3)
     message = str(exc_info.value)
     assert "429" in message or "RESOURCE_EXHAUSTED" in message
+    assert clock.slept == [12.0, 12.0]
 
 
 @pytest.mark.asyncio
@@ -584,8 +586,14 @@ async def test_empty_choices_list_falls_back_to_next_model():
 @pytest.mark.asyncio
 async def test_response_without_choices_exhausts_retries_with_clear_message():
     """Когда фолбэк не помог, наверх идёт понятная ошибка, а не TypeError."""
+    clock = FakeClock()
     fake = FakeAsyncOpenAI([_no_choices_resp(error={"code": 503}) for _ in range(3)])
-    client = LlmClient(fake, ModelCooldown())
+    client = LlmClient(
+        fake,
+        ModelCooldown(time_func=clock, sleep_func=clock.sleep),
+        clock=clock,
+        sleep=clock.sleep,
+    )
 
     with pytest.raises(RuntimeError) as exc_info:
         await client.call("q", models=["google/gemini-3.6-flash"], retries=3)
@@ -596,13 +604,19 @@ async def test_response_without_choices_exhausts_retries_with_clear_message():
 @pytest.mark.asyncio
 async def test_truncated_response_never_returned_to_caller():
     """Обрывок не должен утекать наверх как валидный ответ: там его ждёт парсер схемы."""
+    clock = FakeClock()
     fake = FakeAsyncOpenAI(
         [
             _truncated_resp('{"slides":[{"slide_num":13', native_finish="RECITATION")
             for _ in range(3)
         ]
     )
-    client = LlmClient(fake, ModelCooldown())
+    client = LlmClient(
+        fake,
+        ModelCooldown(time_func=clock, sleep_func=clock.sleep),
+        clock=clock,
+        sleep=clock.sleep,
+    )
 
     with pytest.raises(RuntimeError) as exc_info:
         await client.call("q", models=["google/gemini-3.6-flash"], retries=3)
