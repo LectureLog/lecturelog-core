@@ -27,6 +27,7 @@ from lecturelog.benchmarks.experiment_runner import (
     VariantConfig,
     build_comparison_report,
     export_blind_judge_bundles,
+    load_preflight_report,
     render_comparison_report_markdown,
     run_experiment,
 )
@@ -39,8 +40,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     elif cfg.execution_mode == "live" and not args.live:
         cfg = cfg.model_copy(update={"allow_live": False})
 
+    preflight = (
+        load_preflight_report(args.preflight_report) if args.preflight_report is not None else None
+    )
+
     try:
-        state = asyncio.run(run_experiment(cfg))
+        state = asyncio.run(run_experiment(cfg, preflight_report=preflight))
     except LiveRunBlockedError as exc:
         print(f"ОШИБКА: {exc}", file=sys.stderr)
         return 2
@@ -167,6 +172,12 @@ def build_parser() -> argparse.ArgumentParser:
             "Явно разрешить живые HTTP-запросы к OpenRouter (требуется подтверждённый "
             "BYOK preflight из тикета 23 и работа через GlobalQuotaPacer)."
         ),
+    )
+    p_run.add_argument(
+        "--preflight-report",
+        type=Path,
+        default=None,
+        help="Путь к JSON-отчёту `scripts/check_byok.py --live-probe --json`.",
     )
     p_run.set_defaults(func=_cmd_run)
 

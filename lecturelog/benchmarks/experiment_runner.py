@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import re
@@ -49,12 +50,18 @@ from lecturelog.domain.models import Section, Topic
 from lecturelog.domain.slides import SlideAsset
 from lecturelog.infrastructure.export.obsidian_exporter import ObsidianExporter
 from lecturelog.infrastructure.export.structure import build_structure
-from lecturelog.infrastructure.llm.byok_preflight import PreflightReport, run_byok_preflight
+from lecturelog.infrastructure.llm.byok_preflight import (
+    ModelPreflightResult,
+    OpenRouterKeyStatus,
+    PreflightReport,
+    run_byok_preflight,
+)
 from lecturelog.infrastructure.llm.llm_client import LlmClient
 from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
 from lecturelog.infrastructure.llm.quota_pacer import GlobalQuotaPacer
 from lecturelog.infrastructure.llm.quota_store import (
     InMemoryQuotaStore,
+    PostgresQuotaStore,
     QuotaBlockState,
     QuotaDecision,
     QuotaPacingStore,
@@ -93,10 +100,6 @@ SeriesStatus = Literal["in_progress", "completed", "incomplete_budget", "incompl
 
 class LiveRunBlockedError(RuntimeError):
     """Живой запуск запрещён: не включён явный флаг, не пройден BYOK preflight или нет pacer."""
-
-
-class SeriesBudgetExceededError(RuntimeError):
-    """Серия достигла лимита отправок или входных токенов до превышения доступного резерва."""
 
 
 class BudgetLimits(BaseModel):
@@ -372,6 +375,7 @@ class ExperimentState(BaseModel):
     budget_used_input_tokens: int = 0
     queue_order: list[dict[str, str]] = Field(default_factory=list)
     runs: list[ExperimentRunRecord] = Field(default_factory=list)
+    prior_failed_runs: list[ExperimentRunRecord] = Field(default_factory=list)
 
     def confirmed_keys(self) -> set[tuple[str, str, str, str]]:
         return {r.item_key for r in self.runs if r.status == "completed"}
@@ -1296,14 +1300,93 @@ def _assert_byok_preflight_confirmed(
         )
 
 
+def load_preflight_report(path: Path) -> PreflightReport:
+    """Загрузить JSON-отчёт `scripts/check_byok.py --live-probe --json` в `PreflightReport`."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Отчёт preflight {path} должен быть JSON-объектом.")
+    key_raw = raw.get("key_status")
+    key_status = (
+        OpenRouterKeyStatus(
+            ok=bool(key_raw.get("ok", False)),
+            is_free_tier=key_raw.get("is_free_tier"),
+            limit=key_raw.get("limit"),
+            limit_remaining=key_raw.get("limit_remaining"),
+            include_byok_in_limit=key_raw.get("include_byok_in_limit"),
+            error=key_raw.get("error"),
+        )
+        if isinstance(key_raw, dict)
+        else None
+    )
+    checks = tuple(
+        ModelPreflightResult(
+            model=str(item["model"]),
+            ok=bool(item.get("ok", False)),
+            endpoint_ok=item.get("endpoint_ok"),
+            endpoint_tag=item.get("endpoint_tag"),
+            endpoint_status=item.get("endpoint_status"),
+            structured_outputs=item.get("structured_outputs"),
+            is_byok=item.get("is_byok"),
+            provider_name=item.get("provider_name"),
+            generation_id=item.get("generation_id"),
+            cost=item.get("cost"),
+            error=item.get("error"),
+        )
+        for item in raw.get("checks", [])
+        if isinstance(item, dict) and "model" in item
+    )
+    stage_models = {
+        str(k): [str(m) for m in v]
+        for k, v in (raw.get("stage_models") or {}).items()
+        if isinstance(v, list)
+    }
+    return PreflightReport(
+        config_ok=bool(raw.get("config_ok", False)),
+        dry_run=bool(raw.get("dry_run", False)),
+        live_probe=bool(raw.get("live_probe", False)),
+        route_confirmed=bool(raw.get("route_confirmed", False)),
+        key_status=key_status,
+        stage_models=stage_models,
+        checks=checks,
+        errors=tuple(str(e) for e in raw.get("errors", [])),
+    )
+
+
+def _sequential_policy(base: QuotaPacingPolicy) -> QuotaPacingPolicy:
+    """Сохранить все настроенные лимиты/резервы/алиасы, ограничив параллелизм до 1."""
+    return dataclasses.replace(base, global_max_inflight=1, scarce_max_inflight=1)
+
+
+def _validate_resume_state_compatibility(state: ExperimentState, cfg: ExperimentConfig) -> None:
+    mismatches: list[str] = []
+    if state.experiment_id != cfg.experiment_id:
+        mismatches.append(
+            f"experiment_id: state={state.experiment_id!r} != cfg={cfg.experiment_id!r}"
+        )
+    if state.stage != cfg.stage:
+        mismatches.append(f"stage: state={state.stage!r} != cfg={cfg.stage!r}")
+    if state.execution_mode != cfg.execution_mode:
+        mismatches.append(
+            f"execution_mode: state={state.execution_mode!r} != cfg={cfg.execution_mode!r}"
+        )
+    if state.cache_mode != cfg.cache_mode:
+        mismatches.append(f"cache_mode: state={state.cache_mode!r} != cfg={cfg.cache_mode!r}")
+    if mismatches:
+        raise ValueError(
+            "Несовместимый state.json при возобновлении серии (" + "; ".join(mismatches) + ")."
+        )
+
+
 async def run_experiment(
     cfg: ExperimentConfig,
     *,
     transport_factory: Callable[[LectureInputSpec, VariantConfig], httpx.AsyncBaseTransport]
     | None = None,
     pacer_policy: QuotaPacingPolicy | None = None,
+    quota_store: QuotaPacingStore | None = None,
     git_revision: str | None = None,
     preflight_report: PreflightReport | None = None,
+    preflight_http_client: httpx.AsyncClient | None = None,
     live_api_key: str | None = None,
     live_base_url: str = "https://openrouter.ai/api/v1",
     warm_cache_seed_dir: Path | None = None,
@@ -1311,6 +1394,7 @@ async def run_experiment(
     """Выполнить серию сравнительных прогонов последовательно с учётом бюджета и резюме."""
     resolved_api_key = "sk-or-offline-test"
     resolved_base_url = "https://openrouter.ai/api/v1"
+    live_llm_cfg: Any = None
 
     if cfg.execution_mode == "live":
         if not cfg.allow_live:
@@ -1318,37 +1402,52 @@ async def run_experiment(
                 "Живые прогоны выключены по умолчанию: передайте allow_live=True (флаг --live) "
                 "и пройдите подтверждение BYOK (тикет 23)."
             )
+        from lecturelog.config.settings import FramesConfig, LlmConfig
+
         if preflight_report is not None:
             _assert_byok_preflight_confirmed(cfg, preflight_report)
             if not live_api_key:
-                from lecturelog.config.settings import LlmConfig
-
-                llm_cfg = LlmConfig()
-                resolved_api_key = llm_cfg.openrouter_key
-                resolved_base_url = llm_cfg.base_url
+                live_llm_cfg = LlmConfig()
+                resolved_api_key = live_llm_cfg.openrouter_key
+                resolved_base_url = live_llm_cfg.base_url
             else:
                 resolved_api_key = live_api_key
                 resolved_base_url = live_base_url
+                try:
+                    live_llm_cfg = LlmConfig(OPENROUTER_API_KEY=live_api_key)
+                except Exception:  # noqa: BLE001
+                    live_llm_cfg = None
         else:
-            from lecturelog.config.settings import FramesConfig, LlmConfig
-
-            llm_cfg = LlmConfig()
+            live_llm_cfg = (
+                LlmConfig(OPENROUTER_API_KEY=live_api_key) if live_api_key else LlmConfig()
+            )
             frames_cfg = FramesConfig()
+            required_csv = ",".join(sorted(_required_models_for_experiment(cfg)))
+            probe_llm_cfg = LlmConfig(
+                OPENROUTER_API_KEY=live_llm_cfg.openrouter_key,
+                OPENROUTER_BASE_URL=live_base_url if live_api_key else live_llm_cfg.base_url,
+                LLM_MODELS_SPLIT=required_csv,
+                LLM_MODELS_SUBSPLIT=required_csv,
+                LLM_MODELS_RENDER=required_csv,
+                LLM_MODELS_SLIDE_MATCH=required_csv,
+            )
             preflight_report = await run_byok_preflight(
-                llm_cfg,
+                probe_llm_cfg,
                 frames_cfg,
                 dry_run=False,
                 live_probe=True,
+                http_client=preflight_http_client,
             )
             _assert_byok_preflight_confirmed(cfg, preflight_report)
-            resolved_api_key = live_api_key or llm_cfg.openrouter_key
-            resolved_base_url = llm_cfg.base_url
+            resolved_api_key = live_api_key or live_llm_cfg.openrouter_key
+            resolved_base_url = live_base_url if live_api_key else live_llm_cfg.base_url
 
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
     state_path = cfg.output_dir / "state.json"
 
     if state_path.is_file():
         state = ExperimentState.load(state_path)
+        _validate_resume_state_compatibility(state, cfg)
         state.budget_limits = cfg.budget
     else:
         state = ExperimentState(
@@ -1366,223 +1465,275 @@ async def run_experiment(
     ]
 
     confirmed = state.confirmed_keys()
-    inner_store = InMemoryQuotaStore()
+    owned_pg_engine: Any = None
+    inner_store: QuotaPacingStore
+    if quota_store is not None:
+        inner_store = quota_store
+    elif cfg.execution_mode == "live":
+        try:
+            from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+            from lecturelog.config.settings import DatabaseConfig
+
+            db_cfg = DatabaseConfig()
+            owned_pg_engine = create_async_engine(db_cfg.url, pool_pre_ping=True)
+            session_factory = async_sessionmaker(owned_pg_engine, expire_on_commit=False)
+            inner_store = PostgresQuotaStore(session_factory=session_factory)
+        except Exception:  # noqa: BLE001
+            inner_store = InMemoryQuotaStore()
+    else:
+        inner_store = InMemoryQuotaStore()
+
     budget_store = SeriesBudgetQuotaStore(
         inner_store,
         limits=cfg.budget,
         initial_used_requests=state.budget_used_requests,
         initial_used_input_tokens=state.budget_used_input_tokens,
     )
-    resolved_policy = pacer_policy or QuotaPacingPolicy(
-        global_max_inflight=1,
-        scarce_max_inflight=1,
-    )
+    if pacer_policy is not None:
+        resolved_policy = _sequential_policy(pacer_policy)
+    elif cfg.execution_mode == "live" and live_llm_cfg is not None:
+        resolved_policy = _sequential_policy(live_llm_cfg.pacing_policy)
+    else:
+        resolved_policy = QuotaPacingPolicy(
+            global_max_inflight=1,
+            scarce_max_inflight=1,
+        )
     revision = git_revision or detect_git_revision()
     measurement_kind = _measurement_kind_for(cfg.execution_mode)
 
     async def _fast_sleep(_: float) -> None:
         return None
 
+    # Единые на всю серию телеметрия, cooldown и диспетчер квот (тикет 09).
+    series_telemetry = RouterTelemetryRegistry()
+    series_cooldown = ModelCooldown()
+    series_pacer = GlobalQuotaPacer(
+        store=budget_store,
+        policy=resolved_policy,
+        cooldown=series_cooldown,
+        telemetry=series_telemetry,
+        holder_id=f"exp:{cfg.experiment_id}",
+        heartbeat_interval_s=(
+            live_llm_cfg.quota_permit_heartbeat_s
+            if cfg.execution_mode == "live" and live_llm_cfg is not None
+            else None
+        ),
+        permit_ttl_s=(
+            live_llm_cfg.quota_permit_ttl_s
+            if cfg.execution_mode == "live" and live_llm_cfg is not None
+            else 30.0
+        ),
+        sleep=_fast_sleep if cfg.execution_mode != "live" else None,
+    )
+
     had_failure = False
     paused_by_budget = False
 
-    for lec, variant in queue:
-        item_key = (lec.lecture_id, variant.name, cfg.stage, cfg.cache_mode)
-        if item_key in confirmed:
-            continue
+    try:
+        for lec, variant in queue:
+            item_key = (lec.lecture_id, variant.name, cfg.stage, cfg.cache_mode)
+            if item_key in confirmed:
+                continue
 
-        if not budget_store.can_start_next(min_requests=1):
-            paused_by_budget = True
-            state.series_status = "incomplete_budget"
-            state.incomplete_reason = budget_store.exhausted_reason or "budget_exhausted"
-            state.save(state_path)
-            break
-
-        run_id = (
-            f"{cfg.experiment_id}__{lec.lecture_id}__{variant.name}__{cfg.stage}__{cfg.cache_mode}"
-        )
-        cache_namespace = _build_cache_namespace(
-            cfg.experiment_id, variant.name, lec.lecture_id, cfg.cache_mode
-        )
-        run_dir = cfg.output_dir / "runs" / cache_namespace
-        run_dir.mkdir(parents=True, exist_ok=True)
-
-        telemetry = RouterTelemetryRegistry()
-        cooldown = ModelCooldown()
-        pacer = GlobalQuotaPacer(
-            store=budget_store,
-            policy=resolved_policy,
-            cooldown=cooldown,
-            telemetry=telemetry,
-            holder_id=f"exp:{run_id}",
-            heartbeat_interval_s=None,
-            sleep=_fast_sleep if cfg.execution_mode != "live" else None,
-        )
-
-        # Определяем транспорт: offline mock/replay по умолчанию, live — только через pacer.
-        transport: httpx.AsyncBaseTransport | None
-        if transport_factory is not None:
-            transport = transport_factory(lec, variant)
-        elif cfg.execution_mode == "live":
-            transport = None
-        elif cfg.execution_mode == "replay":
-            if cfg.replay_file is None:
-                raise ValueError("Для execution_mode='replay' необходимо указать replay_file.")
-            transport = build_replay_transport(cfg.replay_file)
-        else:
-            cues = parse_ordered_cues(lec.srt_path.read_text(encoding="utf-8"))
-            srt_start = format_srt_seconds(cues[0].start_s).split(",")[0] if cues else "00:00:00"
-            srt_end = format_srt_seconds(cues[-1].end_s).split(",")[0] if cues else "00:04:30"
-            transport = build_default_mock_transport(srt_start=srt_start, srt_end=srt_end)
-
-        http_client = build_openrouter_http_client(
-            transport=transport,
-            telemetry=telemetry,
-        )
-        sdk_client = openai.AsyncOpenAI(
-            api_key=resolved_api_key,
-            base_url=resolved_base_url,
-            http_client=http_client,
-            max_retries=0,
-        )
-        llm_client = LlmClient(
-            sdk_client,
-            cooldown,
-            max_attempts_required=variant.max_attempts_required,
-            max_attempts_optional=variant.max_attempts_optional,
-            sleep=_fast_sleep if cfg.execution_mode != "live" else None,
-            telemetry=telemetry,
-            pacer=pacer,
-        )
-
-        stage_models = variant.resolved_stage_models()
-        structurizer = GeminiStructurizer(
-            gemini_client=llm_client,
-            split_models=stage_models["split"],
-            subsplit_models=stage_models["subsplit"],
-            render_models=stage_models["render"],
-            render_profile=variant.render_profile,
-            render_lite_models=stage_models["render_lite"],
-            slide_match_legacy_pass1_models=stage_models["slide_match_legacy_pass1"],
-            slide_match_legacy_pass2_models=stage_models["slide_match_legacy_pass2"],
-            slide_catalog_models=stage_models["slide_catalog"],
-            slide_verify_models=stage_models["slide_verify"],
-            document_alignment_mode=variant.document_alignment_mode,
-            compact_transcript=variant.compact_transcript,
-            concurrency_subsplit=1,
-            concurrency_render=1,
-            prompts_dir=cfg.prompts_dir,
-            effort_split=variant.effort_split,
-            effort_subsplit=variant.effort_subsplit,
-            effort_render=variant.effort_render,
-            effort_render_lite=variant.effort_render_lite,
-            effort_slide_match=variant.effort_slide_match,
-        )
-
-        fp_inputs = structurizer.structurize_fingerprint_inputs()
-        prompt_versions = {
-            stage_k: f"{fname}:{digest}"
-            for stage_k, (fname, digest) in fp_inputs["prompts"].items()
-        }
-        input_checksums = _compute_input_checksums(lec)
-        started_at = _utcnow_iso()
-        t0 = time.monotonic()
-
-        status: RunStatus = "completed"
-        error_msg: str | None = None
-        artifacts: dict[str, str] = {}
-        skip_reasons: list[str] = []
-
-        try:
-            with bind_task_telemetry(run_id, telemetry):
-                if cfg.stage == "plan":
-                    artifacts = await _execute_stage_plan(structurizer, lec, run_dir)
-                elif cfg.stage == "subsplit":
-                    artifacts = await _execute_stage_subsplit(structurizer, lec, run_dir)
-                elif cfg.stage == "render":
-                    artifacts = await _execute_stage_render(
-                        structurizer,
-                        lec,
-                        run_dir,
-                        run_id,
-                        cache_mode=cfg.cache_mode,
-                        warm_cache_dir=warm_cache_seed_dir,
-                    )
-                else:
-                    artifacts = await _execute_stage_full(structurizer, lec, run_dir, run_id)
-        except Exception as exc:  # noqa: BLE001
-            if budget_store.budget_exhausted:
-                status = "paused_budget"
+            if not budget_store.can_start_next(min_requests=1):
                 paused_by_budget = True
-                error_msg = budget_store.exhausted_reason or str(exc)
-                skip_reasons.append(f"budget_exhausted:{error_msg}")
+                state.series_status = "incomplete_budget"
+                state.incomplete_reason = budget_store.exhausted_reason or "budget_exhausted"
+                state.save(state_path)
+                break
+
+            run_id = (
+                f"{cfg.experiment_id}__{lec.lecture_id}__{variant.name}__"
+                f"{cfg.stage}__{cfg.cache_mode}"
+            )
+            cache_namespace = _build_cache_namespace(
+                cfg.experiment_id, variant.name, lec.lecture_id, cfg.cache_mode
+            )
+            run_dir = cfg.output_dir / "runs" / cache_namespace
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+            # Определяем транспорт: offline mock/replay по умолчанию, live — только через pacer.
+            transport: httpx.AsyncBaseTransport | None
+            if transport_factory is not None:
+                transport = transport_factory(lec, variant)
+            elif cfg.execution_mode == "live":
+                transport = None
+            elif cfg.execution_mode == "replay":
+                if cfg.replay_file is None:
+                    raise ValueError("Для execution_mode='replay' необходимо указать replay_file.")
+                transport = build_replay_transport(cfg.replay_file)
             else:
-                status = "failed"
-                had_failure = True
-                error_msg = f"{type(exc).__name__}: {exc}"
-        finally:
-            await http_client.aclose()
+                cues = parse_ordered_cues(lec.srt_path.read_text(encoding="utf-8"))
+                srt_start = (
+                    format_srt_seconds(cues[0].start_s).split(",")[0] if cues else "00:00:00"
+                )
+                srt_end = format_srt_seconds(cues[-1].end_s).split(",")[0] if cues else "00:04:30"
+                transport = build_default_mock_transport(srt_start=srt_start, srt_end=srt_end)
 
-        wall_ms = (time.monotonic() - t0) * 1000.0
-        finished_at = _utcnow_iso()
-        summary = telemetry.summary_for(run_id)
-        run_metrics = _metrics_from_summary(summary, wall_duration_ms=wall_ms)
-        for st_snap in run_metrics.by_stage.values():
-            skip_reasons.extend(st_snap.skipped_reasons)
+            http_client = build_openrouter_http_client(
+                transport=transport,
+                telemetry=series_telemetry,
+            )
+            sdk_client = openai.AsyncOpenAI(
+                api_key=resolved_api_key,
+                base_url=resolved_base_url,
+                http_client=http_client,
+                max_retries=0,
+            )
+            llm_client = LlmClient(
+                sdk_client,
+                series_cooldown,
+                max_attempts_required=variant.max_attempts_required,
+                max_attempts_optional=variant.max_attempts_optional,
+                sleep=_fast_sleep if cfg.execution_mode != "live" else None,
+                telemetry=series_telemetry,
+                pacer=series_pacer,
+            )
 
-        record = ExperimentRunRecord(
-            run_id=run_id,
-            experiment_id=cfg.experiment_id,
-            lecture_id=lec.lecture_id,
-            split=lec.split,
-            modality=lec.modality,
-            variant_name=variant.name,
-            role=variant.role,
-            stage=cfg.stage,
-            execution_mode=cfg.execution_mode,
-            measurement_kind=measurement_kind,
-            cache_mode=cfg.cache_mode,
-            cache_namespace=cache_namespace,
-            git_revision=revision,
-            input_checksums=input_checksums,
-            prompt_versions=prompt_versions,
-            models=stage_models,
-            efforts={
-                "split": variant.effort_split,
-                "subsplit": variant.effort_subsplit,
-                "render": variant.effort_render,
-                "render_lite": variant.effort_render_lite or variant.effort_render,
-                "slide_match": variant.effort_slide_match,
-            },
-            options={
-                "compact_transcript": variant.compact_transcript,
-                "render_profile": variant.render_profile,
-                "document_alignment_mode": variant.document_alignment_mode,
-                "lite_subsplit": variant.lite_subsplit,
-                "lite_slide_catalog": variant.lite_slide_catalog,
-                "lite_slide_verify": variant.lite_slide_verify,
-            },
-            status=status,
-            skip_reasons=skip_reasons,
-            error=error_msg,
-            started_at=started_at,
-            finished_at=finished_at,
-            metrics=run_metrics,
-            artifact_paths=artifacts,
-        )
+            stage_models = variant.resolved_stage_models()
+            structurizer = GeminiStructurizer(
+                gemini_client=llm_client,
+                split_models=stage_models["split"],
+                subsplit_models=stage_models["subsplit"],
+                render_models=stage_models["render"],
+                render_profile=variant.render_profile,
+                render_lite_models=stage_models["render_lite"],
+                slide_match_legacy_pass1_models=stage_models["slide_match_legacy_pass1"],
+                slide_match_legacy_pass2_models=stage_models["slide_match_legacy_pass2"],
+                slide_catalog_models=stage_models["slide_catalog"],
+                slide_verify_models=stage_models["slide_verify"],
+                document_alignment_mode=variant.document_alignment_mode,
+                compact_transcript=variant.compact_transcript,
+                concurrency_subsplit=1,
+                concurrency_render=1,
+                prompts_dir=cfg.prompts_dir,
+                effort_split=variant.effort_split,
+                effort_subsplit=variant.effort_subsplit,
+                effort_render=variant.effort_render,
+                effort_render_lite=variant.effort_render_lite,
+                effort_slide_match=variant.effort_slide_match,
+            )
 
-        # Заменяем незавершённую запись с тем же ключом, но никогда не дублируем подтверждённые.
-        state.runs = [r for r in state.runs if r.item_key != item_key]
-        state.runs.append(record)
-        state.budget_used_requests = budget_store.used_requests
-        state.budget_used_input_tokens = budget_store.used_input_tokens
-        if paused_by_budget:
-            state.series_status = "incomplete_budget"
-            state.incomplete_reason = budget_store.exhausted_reason or "budget_exhausted"
-        state.save(state_path)
+            fp_inputs = structurizer.structurize_fingerprint_inputs()
+            prompt_versions = {
+                stage_k: f"{fname}:{digest}"
+                for stage_k, (fname, digest) in fp_inputs["prompts"].items()
+            }
+            input_checksums = _compute_input_checksums(lec)
+            started_at = _utcnow_iso()
+            t0 = time.monotonic()
 
-        if paused_by_budget:
-            break
+            status: RunStatus = "completed"
+            error_msg: str | None = None
+            artifacts: dict[str, str] = {}
+            skip_reasons: list[str] = []
+
+            try:
+                with bind_task_telemetry(run_id, series_telemetry):
+                    if cfg.stage == "plan":
+                        artifacts = await _execute_stage_plan(structurizer, lec, run_dir)
+                    elif cfg.stage == "subsplit":
+                        artifacts = await _execute_stage_subsplit(structurizer, lec, run_dir)
+                    elif cfg.stage == "render":
+                        artifacts = await _execute_stage_render(
+                            structurizer,
+                            lec,
+                            run_dir,
+                            run_id,
+                            cache_mode=cfg.cache_mode,
+                            warm_cache_dir=warm_cache_seed_dir,
+                        )
+                    else:
+                        artifacts = await _execute_stage_full(structurizer, lec, run_dir, run_id)
+                # Если опциональная операция перехватила исчерпание бюджета и пропустила шаг,
+                # прогон всё равно нельзя считать завершённым.
+                if budget_store.budget_exhausted:
+                    status = "paused_budget"
+                    paused_by_budget = True
+                    error_msg = budget_store.exhausted_reason or "budget_exhausted"
+                    skip_reasons.append(f"budget_exhausted:{error_msg}")
+            except Exception as exc:  # noqa: BLE001
+                if budget_store.budget_exhausted:
+                    status = "paused_budget"
+                    paused_by_budget = True
+                    error_msg = budget_store.exhausted_reason or str(exc)
+                    skip_reasons.append(f"budget_exhausted:{error_msg}")
+                else:
+                    status = "failed"
+                    had_failure = True
+                    error_msg = f"{type(exc).__name__}: {exc}"
+            finally:
+                await http_client.aclose()
+
+            wall_ms = (time.monotonic() - t0) * 1000.0
+            finished_at = _utcnow_iso()
+            summary = series_telemetry.summary_for(run_id)
+            run_metrics = _metrics_from_summary(summary, wall_duration_ms=wall_ms)
+            for st_snap in run_metrics.by_stage.values():
+                skip_reasons.extend(st_snap.skipped_reasons)
+
+            record = ExperimentRunRecord(
+                run_id=run_id,
+                experiment_id=cfg.experiment_id,
+                lecture_id=lec.lecture_id,
+                split=lec.split,
+                modality=lec.modality,
+                variant_name=variant.name,
+                role=variant.role,
+                stage=cfg.stage,
+                execution_mode=cfg.execution_mode,
+                measurement_kind=measurement_kind,
+                cache_mode=cfg.cache_mode,
+                cache_namespace=cache_namespace,
+                git_revision=revision,
+                input_checksums=input_checksums,
+                prompt_versions=prompt_versions,
+                models=stage_models,
+                efforts={
+                    "split": variant.effort_split,
+                    "subsplit": variant.effort_subsplit,
+                    "render": variant.effort_render,
+                    "render_lite": variant.effort_render_lite or variant.effort_render,
+                    "slide_match": variant.effort_slide_match,
+                },
+                options={
+                    "compact_transcript": variant.compact_transcript,
+                    "render_profile": variant.render_profile,
+                    "document_alignment_mode": variant.document_alignment_mode,
+                    "lite_subsplit": variant.lite_subsplit,
+                    "lite_slide_catalog": variant.lite_slide_catalog,
+                    "lite_slide_verify": variant.lite_slide_verify,
+                },
+                status=status,
+                skip_reasons=skip_reasons,
+                error=error_msg,
+                started_at=started_at,
+                finished_at=finished_at,
+                metrics=run_metrics,
+                artifact_paths=artifacts,
+            )
+
+            # Сохраняем историю прежних прерванных/упавших попыток для полного учёта расхода,
+            # не дублируя подтверждённые записи в state.runs.
+            replaced = [r for r in state.runs if r.item_key == item_key]
+            for prev in replaced:
+                if prev.status != "completed":
+                    state.prior_failed_runs.append(prev)
+            state.runs = [r for r in state.runs if r.item_key != item_key]
+            state.runs.append(record)
+            state.budget_used_requests = budget_store.used_requests
+            state.budget_used_input_tokens = budget_store.used_input_tokens
+            if paused_by_budget:
+                state.series_status = "incomplete_budget"
+                state.incomplete_reason = budget_store.exhausted_reason or "budget_exhausted"
+            state.save(state_path)
+
+            if paused_by_budget:
+                break
+    finally:
+        if owned_pg_engine is not None:
+            await owned_pg_engine.dispose()
 
     if not paused_by_budget:
         all_keys = {(lec.lecture_id, var.name, cfg.stage, cfg.cache_mode) for lec, var in queue}
@@ -1696,27 +1847,32 @@ def build_comparison_report(state: ExperimentState) -> ComparisonReport:
     grouped: dict[tuple[CacheMode, str], list[ExperimentRunRecord]] = {}
     for run in state.runs:
         grouped.setdefault((run.cache_mode, run.variant_name), []).append(run)
+    prior_grouped: dict[tuple[CacheMode, str], list[ExperimentRunRecord]] = {}
+    for prev in state.prior_failed_runs:
+        prior_grouped.setdefault((prev.cache_mode, prev.variant_name), []).append(prev)
 
     summaries: list[VariantSummary] = []
     for (cache_mode, variant_name), runs in sorted(grouped.items()):
+        prior_runs = prior_grouped.get((cache_mode, variant_name), [])
+        all_attempts_runs = [*runs, *prior_runs]
         total = len(runs)
         completed = [r for r in runs if r.status == "completed"]
-        failed = [r for r in runs if r.status == "failed"]
-        paused = [r for r in runs if r.status == "paused_budget"]
+        failed = [r for r in all_attempts_runs if r.status == "failed"]
+        paused = [r for r in all_attempts_runs if r.status == "paused_budget"]
         skipped = [r for r in runs if r.status == "skipped"]
 
-        total_attempts = sum(r.metrics.router_http_attempts for r in runs)
-        total_usage_resp = sum(r.metrics.responses_with_usage for r in runs)
-        total_accepted = sum(r.metrics.accepted_results for r in runs)
-        total_rejected = sum(r.metrics.rejected_results for r in runs)
-        total_indet = sum(r.metrics.indeterminate_attempts for r in runs)
-        total_ckpt = sum(r.metrics.checkpoint_hits for r in runs)
-        total_prompt = sum(r.metrics.prompt_tokens for r in runs)
-        total_output = sum(r.metrics.output_tokens for r in runs)
-        total_est = sum(r.metrics.estimated_input_tokens for r in runs)
-        total_gen_ms = round(sum(r.metrics.generation_duration_ms for r in runs), 2)
-        total_wait_ms = round(sum(r.metrics.pacing_wait_ms for r in runs), 2)
-        total_wall_ms = round(sum(r.metrics.wall_duration_ms for r in runs), 2)
+        total_attempts = sum(r.metrics.router_http_attempts for r in all_attempts_runs)
+        total_usage_resp = sum(r.metrics.responses_with_usage for r in all_attempts_runs)
+        total_accepted = sum(r.metrics.accepted_results for r in all_attempts_runs)
+        total_rejected = sum(r.metrics.rejected_results for r in all_attempts_runs)
+        total_indet = sum(r.metrics.indeterminate_attempts for r in all_attempts_runs)
+        total_ckpt = sum(r.metrics.checkpoint_hits for r in all_attempts_runs)
+        total_prompt = sum(r.metrics.prompt_tokens for r in all_attempts_runs)
+        total_output = sum(r.metrics.output_tokens for r in all_attempts_runs)
+        total_est = sum(r.metrics.estimated_input_tokens for r in all_attempts_runs)
+        total_gen_ms = round(sum(r.metrics.generation_duration_ms for r in all_attempts_runs), 2)
+        total_wait_ms = round(sum(r.metrics.pacing_wait_ms for r in all_attempts_runs), 2)
+        total_wall_ms = round(sum(r.metrics.wall_duration_ms for r in all_attempts_runs), 2)
 
         completed_count = len(completed)
         summaries.append(
@@ -1765,12 +1921,13 @@ def build_comparison_report(state: ExperimentState) -> ComparisonReport:
     pairs: list[PairComparisonRow] = []
     for (lec_id, stage, cache_mode), runs in sorted(by_pair_key.items()):
         ctrl = next((r for r in runs if r.role == "control"), None)
-        exps = [r for r in runs if r.role == "experiment"]
+        exps: list[ExperimentRunRecord | None] = [r for r in runs if r.role == "experiment"]
         if not exps:
-            exps = [None]  # type: ignore[list-item]
+            exps = [None]
         for exp in exps:
             sample = ctrl or exp
-            assert sample is not None
+            if sample is None:
+                continue
             delta_att = (
                 (exp.metrics.router_http_attempts - ctrl.metrics.router_http_attempts)
                 if ctrl is not None and exp is not None
@@ -1980,64 +2137,78 @@ def export_blind_judge_bundles(
     lectures_by_id = {lec.lecture_id: lec for lec in lectures}
     bundles: dict[str, dict[str, Path]] = {}
 
-    by_lecture: dict[str, list[ExperimentRunRecord]] = {}
+    by_group: dict[tuple[str, ExperimentStage, CacheMode], list[ExperimentRunRecord]] = {}
     for run in state.runs:
         if run.status == "completed" and "note_md" in run.artifact_paths:
-            by_lecture.setdefault(run.lecture_id, []).append(run)
+            by_group.setdefault((run.lecture_id, run.stage, run.cache_mode), []).append(run)
 
-    for lec_idx, (lecture_id, runs) in enumerate(sorted(by_lecture.items())):
+    lecture_group_counts: dict[str, int] = {}
+    for lec_id, _stage, _cache in by_group:
+        lecture_group_counts[lec_id] = lecture_group_counts.get(lec_id, 0) + 1
+
+    pair_idx = 0
+    for (lecture_id, stage, cache_mode), runs in sorted(by_group.items()):
         ctrl = next((r for r in runs if r.role == "control"), None)
-        exp = next((r for r in runs if r.role == "experiment"), None)
-        if ctrl is None or exp is None:
+        exps = [r for r in runs if r.role == "experiment"]
+        if ctrl is None or not exps:
             continue
         lec = lectures_by_id[lecture_id]
         srt_text = lec.srt_path.read_text(encoding="utf-8")
-        extra_tokens = (ctrl.variant_name, exp.variant_name, ctrl.run_id, exp.run_id)
+        multi_for_lecture = lecture_group_counts.get(lecture_id, 0) > 1 or len(exps) > 1
 
-        def _pack(
-            rec: ExperimentRunRecord,
-            *,
-            _srt: str = srt_text,
-            _tokens: tuple[str, ...] = extra_tokens,
-        ) -> dict[str, Any]:
-            note_md = Path(rec.artifact_paths["note_md"]).read_text(encoding="utf-8")
-            structure = json.loads(
-                Path(rec.artifact_paths["structure_json"]).read_text(encoding="utf-8")
+        for exp in exps:
+            extra_tokens = (ctrl.variant_name, exp.variant_name, ctrl.run_id, exp.run_id)
+            bundle_key = (
+                f"{lecture_id}__{exp.variant_name}__{stage}__{cache_mode}"
+                if multi_for_lecture
+                else lecture_id
             )
-            diag: dict[str, Any] = {}
-            if "alignment_diagnostics_json" in rec.artifact_paths:
-                raw_diag = json.loads(
-                    Path(rec.artifact_paths["alignment_diagnostics_json"]).read_text(
-                        encoding="utf-8"
-                    )
-                )
-                diag = _sanitize_diagnostics_obj(raw_diag, _tokens)
-            return {
-                "source_hashes": rec.input_checksums,
-                "transcript_srt": _srt,
-                "note_md": _strip_identifying_tokens(note_md, _tokens),
-                "structure": structure,
-                "alignment_diagnostics": diag,
-                "metadata": {
-                    "run_id": rec.run_id,
-                    "variant_name": rec.variant_name,
-                    "role": rec.role,
-                    "stage": rec.stage,
-                    "cache_mode": rec.cache_mode,
-                    "git_revision": rec.git_revision,
-                    "models": rec.models,
-                    "efforts": rec.efforts,
-                    "options": rec.options,
-                },
-            }
 
-        bundles[lecture_id] = prepare_blind_pair(
-            lecture_id=lecture_id,
-            run_left=_pack(ctrl),
-            run_right=_pack(exp),
-            output_dir=output_dir / lecture_id,
-            seed=seed + lec_idx,
-        )
+            def _pack(
+                rec: ExperimentRunRecord,
+                *,
+                _srt: str = srt_text,
+                _tokens: tuple[str, ...] = extra_tokens,
+            ) -> dict[str, Any]:
+                note_md = Path(rec.artifact_paths["note_md"]).read_text(encoding="utf-8")
+                structure = json.loads(
+                    Path(rec.artifact_paths["structure_json"]).read_text(encoding="utf-8")
+                )
+                diag: dict[str, Any] = {}
+                if "alignment_diagnostics_json" in rec.artifact_paths:
+                    raw_diag = json.loads(
+                        Path(rec.artifact_paths["alignment_diagnostics_json"]).read_text(
+                            encoding="utf-8"
+                        )
+                    )
+                    diag = _sanitize_diagnostics_obj(raw_diag, _tokens)
+                return {
+                    "source_hashes": rec.input_checksums,
+                    "transcript_srt": _srt,
+                    "note_md": _strip_identifying_tokens(note_md, _tokens),
+                    "structure": structure,
+                    "alignment_diagnostics": diag,
+                    "metadata": {
+                        "run_id": rec.run_id,
+                        "variant_name": rec.variant_name,
+                        "role": rec.role,
+                        "stage": rec.stage,
+                        "cache_mode": rec.cache_mode,
+                        "git_revision": rec.git_revision,
+                        "models": rec.models,
+                        "efforts": rec.efforts,
+                        "options": rec.options,
+                    },
+                }
+
+            bundles[bundle_key] = prepare_blind_pair(
+                lecture_id=lecture_id,
+                run_left=_pack(ctrl),
+                run_right=_pack(exp),
+                output_dir=output_dir / bundle_key,
+                seed=seed + pair_idx,
+            )
+            pair_idx += 1
 
     return bundles
 

@@ -743,3 +743,159 @@ def test_cli_demo_runs_offline_and_produces_report_and_blind_bundle(tmp_path: Pa
         / "pass_a"
         / "candidate_A_note.md"
     ).is_file()
+
+
+@pytest.mark.asyncio
+async def test_resume_preserves_prior_paused_spend_and_rejects_incompatible_state(tmp_path: Path):
+    srt = tmp_path / "lecture.srt"
+    srt.write_text(_SAMPLE_SRT, encoding="utf-8")
+    out_dir = tmp_path / "resume_cost_out"
+
+    cfg = ExperimentConfig(
+        experiment_id="exp-cost-history",
+        stage="plan",
+        execution_mode="mock",
+        output_dir=out_dir,
+        lectures=[LectureInputSpec(lecture_id="dev-1", srt_path=srt)],
+        variants=[
+            VariantConfig(name="control", role="control"),
+            VariantConfig(name="exp", role="experiment", compact_transcript=True),
+        ],
+        budget=BudgetLimits(max_requests=3, reserve_requests=0),  # control=2, exp упрётся на 2-м
+    )
+    state1 = await run_experiment(cfg)
+    assert state1.series_status == "incomplete_budget"
+    paused_exp = next(r for r in state1.runs if r.variant_name == "exp")
+    assert paused_exp.status == "paused_budget"
+    paused_attempts = paused_exp.metrics.router_http_attempts
+    assert paused_attempts == 1
+
+    # Несовместимый режим при возобновлении обязан падать с ValueError.
+    cfg_bad = cfg.model_copy(update={"cache_mode": "warm_resume"})
+    with pytest.raises(ValueError, match="cache_mode"):
+        await run_experiment(cfg_bad)
+
+    # Возобновление с расширенным бюджетом сохраняет историю расхода прерванного прогона.
+    cfg_ok = cfg.model_copy(update={"budget": BudgetLimits(max_requests=20, reserve_requests=0)})
+    state2 = await run_experiment(cfg_ok)
+    assert state2.series_status == "completed"
+    assert len(state2.prior_failed_runs) == 1
+    report = build_comparison_report(state2)
+    exp_summary = next(s for s in report.variant_summaries if s.variant_name == "exp")
+    # 1 прерванная попытка + 2 успешные попытки = 3 попытки на 1 завершение!
+    assert exp_summary.total_router_http_attempts == paused_attempts + 2
+    assert exp_summary.requests_per_completed_run == float(paused_attempts + 2)
+
+
+@pytest.mark.asyncio
+async def test_live_mode_probes_experiment_models_and_uses_env_pacing_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import httpx
+
+    from lecturelog.benchmarks.experiment_runner import (
+        build_default_mock_transport,
+        load_preflight_report,
+    )
+
+    srt = tmp_path / "lecture.srt"
+    srt.write_text(_SAMPLE_SRT, encoding="utf-8")
+    monkeypatch.setenv(
+        "LLM_QUOTA_LIMITS_JSON",
+        json.dumps({"default::gemini-3.5-flash-lite": {"rpm": 30, "tpm": 500000, "rpd": 50}}),
+    )
+
+    probed_models: list[str] = []
+
+    def _preflight_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/key"):
+            return httpx.Response(200, json={"data": {"is_free_tier": False}})
+        if "/endpoints" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "endpoints": [
+                            {
+                                "tag": "google-ai-studio",
+                                "status": 0,
+                                "structured_outputs": True,
+                                "provider_name": "Google AI Studio",
+                            }
+                        ]
+                    }
+                },
+            )
+        if path.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            probed_models.append(body["model"])
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"gen-probe-{len(probed_models)}",
+                    "choices": [{"message": {"content": "OK"}}],
+                },
+            )
+        if path.endswith("/generation"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "is_byok": True,
+                        "provider_name": "Google AI Studio",
+                        "cost": 0.0,
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = ExperimentConfig(
+        experiment_id="exp-live-lite-probe",
+        stage="plan",
+        execution_mode="live",
+        allow_live=True,
+        output_dir=tmp_path / "live_probe_out",
+        lectures=[LectureInputSpec(lecture_id="dev-1", srt_path=srt)],
+        variants=[
+            VariantConfig(name="exp_lite_sub", role="experiment", lite_subsplit=True),
+        ],
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_preflight_handler)) as pf_client:
+        state = await run_experiment(
+            cfg,
+            live_api_key="sk-or-v1-test-key",
+            preflight_http_client=pf_client,
+            quota_store=InMemoryQuotaStore(),
+            transport_factory=lambda _l, _v: build_default_mock_transport(),
+        )
+    assert state.series_status == "completed"
+    assert "google/gemini-3.5-flash-lite" in probed_models
+
+    # Проверяем загрузку JSON-отчёта preflight для CLI --preflight-report.
+    pf_json = tmp_path / "preflight.json"
+    pf_json.write_text(
+        json.dumps(
+            {
+                "config_ok": True,
+                "dry_run": False,
+                "live_probe": True,
+                "route_confirmed": True,
+                "key_status": {"ok": True},
+                "stage_models": {"split": ["google/gemini-3.6-flash"]},
+                "checks": [
+                    {
+                        "model": "google/gemini-3.6-flash",
+                        "ok": True,
+                        "is_byok": True,
+                        "provider_name": "Google AI Studio",
+                        "cost": 0.0,
+                    }
+                ],
+                "errors": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_preflight_report(pf_json)
+    assert loaded.ready_for_live_run is True
