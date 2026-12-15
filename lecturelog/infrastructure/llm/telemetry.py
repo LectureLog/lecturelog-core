@@ -2024,3 +2024,92 @@ def compare_auxiliary_operation_runs(
         saved_prompt_tokens=base_st.prompt_tokens - cand_st.prompt_tokens,
         saved_output_tokens=base_st.output_tokens - cand_st.output_tokens,
     )
+
+
+_PLANNING_STAGES: tuple[str, ...] = ("unified_plan", "split_topics", "subsplit")
+
+
+@dataclass(frozen=True)
+class PlanningComparison:
+    """Отдельное сравнение стадии планирования (двухэтапное vs единый план)."""
+
+    baseline_task_id: str
+    candidate_task_id: str
+    baseline_planning_http_attempts: int
+    candidate_planning_http_attempts: int
+    saved_planning_http_attempts: int
+    candidate_unified_plan_attempts: int
+    candidate_local_repair_attempts: int
+    candidate_fallback_split_topics_attempts: int
+    baseline_planning_prompt_tokens: int
+    candidate_planning_prompt_tokens: int
+    saved_planning_prompt_tokens: int
+    saved_planning_prompt_tokens_pct: float
+    baseline_planning_output_tokens: int
+    candidate_planning_output_tokens: int
+    saved_planning_output_tokens: int
+    baseline_planning_duration_ms: float
+    candidate_planning_duration_ms: float
+    planning_duration_delta_ms: float
+    candidate_unified_rejected_reasons: tuple[tuple[str, str], ...]
+    baseline_models_and_efforts: tuple[tuple[str, str | None], ...]
+    candidate_models_and_efforts: tuple[tuple[str, str | None], ...]
+
+
+def _aggregate_planning_stages(summary: TaskAttemptSummary) -> dict[str, Any]:
+    http_attempts = 0
+    prompt_tokens = 0
+    output_tokens = 0
+    duration_ms = 0.0
+    models: set[tuple[str, str | None]] = set()
+    for stage_name in _PLANNING_STAGES:
+        st = summary.by_stage.get(stage_name)
+        if st is None:
+            continue
+        http_attempts += st.router_http_attempts
+        prompt_tokens += st.prompt_tokens
+        output_tokens += st.output_tokens
+        duration_ms += st.total_duration_ms
+        models.update(st.models_and_efforts)
+    return {
+        "http_attempts": http_attempts,
+        "prompt_tokens": prompt_tokens,
+        "output_tokens": output_tokens,
+        "duration_ms": round(duration_ms, 3),
+        "models": tuple(sorted(models, key=lambda pair: (pair[0], pair[1] or ""))),
+    }
+
+
+def compare_planning_runs(
+    baseline: TaskAttemptSummary,
+    candidate: TaskAttemptSummary,
+) -> PlanningComparison:
+    """Сравнить планирование контрольного (двухэтапного) и кандидатского (единого) прогонов."""
+    base = _aggregate_planning_stages(baseline)
+    cand = _aggregate_planning_stages(candidate)
+    cand_unified = candidate.by_stage.get("unified_plan", StageAttemptSummary())
+    cand_subsplit = candidate.by_stage.get("subsplit", StageAttemptSummary())
+    cand_split_topics = candidate.by_stage.get("split_topics", StageAttemptSummary())
+    return PlanningComparison(
+        baseline_task_id=baseline.task_id,
+        candidate_task_id=candidate.task_id,
+        baseline_planning_http_attempts=base["http_attempts"],
+        candidate_planning_http_attempts=cand["http_attempts"],
+        saved_planning_http_attempts=base["http_attempts"] - cand["http_attempts"],
+        candidate_unified_plan_attempts=cand_unified.router_http_attempts,
+        candidate_local_repair_attempts=cand_subsplit.router_http_attempts,
+        candidate_fallback_split_topics_attempts=cand_split_topics.router_http_attempts,
+        baseline_planning_prompt_tokens=base["prompt_tokens"],
+        candidate_planning_prompt_tokens=cand["prompt_tokens"],
+        saved_planning_prompt_tokens=base["prompt_tokens"] - cand["prompt_tokens"],
+        saved_planning_prompt_tokens_pct=_pct_saved(base["prompt_tokens"], cand["prompt_tokens"]),
+        baseline_planning_output_tokens=base["output_tokens"],
+        candidate_planning_output_tokens=cand["output_tokens"],
+        saved_planning_output_tokens=base["output_tokens"] - cand["output_tokens"],
+        baseline_planning_duration_ms=base["duration_ms"],
+        candidate_planning_duration_ms=cand["duration_ms"],
+        planning_duration_delta_ms=round(cand["duration_ms"] - base["duration_ms"], 3),
+        candidate_unified_rejected_reasons=cand_unified.rejected_reasons,
+        baseline_models_and_efforts=base["models"],
+        candidate_models_and_efforts=cand["models"],
+    )

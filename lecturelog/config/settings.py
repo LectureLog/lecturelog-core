@@ -123,6 +123,12 @@ class LlmConfig(BaseSettings):
     # Компактное представление транскрипта (планирование с короткими ориентирами,
     # оформление без лишней SRT-разметки). Выключено по умолчанию до живой проверки.
     compact_transcript: bool = Field(False, alias="LLM_COMPACT_TRANSCRIPT")
+    # Единый план (темы и разделы за один проход с восстановлением времени по репликам).
+    # Выключено по умолчанию до сравнения качества; включается независимо от compact_transcript.
+    unified_plan: bool = Field(False, alias="LLM_UNIFIED_PLAN")
+    unified_plan_max_input_tokens: int = Field(
+        120_000, alias="LLM_UNIFIED_PLAN_MAX_INPUT_TOKENS", ge=1000
+    )
     # Общий fallback-список для стадий привязки слайдов (обратная совместимость
     # со старыми установками). Пусто — берётся разрешённый Flash-профиль, а не
     # LLM_MODELS_SUBSPLIT, чтобы смена subsplit не переключала привязку неявно.

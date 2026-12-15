@@ -14,6 +14,8 @@ from uuid import uuid4
 from lecturelog.config.model_policy import DEFAULT_RENDER_LITE_MODELS
 from lecturelog.domain.checkpoints import (
     DEFAULT_QUALITY_POLICY_VERSION,
+    TOPIC_SUBSPLIT_PROCESSING_VERSION,
+    UNIFIED_PLAN_PROCESSING_VERSION,
     canonical_models_set,
     compute_legacy_slide_match_section_fingerprint,
     compute_legacy_slide_match_topics_fingerprint,
@@ -22,6 +24,7 @@ from lecturelog.domain.checkpoints import (
     compute_section_plan_fingerprint,
     compute_topic_subsplit_fingerprint,
     compute_topics_plan_fingerprint,
+    compute_unified_plan_fingerprint,
     sha256_text,
     validate_plan_boundaries,
     validate_rendered_section_content,
@@ -56,7 +59,9 @@ from lecturelog.infrastructure.llm.telemetry import (
     llm_operation,
     record_checkpoint_hit,
     record_indeterminate_outcome,
+    record_skipped_operation,
 )
+from lecturelog.infrastructure.llm.token_estimator import estimate_input_tokens
 from lecturelog.infrastructure.slides.alignment.anchoring import anchor_assignment
 from lecturelog.infrastructure.slides.alignment.catalog import (
     detect_boilerplate_lines,
@@ -84,6 +89,12 @@ from lecturelog.infrastructure.srt import (
 )
 from lecturelog.infrastructure.structurize.slide_backfill import backfill_missing_slides
 from lecturelog.infrastructure.structurize.slide_mapping import normalize_slide_mapping
+from lecturelog.infrastructure.structurize.unified_plan import (
+    UnifiedPlanFatalError,
+    build_section_timeline_from_cue_ranges,
+    parse_and_validate_unified_plan,
+    snap_repaired_topic_sections_to_cues,
+)
 
 if TYPE_CHECKING:
     from lecturelog.application.checkpoints import TaskCheckpointSession
@@ -425,6 +436,8 @@ class GeminiStructurizer(Structurizer):
         render_profile: RenderProfile = "flash",
         render_lite_models: list[str] | None = None,
         effort_render_lite: str | None = None,
+        unified_plan: bool = False,
+        unified_plan_max_input_tokens: int = 120_000,
     ) -> None:
         self._gemini = gemini_client
         self._split_models = split_models
@@ -450,6 +463,8 @@ class GeminiStructurizer(Structurizer):
         self._effort_slide_match = effort_slide_match
         self._document_alignment_mode = document_alignment_mode
         self._compact_transcript = compact_transcript
+        self._unified_plan = unified_plan
+        self._unified_plan_max_input_tokens = max(1000, int(unified_plan_max_input_tokens))
         self._quality_policy_version = quality_policy_version
         shared_slide_models = slide_match_models or subsplit_models
         self._slide_match_legacy_pass1_models = (
@@ -504,6 +519,15 @@ class GeminiStructurizer(Structurizer):
             result["render_profile"] = self._render_profile
             result["render_lite_models"] = canonical_models_set(self._render_lite_models)
             result["effort_render_lite"] = self._effort_render_lite.strip().lower()
+        if self._unified_plan:
+            unified_file = self._resolve_prompt_filename(
+                "unified_plan_v1.md", "unified_plan_compact_v1.md"
+            )
+            result["unified_plan"] = True
+            result["prompts"]["unified_plan"] = [
+                unified_file,
+                sha256_text(self._read_prompt(unified_file)),
+            ]
         return result
 
     async def _split_topic_into_sections_with_meta(
@@ -1193,52 +1217,29 @@ class GeminiStructurizer(Structurizer):
                 if budget_enabled:
                     await self.release_task_budget(budget_task_id)
 
-    async def _structurize_impl(
+    async def _plan_two_stage(
         self,
-        srt_path: Path,
-        output_dir: Path,
-        slide_assets: list[SlideAsset] | None = None,
-        context: StructurizeContext | None = None,
-        on_progress: ProgressCallback | None = None,
-        on_usage: UsageCallback | None = None,
-        slide_images: list[Path] | None = None,
-        checkpoints: TaskCheckpointSession | None = None,
-        budget_task_id: str | None = None,
-    ) -> StructurizeResult:
-        if slide_assets is None:
-            slide_assets = [
-                SlideAsset(
-                    slide_num=index,
-                    path=path,
-                    origin="document",
-                    extracted_text="",
-                    native_text_quality="none",
-                )
-                for index, path in enumerate(slide_images or [], start=1)
-            ]
-        context = context or StructurizeContext(source_kind="audio")
-        output_dir.mkdir(parents=True, exist_ok=True)
-        srt_content = srt_path.read_text(encoding="utf-8")
-        ordered_cues = parse_ordered_cues(srt_content)
-        cue_count = len(ordered_cues)
-        split_topics_prompt_file = self._resolve_prompt_filename(
-            "split_topics_v1.md", "split_topics_compact_v1.md"
-        )
-        subsplit_prompt_file = self._resolve_prompt_filename("split_v1.md", "split_compact_v1.md")
-        render_prompt_file = self._resolve_prompt_filename("section_v1.md", "section_compact_v1.md")
-        representation = build_transcript_representation_info(
-            compact_enabled=self._compact_transcript,
-            prompt_versions={
-                "split_topics": split_topics_prompt_file,
-                "subsplit": subsplit_prompt_file,
-                "render": render_prompt_file,
-            },
-            srt_content=srt_content,
-            cue_count=cue_count,
-        )
-        srt_sha256 = representation.source_srt_sha256
-        slide_bytes = [asset.path.read_bytes() for asset in slide_assets]
-
+        *,
+        srt_content: str,
+        ordered_cues: Sequence[TranscriptBlock],
+        cue_count: int,
+        srt_sha256: str,
+        representation: TranscriptRepresentationInfo,
+        split_topics_prompt_file: str,
+        subsplit_prompt_file: str,
+        on_progress: ProgressCallback | None,
+        on_usage: UsageCallback | None,
+        checkpoints: TaskCheckpointSession | None,
+        budget_task_id: str | None,
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[list[dict[str, Any]]],
+        list[tuple[int, int]] | None,
+        str,
+        str,
+        str,
+    ]:
+        """Классическое двухэтапное планирование: split_topics -> subsplit -> section_plan."""
         # ── Этап 1: Topic split (0% → 10%) ─────────────────────────
         split_topics_template = self._read_prompt(split_topics_prompt_file)
         topics_plan_fp = compute_topics_plan_fingerprint(
@@ -1511,6 +1512,7 @@ class GeminiStructurizer(Structurizer):
                 on_item_done=_on_subsplit_done,
             )
 
+        section_plan_fp = ""
         if checkpoints is not None:
             section_plan_fp = compute_section_plan_fingerprint(
                 plan_id=plan_id,
@@ -1560,6 +1562,691 @@ class GeminiStructurizer(Structurizer):
             topics_sections = [resolved_subsplits[i] for i in range(len(topics_data))]
             _repair_section_timeline(topics_sections, srt_content)
             cue_ranges = snap_sections_to_cues(topics_sections, srt_content)
+
+        return (topics_data, topics_sections, cue_ranges, plan_id, topics_plan_fp, section_plan_fp)
+
+    async def _plan_unified_or_fallback(
+        self,
+        *,
+        srt_content: str,
+        ordered_cues: Sequence[TranscriptBlock],
+        cue_count: int,
+        srt_sha256: str,
+        representation: TranscriptRepresentationInfo,
+        split_topics_prompt_file: str,
+        subsplit_prompt_file: str,
+        on_progress: ProgressCallback | None,
+        on_usage: UsageCallback | None,
+        checkpoints: TaskCheckpointSession | None,
+        budget_task_id: str | None,
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[list[dict[str, Any]]],
+        list[tuple[int, int]] | None,
+        str,
+        str,
+        str,
+    ]:
+        """Единый план (темы и разделы за один проход) с точечным ремонтом и одним fallback."""
+        unified_prompt_file = self._resolve_prompt_filename(
+            "unified_plan_v1.md", "unified_plan_compact_v1.md"
+        )
+        unified_template = self._read_prompt(unified_prompt_file)
+        unified_prompt_sha256 = sha256_text(unified_template)
+        unified_plan_fp = compute_unified_plan_fingerprint(
+            srt_sha256=srt_sha256,
+            cue_count=cue_count,
+            compact_transcript=self._compact_transcript,
+            representation_version=representation.version,
+            prompt_file=unified_prompt_file,
+            prompt_sha256=unified_prompt_sha256,
+            effort=self._effort_split,
+            models=self._split_models,
+            quality_policy_version=self._quality_policy_version,
+        )
+
+        loaded_unified_topics = (
+            await checkpoints.load_topics_plan(
+                fingerprint=unified_plan_fp,
+                srt_sha256=srt_sha256,
+                allowed_models=self._split_models,
+                processing_version=UNIFIED_PLAN_PROCESSING_VERSION,
+            )
+            if checkpoints is not None
+            else None
+        )
+
+        split_section_prompt = self._read_prompt(subsplit_prompt_file)
+        subsplit_prompt_sha256 = sha256_text(split_section_prompt)
+
+        resolved_subsplits: dict[int, list[dict[str, Any]]] = {}
+        resolved_cue_ranges: dict[int, list[tuple[int, int]]] = {}
+        subsplit_deps: dict[int, tuple[int, str, str]] = {}
+        pending_repair_items: list[
+            tuple[int, dict[str, Any], str, str, tuple[int, int] | None]
+        ] = []
+
+        if loaded_unified_topics is not None:
+            topics_data: list[dict[str, Any]] = [dict(t) for t in loaded_unified_topics.topics_data]
+            plan_id = loaded_unified_topics.plan_id
+            record_checkpoint_hit(
+                stage="unified_plan",
+                work_unit="lecture",
+                model=loaded_unified_topics.ref.model,
+                effort=loaded_unified_topics.ref.effort,
+                transcript_representation=representation.version,
+                representation_fingerprint=representation.fingerprint,
+            )
+            await _emit_progress(on_progress, 10)
+
+            for topic_idx, topic in enumerate(topics_data):
+                start = str(topic["start"])
+                end = str(topic["end"])
+                if self._compact_transcript:
+                    fragment = extract_compact_planning_fragment(ordered_cues, start, end)
+                else:
+                    fragment = extract_srt_fragment(srt_content, start, end)
+                frag_sha = sha256_text(fragment)
+                unified_topic_fp = compute_topic_subsplit_fingerprint(
+                    plan_id=plan_id,
+                    plan_fingerprint=unified_plan_fp,
+                    topic_index=topic_idx,
+                    topic_title=str(topic["title"]),
+                    topic_start=start,
+                    topic_end=end,
+                    fragment_sha256=frag_sha,
+                    srt_sha256=srt_sha256,
+                    compact_transcript=self._compact_transcript,
+                    representation_version=representation.version,
+                    prompt_file=unified_prompt_file,
+                    prompt_sha256=unified_prompt_sha256,
+                    effort=self._effort_split,
+                    models=self._split_models,
+                    processing_version=UNIFIED_PLAN_PROCESSING_VERSION,
+                    quality_policy_version=self._quality_policy_version,
+                )
+                repair_fp = compute_topic_subsplit_fingerprint(
+                    plan_id=plan_id,
+                    plan_fingerprint=unified_plan_fp,
+                    topic_index=topic_idx,
+                    topic_title=str(topic["title"]),
+                    topic_start=start,
+                    topic_end=end,
+                    fragment_sha256=frag_sha,
+                    srt_sha256=srt_sha256,
+                    compact_transcript=self._compact_transcript,
+                    representation_version=representation.version,
+                    prompt_file=subsplit_prompt_file,
+                    prompt_sha256=subsplit_prompt_sha256,
+                    effort=self._effort_subsplit,
+                    models=self._subsplit_models,
+                    processing_version=TOPIC_SUBSPLIT_PROCESSING_VERSION,
+                    quality_policy_version=self._quality_policy_version,
+                )
+                loaded_sub = await checkpoints.load_topic_subsplit(
+                    plan_id=plan_id,
+                    topic_index=topic_idx,
+                    fingerprint=unified_topic_fp,
+                    srt_sha256=srt_sha256,
+                    allowed_models=self._split_models,
+                    processing_version=UNIFIED_PLAN_PROCESSING_VERSION,
+                )
+                if loaded_sub is not None:
+                    resolved_subsplits[topic_idx] = [dict(s) for s in loaded_sub.sections]
+                    subsplit_deps[topic_idx] = (
+                        topic_idx,
+                        unified_topic_fp,
+                        loaded_sub.ref.artifact.sha256,
+                    )
+                    record_checkpoint_hit(
+                        stage="unified_plan",
+                        work_unit=f"topic:{topic_idx}",
+                        model=loaded_sub.ref.model,
+                        effort=loaded_sub.ref.effort,
+                        transcript_representation=representation.version,
+                        representation_fingerprint=representation.fingerprint,
+                    )
+                    continue
+                loaded_repaired = await checkpoints.load_topic_subsplit(
+                    plan_id=plan_id,
+                    topic_index=topic_idx,
+                    fingerprint=repair_fp,
+                    srt_sha256=srt_sha256,
+                    allowed_models=self._subsplit_models,
+                    processing_version=TOPIC_SUBSPLIT_PROCESSING_VERSION,
+                )
+                if loaded_repaired is not None:
+                    resolved_subsplits[topic_idx] = [dict(s) for s in loaded_repaired.sections]
+                    subsplit_deps[topic_idx] = (
+                        topic_idx,
+                        repair_fp,
+                        loaded_repaired.ref.artifact.sha256,
+                    )
+                    record_checkpoint_hit(
+                        stage="subsplit",
+                        work_unit=f"topic:{topic_idx}",
+                        model=loaded_repaired.ref.model,
+                        effort=loaded_repaired.ref.effort,
+                        transcript_representation=representation.version,
+                        representation_fingerprint=representation.fingerprint,
+                    )
+                    continue
+                pending_repair_items.append((topic_idx, topic, repair_fp, fragment, None))
+        else:
+            unified_input = (
+                format_compact_planning_transcript(ordered_cues)
+                if self._compact_transcript
+                else srt_content
+            )
+            unified_prompt = f"{unified_template}\n{unified_input}"
+            estimated_tokens = estimate_input_tokens(prompt=unified_prompt).total_tokens
+            if cue_count == 0 or estimated_tokens > self._unified_plan_max_input_tokens:
+                skip_reason = "empty_transcript" if cue_count == 0 else "input_too_large"
+                logger.warning(
+                    "unified_plan пропущен (%s: cues=%d, estimated_tokens=%d > %d), "
+                    "переход на двухэтапное планирование",
+                    skip_reason,
+                    cue_count,
+                    estimated_tokens,
+                    self._unified_plan_max_input_tokens,
+                )
+                record_skipped_operation(
+                    stage="unified_plan",
+                    work_unit="lecture",
+                    reason=skip_reason,
+                )
+                return await self._plan_two_stage(
+                    srt_content=srt_content,
+                    ordered_cues=ordered_cues,
+                    cue_count=cue_count,
+                    srt_sha256=srt_sha256,
+                    representation=representation,
+                    split_topics_prompt_file=split_topics_prompt_file,
+                    subsplit_prompt_file=subsplit_prompt_file,
+                    on_progress=on_progress,
+                    on_usage=on_usage,
+                    checkpoints=checkpoints,
+                    budget_task_id=budget_task_id,
+                )
+
+            if budget_task_id is not None:
+                await self._reserve_required_budget(
+                    budget_task_id,
+                    [
+                        (self._split_models, 1),
+                        (self._render_models, 1),
+                    ],
+                )
+            await _emit_progress(on_progress, 2)
+
+            unified_captured_model: str | None = None
+
+            async def _capture_unified_usage(payload: dict) -> None:
+                nonlocal unified_captured_model
+                model_val = payload.get("model")
+                if isinstance(model_val, str) and model_val.strip():
+                    unified_captured_model = model_val.strip()
+                if on_usage is not None:
+                    maybe = on_usage(payload)
+                    if inspect.isawaitable(maybe):
+                        await maybe
+
+            fallback_reason: str | None = None
+            validation = None
+            unified_actual_model: str | None = None
+            unified_actual_effort: str | None = None
+
+            with llm_operation(
+                stage="unified_plan",
+                work_unit="lecture",
+                transcript_representation=representation.version,
+                representation_fingerprint=representation.fingerprint,
+            ) as op:
+                try:
+                    unified_raw = await self._gemini.call(
+                        prompt=unified_prompt,
+                        models=self._split_models,
+                        on_usage=_capture_unified_usage if checkpoints is not None else on_usage,
+                        effort=self._effort_split,
+                    )
+                except LlmCallError as exc:
+                    if exc.outcome == "tpm_oversized":
+                        op.reject("tpm_oversized")
+                        fallback_reason = "tpm_oversized"
+                    else:
+                        # Исчерпание квоты, auth, deadline и транспортные отказы НЕ вызывают
+                        # дополнительное двухэтапное планирование.
+                        raise
+                else:
+                    unified_actual_model = (
+                        unified_captured_model
+                        or op.current_model
+                        or (self._split_models[0] if self._split_models else None)
+                    )
+                    unified_actual_effort = op.effort or self._effort_split
+                    try:
+                        parsed = _parse_json(unified_raw)
+                        validation = parse_and_validate_unified_plan(parsed, ordered_cues)
+                    except (
+                        json.JSONDecodeError,
+                        UnifiedPlanFatalError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                    ) as err:
+                        fallback_reason = (
+                            err.reason
+                            if isinstance(err, UnifiedPlanFatalError)
+                            else (
+                                "invalid_json"
+                                if isinstance(err, json.JSONDecodeError)
+                                else "schema_error"
+                            )
+                        )
+                        op.reject(fallback_reason)
+                    else:
+                        op.accept()
+
+            if fallback_reason is not None or validation is None:
+                logger.warning(
+                    "unified_plan непригоден целиком (%s), один переход на двухэтапный путь",
+                    fallback_reason,
+                )
+                return await self._plan_two_stage(
+                    srt_content=srt_content,
+                    ordered_cues=ordered_cues,
+                    cue_count=cue_count,
+                    srt_sha256=srt_sha256,
+                    representation=representation,
+                    split_topics_prompt_file=split_topics_prompt_file,
+                    subsplit_prompt_file=subsplit_prompt_file,
+                    on_progress=on_progress,
+                    on_usage=on_usage,
+                    checkpoints=checkpoints,
+                    budget_task_id=budget_task_id,
+                )
+
+            topics_data = [dict(t) for t in validation.topics_data]
+            plan_id = compute_plan_id(unified_plan_fp, topics_data)
+            if checkpoints is not None:
+                await checkpoints.save_topics_plan(
+                    plan_id=plan_id,
+                    fingerprint=unified_plan_fp,
+                    srt_sha256=srt_sha256,
+                    topics_data=topics_data,
+                    model=unified_actual_model,
+                    effort=unified_actual_effort,
+                    quality_policy_version=self._quality_policy_version,
+                    processing_version=UNIFIED_PLAN_PROCESSING_VERSION,
+                    stage_progress_pct=10,
+                )
+            else:
+                await _emit_progress(on_progress, 10)
+
+            for topic_idx, topic in enumerate(topics_data):
+                start = str(topic["start"])
+                end = str(topic["end"])
+                if self._compact_transcript:
+                    fragment = extract_compact_planning_fragment(ordered_cues, start, end)
+                else:
+                    fragment = extract_srt_fragment(srt_content, start, end)
+                frag_sha = sha256_text(fragment)
+                valid_topic_sections = validation.topics_sections[topic_idx]
+                valid_topic_ranges = validation.topic_section_cue_ranges[topic_idx]
+
+                if valid_topic_sections is not None and valid_topic_ranges is not None:
+                    resolved_subsplits[topic_idx] = [dict(s) for s in valid_topic_sections]
+                    resolved_cue_ranges[topic_idx] = list(valid_topic_ranges)
+                    if checkpoints is not None:
+                        unified_topic_fp = compute_topic_subsplit_fingerprint(
+                            plan_id=plan_id,
+                            plan_fingerprint=unified_plan_fp,
+                            topic_index=topic_idx,
+                            topic_title=str(topic["title"]),
+                            topic_start=start,
+                            topic_end=end,
+                            fragment_sha256=frag_sha,
+                            srt_sha256=srt_sha256,
+                            compact_transcript=self._compact_transcript,
+                            representation_version=representation.version,
+                            prompt_file=unified_prompt_file,
+                            prompt_sha256=unified_prompt_sha256,
+                            effort=self._effort_split,
+                            models=self._split_models,
+                            processing_version=UNIFIED_PLAN_PROCESSING_VERSION,
+                            quality_policy_version=self._quality_policy_version,
+                        )
+                        ref = await checkpoints.save_topic_subsplit(
+                            plan_id=plan_id,
+                            topic_index=topic_idx,
+                            fingerprint=unified_topic_fp,
+                            srt_sha256=srt_sha256,
+                            sections=valid_topic_sections,
+                            model=unified_actual_model,
+                            effort=unified_actual_effort,
+                            quality_policy_version=self._quality_policy_version,
+                            processing_version=UNIFIED_PLAN_PROCESSING_VERSION,
+                            stage_progress_pct=20,
+                        )
+                        subsplit_deps[topic_idx] = (
+                            topic_idx,
+                            unified_topic_fp,
+                            ref.artifact.sha256,
+                        )
+                else:
+                    logger.warning(
+                        "unified_plan: локальный дефект темы #%d (%s), точечный пересчёт",
+                        topic_idx,
+                        validation.defective_topics.get(topic_idx, "unknown"),
+                    )
+                    repair_fp = compute_topic_subsplit_fingerprint(
+                        plan_id=plan_id,
+                        plan_fingerprint=unified_plan_fp,
+                        topic_index=topic_idx,
+                        topic_title=str(topic["title"]),
+                        topic_start=start,
+                        topic_end=end,
+                        fragment_sha256=frag_sha,
+                        srt_sha256=srt_sha256,
+                        compact_transcript=self._compact_transcript,
+                        representation_version=representation.version,
+                        prompt_file=subsplit_prompt_file,
+                        prompt_sha256=subsplit_prompt_sha256,
+                        effort=self._effort_subsplit,
+                        models=self._subsplit_models,
+                        processing_version=TOPIC_SUBSPLIT_PROCESSING_VERSION,
+                        quality_policy_version=self._quality_policy_version,
+                    )
+                    pending_repair_items.append(
+                        (
+                            topic_idx,
+                            topic,
+                            repair_fp,
+                            fragment,
+                            validation.topic_cue_bounds[topic_idx],
+                        )
+                    )
+
+        total_topics = max(len(topics_data), 1)
+        repair_done = len(resolved_subsplits)
+        if repair_done > 0 and not pending_repair_items:
+            await _emit_progress(on_progress, 30)
+
+        async def _repair_worker(
+            item: tuple[int, dict[str, Any], str, str, tuple[int, int] | None],
+        ) -> tuple[int, list[dict[str, Any]], str | None, str | None, bool]:
+            topic_idx, topic, _repair_fp, fragment, _bounds = item
+            return await self._split_topic_into_sections_with_meta(
+                topic_index=topic_idx,
+                topic_data=topic,
+                srt_content=srt_content,
+                split_prompt_template=split_section_prompt,
+                on_usage=on_usage,
+                ordered_cues=ordered_cues,
+                representation=representation,
+                fragment=fragment,
+                capture_model_from_usage=checkpoints is not None,
+            )
+
+        async def _on_repair_done(
+            item: tuple[int, dict[str, Any], str, str, tuple[int, int] | None],
+            res: tuple[int, list[dict[str, Any]], str | None, str | None, bool],
+        ) -> None:
+            nonlocal repair_done
+            topic_idx, topic, repair_fp, _fragment, bounds = item
+            idx, sections, used_model, used_effort, fallback_used = res
+            repair_done += 1
+            pct = 10 + int((repair_done / total_topics) * 20)
+
+            topic_end_s: float | None = None
+            try:
+                topic_end_s = parse_srt_time(str(topic["end"]))
+            except (ValueError, TypeError):
+                topic_end_s = None
+            repaired = [dict(s) for s in sections]
+            _repair_section_timeline([repaired], srt_content, default_end=topic_end_s)
+
+            if bounds is not None:
+                snapped_titles, snapped_ranges = snap_repaired_topic_sections_to_cues(
+                    repaired,
+                    topic_first_cue=bounds[0],
+                    topic_last_cue=bounds[1],
+                    ordered_cues=ordered_cues,
+                    fallback_title=str(topic["title"]),
+                )
+                built_single, _ = build_section_timeline_from_cue_ranges(
+                    [snapped_titles], [snapped_ranges], ordered_cues
+                )
+                repaired = built_single[0]
+                resolved_cue_ranges[idx] = snapped_ranges
+
+            if checkpoints is not None:
+                try:
+                    validated_sections = validate_topic_sections(repaired)
+                except (ValueError, KeyError, TypeError) as err:
+                    logger.warning(
+                        "ремонт темы #%d не прошёл валидацию (%s), fallback в одну секцию",
+                        topic_idx,
+                        err,
+                    )
+                    validated_sections = validate_topic_sections(
+                        [
+                            {
+                                "title": str(topic["title"]),
+                                "start": str(topic["start"]),
+                                "end": str(topic["end"]),
+                            }
+                        ]
+                    )
+                    fallback_used = True
+                    if bounds is not None:
+                        resolved_cue_ranges[idx] = [bounds]
+                ref = await checkpoints.save_topic_subsplit(
+                    plan_id=plan_id,
+                    topic_index=idx,
+                    fingerprint=repair_fp,
+                    srt_sha256=srt_sha256,
+                    sections=validated_sections,
+                    model=used_model,
+                    effort=used_effort,
+                    quality_policy_version=self._quality_policy_version,
+                    fallback_used=fallback_used,
+                    processing_version=TOPIC_SUBSPLIT_PROCESSING_VERSION,
+                    stage_progress_pct=pct,
+                )
+                resolved_subsplits[idx] = [dict(s) for s in validated_sections]
+                subsplit_deps[idx] = (idx, repair_fp, ref.artifact.sha256)
+            else:
+                resolved_subsplits[idx] = repaired
+                await _emit_progress(on_progress, pct)
+
+        if pending_repair_items:
+            if budget_task_id is not None:
+                await self._reserve_required_budget(
+                    budget_task_id,
+                    [
+                        (self._subsplit_models, len(pending_repair_items)),
+                        (self._render_models, max(len(topics_data), 1)),
+                    ],
+                )
+            await run_bounded_stage(
+                pending_repair_items,
+                _repair_worker,
+                concurrency=self._concurrency_subsplit,
+                on_item_done=_on_repair_done,
+            )
+
+        have_exact_ranges = len(resolved_cue_ranges) == len(topics_data) and len(topics_data) > 0
+
+        section_plan_fp = ""
+        if checkpoints is not None:
+            section_plan_fp = compute_section_plan_fingerprint(
+                plan_id=plan_id,
+                plan_fingerprint=unified_plan_fp,
+                srt_sha256=srt_sha256,
+                cue_count=cue_count,
+                subsplit_deps=[subsplit_deps[i] for i in range(len(topics_data))],
+            )
+            loaded_section_plan = await checkpoints.load_section_plan(
+                plan_id=plan_id,
+                fingerprint=section_plan_fp,
+                srt_sha256=srt_sha256,
+                cue_count=cue_count,
+                expected_topic_count=len(topics_data),
+            )
+            if loaded_section_plan is not None:
+                topics_sections: list[list[dict[str, Any]]] = [
+                    [dict(s) for s in secs] for secs in loaded_section_plan.topics_sections
+                ]
+                cue_ranges = loaded_section_plan.cue_ranges
+                record_checkpoint_hit(
+                    stage="section_plan",
+                    work_unit="lecture",
+                    model=None,
+                    effort=None,
+                    transcript_representation=representation.version,
+                    representation_fingerprint=representation.fingerprint,
+                )
+            else:
+                if have_exact_ranges:
+                    built_sections, cue_ranges = build_section_timeline_from_cue_ranges(
+                        [resolved_subsplits[i] for i in range(len(topics_data))],
+                        [resolved_cue_ranges[i] for i in range(len(topics_data))],
+                        ordered_cues,
+                    )
+                    topics_sections = [[dict(s) for s in secs] for secs in built_sections]
+                else:
+                    topics_sections = [
+                        [dict(s) for s in resolved_subsplits[i]] for i in range(len(topics_data))
+                    ]
+                    _repair_section_timeline(topics_sections, srt_content)
+                    cue_ranges = snap_sections_to_cues(topics_sections, srt_content)
+                validated_plan = validate_plan_boundaries(topics_sections, cue_ranges, cue_count)
+                await checkpoints.save_section_plan(
+                    plan_id=plan_id,
+                    fingerprint=section_plan_fp,
+                    srt_sha256=srt_sha256,
+                    topics_sections=validated_plan,
+                    cue_ranges=cue_ranges,
+                    cue_count=cue_count,
+                    stage_progress_pct=30,
+                )
+                topics_sections = [[dict(s) for s in secs] for secs in validated_plan]
+        else:
+            if have_exact_ranges:
+                built_sections, cue_ranges = build_section_timeline_from_cue_ranges(
+                    [resolved_subsplits[i] for i in range(len(topics_data))],
+                    [resolved_cue_ranges[i] for i in range(len(topics_data))],
+                    ordered_cues,
+                )
+                topics_sections = [[dict(s) for s in secs] for secs in built_sections]
+            else:
+                topics_sections = [resolved_subsplits[i] for i in range(len(topics_data))]
+                _repair_section_timeline(topics_sections, srt_content)
+                cue_ranges = snap_sections_to_cues(topics_sections, srt_content)
+
+        return (
+            topics_data,
+            topics_sections,
+            cue_ranges,
+            plan_id,
+            unified_plan_fp,
+            section_plan_fp,
+        )
+
+    async def _structurize_impl(
+        self,
+        srt_path: Path,
+        output_dir: Path,
+        slide_assets: list[SlideAsset] | None = None,
+        context: StructurizeContext | None = None,
+        on_progress: ProgressCallback | None = None,
+        on_usage: UsageCallback | None = None,
+        slide_images: list[Path] | None = None,
+        checkpoints: TaskCheckpointSession | None = None,
+        budget_task_id: str | None = None,
+    ) -> StructurizeResult:
+        if slide_assets is None:
+            slide_assets = [
+                SlideAsset(
+                    slide_num=index,
+                    path=path,
+                    origin="document",
+                    extracted_text="",
+                    native_text_quality="none",
+                )
+                for index, path in enumerate(slide_images or [], start=1)
+            ]
+        context = context or StructurizeContext(source_kind="audio")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        srt_content = srt_path.read_text(encoding="utf-8")
+        ordered_cues = parse_ordered_cues(srt_content)
+        cue_count = len(ordered_cues)
+        split_topics_prompt_file = self._resolve_prompt_filename(
+            "split_topics_v1.md", "split_topics_compact_v1.md"
+        )
+        subsplit_prompt_file = self._resolve_prompt_filename("split_v1.md", "split_compact_v1.md")
+        render_prompt_file = self._resolve_prompt_filename("section_v1.md", "section_compact_v1.md")
+        prompt_versions = {
+            "split_topics": split_topics_prompt_file,
+            "subsplit": subsplit_prompt_file,
+            "render": render_prompt_file,
+        }
+        if self._unified_plan:
+            prompt_versions["unified_plan"] = self._resolve_prompt_filename(
+                "unified_plan_v1.md", "unified_plan_compact_v1.md"
+            )
+        representation = build_transcript_representation_info(
+            compact_enabled=self._compact_transcript,
+            prompt_versions=prompt_versions,
+            srt_content=srt_content,
+            cue_count=cue_count,
+        )
+        srt_sha256 = representation.source_srt_sha256
+        slide_bytes = [asset.path.read_bytes() for asset in slide_assets]
+
+        if self._unified_plan:
+            (
+                topics_data,
+                topics_sections,
+                cue_ranges,
+                plan_id,
+                topics_plan_fp,
+                section_plan_fp,
+            ) = await self._plan_unified_or_fallback(
+                srt_content=srt_content,
+                ordered_cues=ordered_cues,
+                cue_count=cue_count,
+                srt_sha256=srt_sha256,
+                representation=representation,
+                split_topics_prompt_file=split_topics_prompt_file,
+                subsplit_prompt_file=subsplit_prompt_file,
+                on_progress=on_progress,
+                on_usage=on_usage,
+                checkpoints=checkpoints,
+                budget_task_id=budget_task_id,
+            )
+        else:
+            (
+                topics_data,
+                topics_sections,
+                cue_ranges,
+                plan_id,
+                topics_plan_fp,
+                section_plan_fp,
+            ) = await self._plan_two_stage(
+                srt_content=srt_content,
+                ordered_cues=ordered_cues,
+                cue_count=cue_count,
+                srt_sha256=srt_sha256,
+                representation=representation,
+                split_topics_prompt_file=split_topics_prompt_file,
+                subsplit_prompt_file=subsplit_prompt_file,
+                on_progress=on_progress,
+                on_usage=on_usage,
+                checkpoints=checkpoints,
+                budget_task_id=budget_task_id,
+            )
 
         v2_assignments: tuple[SlideAssignment, ...] = ()
         v2_catalog: dict[int, SlideCatalogEntry] = {}

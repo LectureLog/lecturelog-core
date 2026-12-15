@@ -32,6 +32,7 @@ def parse_srt_time(value: str) -> float:
 CHECKPOINTS_SCHEMA_VERSION = 1
 TRANSCRIPT_PROCESSING_VERSION = "transcribe_v1"
 TOPICS_PLAN_PROCESSING_VERSION = "plan_v1"
+UNIFIED_PLAN_PROCESSING_VERSION = "unified_plan_v1"
 TOPIC_SUBSPLIT_PROCESSING_VERSION = "subsplit_v1"
 SECTION_PLAN_PROCESSING_VERSION = "section_plan_v1"
 SECTION_RENDER_PROCESSING_VERSION = "render_v1"
@@ -220,6 +221,39 @@ def compute_topics_plan_fingerprint(
     return _canonical_sha256(
         {
             "kind": "topics_plan",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "quality_policy_version": quality_policy_version,
+            "srt_sha256": srt_sha256,
+            "cue_count": int(cue_count),
+            "compact_transcript": bool(compact_transcript),
+            "representation_version": representation_version,
+            "prompt_file": prompt_file,
+            "prompt_sha256": prompt_sha256,
+            "effort": effort.strip().lower(),
+            "allowed_models": canonical_models_set(models),
+        }
+    )
+
+
+def compute_unified_plan_fingerprint(
+    *,
+    srt_sha256: str,
+    cue_count: int,
+    compact_transcript: bool,
+    representation_version: str,
+    prompt_file: str,
+    prompt_sha256: str,
+    effort: str,
+    models: Sequence[str],
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = UNIFIED_PLAN_PROCESSING_VERSION,
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+) -> str:
+    """Отпечаток единого плана (не пересекается с двухэтапным topics_plan)."""
+    return _canonical_sha256(
+        {
+            "kind": "unified_plan",
             "schema_version": schema_version,
             "processing_version": processing_version,
             "quality_policy_version": quality_policy_version,

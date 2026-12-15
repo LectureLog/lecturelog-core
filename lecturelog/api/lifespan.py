@@ -142,6 +142,8 @@ async def lifespan(app: FastAPI):
             deck_min_supported_ratio=cfg.document_slides.deck_min_supported_ratio,
         ),
         compact_transcript=cfg.llm.compact_transcript,
+        unified_plan=cfg.llm.unified_plan,
+        unified_plan_max_input_tokens=cfg.llm.unified_plan_max_input_tokens,
     )
     # Опциональный вебхук: включается только при заданных URL и секрете.
     notifier = webhook_notifier_factory(cfg.webhook.callback_url, cfg.webhook.secret)
