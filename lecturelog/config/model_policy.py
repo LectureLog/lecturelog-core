@@ -16,14 +16,19 @@ from collections.abc import Iterable, Sequence
 
 logger = logging.getLogger(__name__)
 
+BYOK_PROVIDER: dict[str, object] = {
+    "only": ["google-ai-studio"],
+    "allow_fallbacks": False,
+}
+
 DEFAULT_FLASH_MODELS: tuple[str, ...] = (
     "google/gemini-3.6-flash",
-    "google/gemini-3.5-flash",
+    "google/gemini-3.8-flash",
 )
 DEFAULT_VIDEO_QC_MODELS: tuple[str, ...] = (
     "google/gemini-3.5-flash-lite",
     "google/gemini-3.6-flash",
-    "google/gemini-3.5-flash",
+    "google/gemini-3.8-flash",
 )
 
 _ALLOWED_GEMINI_RE = re.compile(r"^google/gemini-[a-z0-9][a-z0-9._-]*$")

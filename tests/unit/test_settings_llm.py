@@ -2,7 +2,11 @@ import logging
 
 import pytest
 
-from lecturelog.config.model_policy import DEFAULT_FLASH_MODELS, is_allowed_gemini_model
+from lecturelog.config.model_policy import (
+    DEFAULT_FLASH_MODELS,
+    DEFAULT_VIDEO_QC_MODELS,
+    is_allowed_gemini_model,
+)
 from lecturelog.config.settings import FramesConfig, LlmConfig
 
 
@@ -45,6 +49,19 @@ def test_llm_config_max_tokens_is_configurable(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
     monkeypatch.setenv("LLM_MAX_TOKENS", "8192")
     assert LlmConfig().max_tokens == 8192
+
+
+def test_default_flash_fallback_uses_active_gemini_3_8_flash_while_3_5_remains_allowed(monkeypatch):
+    """Резерв Flash по умолчанию — gemini-3.8-flash; 3.5-flash допустима при явном задании."""
+    assert DEFAULT_FLASH_MODELS == ("google/gemini-3.6-flash", "google/gemini-3.8-flash")
+    assert DEFAULT_VIDEO_QC_MODELS == (
+        "google/gemini-3.5-flash-lite",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.8-flash",
+    )
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("LLM_MODELS_SPLIT", "google/gemini-3.5-flash")
+    assert LlmConfig().split_models == ["google/gemini-3.5-flash"]
 
 
 def test_render_default_keeps_control_flash_profile_without_lite(monkeypatch):

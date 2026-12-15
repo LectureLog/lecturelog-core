@@ -9,11 +9,19 @@ import httpx
 import openai
 import pytest
 
-from lecturelog.infrastructure.llm.llm_client import LlmClient
+from lecturelog.infrastructure.llm.llm_client import ByokPolicyViolationError, LlmClient
 from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
 
 
-def _chat_completion_json(content: str, *, model: str = "google/gemini-3.6-flash") -> dict:
+def _chat_completion_json(
+    content: str,
+    *,
+    model: str = "google/gemini-3.6-flash",
+    usage_extra: dict | None = None,
+) -> dict:
+    usage = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+    if usage_extra:
+        usage.update(usage_extra)
     return {
         "id": "gen-test-1",
         "object": "chat.completion",
@@ -26,7 +34,7 @@ def _chat_completion_json(content: str, *, model: str = "google/gemini-3.6-flash
                 "finish_reason": "stop",
             }
         ],
-        "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+        "usage": usage,
     }
 
 
@@ -225,3 +233,92 @@ async def test_http_403_permission_denied_does_not_open_fallback_or_switch_provi
         "only": ["google-ai-studio"],
         "allow_fallbacks": False,
     }
+
+
+@pytest.mark.asyncio
+async def test_http_rejects_response_when_usage_is_byok_false_without_retry():
+    captured_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_models.append(body["model"])
+        return httpx.Response(
+            200,
+            json=_chat_completion_json(
+                "текст из shared capacity",
+                model=body["model"],
+                usage_extra={"is_byok": False, "cost": 0.0005},
+            ),
+        )
+
+    sdk_client, llm = _make_real_client(handler)
+    try:
+        with pytest.raises(ByokPolicyViolationError, match="usage.is_byok=False"):
+            await llm.call(
+                "запрос",
+                models=["google/gemini-3.6-flash", "google/gemini-3.8-flash"],
+                retries=3,
+            )
+    finally:
+        await sdk_client.close()
+
+    assert captured_models == ["google/gemini-3.6-flash"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "usage_extra",
+    [
+        {"cost": 0.0012},
+        {"total_cost": 0.0008},
+    ],
+)
+async def test_http_rejects_response_when_usage_cost_positive_without_is_byok_true(usage_extra):
+    captured_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_models.append(body["model"])
+        return httpx.Response(
+            200,
+            json=_chat_completion_json(
+                "платный ответ",
+                model=body["model"],
+                usage_extra=usage_extra,
+            ),
+        )
+
+    sdk_client, llm = _make_real_client(handler)
+    try:
+        with pytest.raises(ByokPolicyViolationError, match="без подтверждения is_byok=True"):
+            await llm.call(
+                "запрос",
+                models=["google/gemini-3.6-flash", "google/gemini-3.8-flash"],
+                retries=3,
+            )
+    finally:
+        await sdk_client.close()
+
+    assert captured_models == ["google/gemini-3.6-flash"]
+
+
+@pytest.mark.asyncio
+async def test_http_accepts_response_when_usage_confirms_byok_true_and_zero_cost():
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json=_chat_completion_json(
+                "ok-byok",
+                model=body["model"],
+                usage_extra={"is_byok": True, "cost": 0.0},
+            ),
+        )
+
+    sdk_client, llm = _make_real_client(handler)
+    try:
+        result = await llm.call("запрос", models=["google/gemini-3.6-flash"])
+    finally:
+        await sdk_client.close()
+
+    assert result == "ok-byok"

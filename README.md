@@ -383,7 +383,7 @@ python scripts/submit_task.py --base http://my-host:8000/api/v1 status <task_id>
 | `LLM_MODELS_SLIDE_CATALOG` | Модели для каталогизации слайдов v2. Пусто → `LLM_MODELS_SLIDE_MATCH`. |
 | `LLM_MODELS_SLIDE_VERIFY` | Модели для проверки / grounding слайдов v2. Пусто → `LLM_MODELS_SLIDE_MATCH`. |
 | `LLM_MODELS_VIDEO_SLIDES` | Приоритетный список VLM-моделей для QC кадров (fallback при 429). |
-| `LLM_EFFORT_VIDEO_SLIDES` | Reasoning effort для QC кадров (по умолчанию `low`). |
+| `LLM_EFFORT_VIDEO_SLIDES` | Reasoning effort для QC кадров (по умолчанию `medium`). |
 | `LLM_MODELS_FRAMES_CLASSIFY` | Приоритетный список VLM-моделей для классификации режимов видео. |
 | `LLM_EFFORT_FRAMES_CLASSIFY` | Reasoning effort для классификации режимов (по умолчанию `medium`). |
 | `DATABASE_URL`         | Async-URL Postgres (`postgresql+asyncpg://...`).          |
@@ -458,7 +458,7 @@ OpenRouter вызывается в режиме BYOK с провайдером `
 | -------------------------------- | ---- |
 | `google/gemini-3.6-flash`        | Основная модель для критичных контентных и VLM-решений. |
 | `google/gemini-3.5-flash-lite`   | Быстрая модель для массового рендера и VLM-QC. |
-| `google/gemini-3.5-flash`        | Стабильный резерв при исчерпании лимитов новых моделей. |
+| `google/gemini-3.8-flash`        | Активный резерв при исчерпании лимитов основной Flash-модели. |
 
 Лимиты Google AI Studio зависят от проекта и usage tier; актуальные RPM/RPD
 нужно проверять в AI Studio для проекта, чей BYOK-ключ подключён к OpenRouter.
@@ -473,9 +473,10 @@ OpenRouter вызывается в режиме BYOK с провайдером `
   старте с предупреждением; при отсутствии безопасных кандидатов запуск останавливается до
   отправки HTTP-запроса.
 - Перед живым запуском обязательно проверьте BYOK и отключение shared capacity в OpenRouter
-  по процедуре в [docs/byok-preflight.md](docs/byok-preflight.md) командой
-  `uv run python scripts/check_byok.py` (неподтверждённый маршрут, включая `--dry-run`, не
-  считается разрешением на живой прогон).
+  по процедуре в [docs/byok-preflight.md](docs/byok-preflight.md): сначала безопасная read-only
+  проверка `uv run python scripts/check_byok.py`, затем opt-in подтверждение маршрута
+  `uv run python scripts/check_byok.py --live-probe` (неподтверждённый маршрут, включая
+  `--dry-run` и read-only, не считается разрешением на живой прогон).
 
 ## Тесты
 

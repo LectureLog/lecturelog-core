@@ -21,7 +21,7 @@ from typing import Any
 
 import openai
 
-from lecturelog.config.model_policy import sanitize_stage_models
+from lecturelog.config.model_policy import BYOK_PROVIDER, sanitize_stage_models
 from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
 from lecturelog.infrastructure.llm.rate_limit import parse_cooldown_ttl
 from lecturelog.infrastructure.llm.telemetry import (
@@ -36,7 +36,6 @@ logger = logging.getLogger(__name__)
 UsageCallback = Callable[[dict], Any]
 
 _DEFAULT_MAX_TOKENS = 65536
-_BYOK_PROVIDER = {"only": ["google-ai-studio"], "allow_fallbacks": False}
 # Бэк-офф между ретраями сетевых ошибок (ConnectTimeout и т.п.): разовый флап
 # сети не должен ронять всю задачу — повтор почти всегда проходит.
 _NETWORK_BACKOFF_S = 2.0
@@ -107,6 +106,57 @@ def _is_google_byok_auth_error(error: openai.AuthenticationError) -> bool:
         )
     except (AttributeError, ValueError, TypeError):
         return False
+
+
+class ByokPolicyViolationError(RuntimeError):
+    """Ответ OpenRouter нарушил политику Google AI Studio BYOK (утечка в shared capacity)."""
+
+
+def _get_usage_field(usage: Any, name: str) -> Any:
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        return usage.get(name)
+    model_extra = getattr(usage, "model_extra", None)
+    if isinstance(model_extra, dict) and name in model_extra:
+        return model_extra[name]
+    return getattr(usage, name, None)
+
+
+def _parse_numeric_cost(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def _assert_byok_usage(resp: Any, *, model: str) -> None:
+    """Остановить вызов без ретраев, если OpenRouter обслужил запрос вне BYOK."""
+    usage = getattr(resp, "usage", None)
+    if usage is None:
+        return
+    is_byok = _get_usage_field(usage, "is_byok")
+    if is_byok is False:
+        raise ByokPolicyViolationError(
+            f"Нарушение политики Google AI Studio BYOK для модели {model}: "
+            "OpenRouter вернул usage.is_byok=False (использована shared capacity / "
+            "кредиты OpenRouter). Включите 'Never use shared capacity' в настройках BYOK."
+        )
+    if is_byok is not True:
+        for field_name in ("cost", "total_cost"):
+            cost_val = _parse_numeric_cost(_get_usage_field(usage, field_name))
+            if cost_val is not None and cost_val > 0:
+                raise ByokPolicyViolationError(
+                    f"Нарушение политики Google AI Studio BYOK для модели {model}: "
+                    f"OpenRouter вернул usage.{field_name}={cost_val} без подтверждения "
+                    "is_byok=True. Проверьте настройку 'Never use shared capacity' в OpenRouter."
+                )
 
 
 def _detect_image_mime(image: bytes) -> str:
@@ -219,7 +269,7 @@ class LlmClient:
         # модель не должна уйти в HTTP-запрос, даже если список собрали в обход Settings.
         safe_models = sanitize_stage_models(models, stage="LlmClient.call")
         messages = _build_messages(prompt, images)
-        extra_body: dict[str, Any] = {"provider": dict(_BYOK_PROVIDER)}
+        extra_body: dict[str, Any] = {"provider": dict(BYOK_PROVIDER)}
         if effort is not None:
             extra_body["reasoning"] = {"effort": effort, "exclude": True}
 
@@ -377,6 +427,7 @@ class LlmClient:
                     duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
                     fallback_sink=self._telemetry,
                 )
+            _assert_byok_usage(resp, model=model)
 
             # Провайдер может отвалиться до начала генерации: тогда OpenRouter
             # отдаёт 200 с телом из одной ошибки, а `choices` приходит пустым или
