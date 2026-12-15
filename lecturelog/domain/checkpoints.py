@@ -34,7 +34,11 @@ TRANSCRIPT_PROCESSING_VERSION = "transcribe_v1"
 TOPICS_PLAN_PROCESSING_VERSION = "plan_v1"
 TOPIC_SUBSPLIT_PROCESSING_VERSION = "subsplit_v1"
 SECTION_PLAN_PROCESSING_VERSION = "section_plan_v1"
+SECTION_RENDER_PROCESSING_VERSION = "render_v1"
+FINAL_STRUCTURE_PROCESSING_VERSION = "final_structure_v1"
 DEFAULT_QUALITY_POLICY_VERSION = "v1"
+
+_SLIDE_MARKER_RE = re.compile(r"<!--\s*slide:\d+\s*-->")
 
 
 def task_checkpoints_prefix(task_id: str) -> str:
@@ -66,6 +70,17 @@ def topic_subsplit_checkpoint_key(task_id: str, plan_id: str, topic_index: int, 
 
 def section_plan_checkpoint_key(task_id: str, plan_id: str, sha256: str) -> str:
     return f"{task_checkpoints_prefix(task_id)}section_plan/{plan_id}/{sha256}.json"
+
+
+def rendered_section_checkpoint_key(
+    task_id: str, plan_id: str, section_index: int, sha256: str
+) -> str:
+    prefix = task_checkpoints_prefix(task_id)
+    return f"{prefix}sections/{plan_id}/section_{section_index}_{sha256}.json"
+
+
+def final_structure_checkpoint_key(task_id: str, sha256: str) -> str:
+    return f"{task_checkpoints_prefix(task_id)}final_structure/{sha256}.json"
 
 
 def _canonical_sha256(payload: dict[str, Any]) -> str:
@@ -242,6 +257,125 @@ def compute_section_plan_fingerprint(
     )
 
 
+def compute_rendered_section_fingerprint(
+    *,
+    plan_id: str,
+    section_plan_fingerprint: str,
+    srt_sha256: str,
+    section_index: int,
+    title: str,
+    start: str,
+    end: str,
+    cue_range: tuple[int, int] | None,
+    fragment_sha256: str,
+    compact_transcript: bool,
+    representation_version: str,
+    slide_context_sha256: str,
+    images_sha256: Sequence[str],
+    prompt_file: str,
+    prompt_sha256: str,
+    effort: str,
+    models: Sequence[str],
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = SECTION_RENDER_PROCESSING_VERSION,
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+) -> str:
+    return _canonical_sha256(
+        {
+            "kind": "rendered_section",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "quality_policy_version": quality_policy_version,
+            "plan_id": plan_id,
+            "section_plan_fingerprint": section_plan_fingerprint,
+            "srt_sha256": srt_sha256,
+            "section_index": int(section_index),
+            "section": {
+                "title": title,
+                "start": start,
+                "end": end,
+                "cue_range": [int(cue_range[0]), int(cue_range[1])]
+                if cue_range is not None
+                else None,
+            },
+            "fragment_sha256": fragment_sha256,
+            "compact_transcript": bool(compact_transcript),
+            "representation_version": representation_version,
+            "slide_context_sha256": slide_context_sha256,
+            "images_sha256": list(images_sha256),
+            "prompt_file": prompt_file,
+            "prompt_sha256": prompt_sha256,
+            "effort": effort.strip().lower(),
+            "allowed_models": canonical_models_set(models),
+        }
+    )
+
+
+def compute_final_structure_fingerprint(
+    *,
+    srt_sha256: str,
+    media_kind: str,
+    slides_origin: str,
+    slides_signature: str,
+    structurize_config: dict[str, Any] | None = None,
+    plan_id: str | None = None,
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION,
+    processing_version: str = FINAL_STRUCTURE_PROCESSING_VERSION,
+) -> str:
+    return _canonical_sha256(
+        {
+            "kind": "final_structure",
+            "schema_version": schema_version,
+            "processing_version": processing_version,
+            "srt_sha256": srt_sha256,
+            "media_kind": media_kind,
+            "slides_origin": slides_origin,
+            "slides_signature": slides_signature,
+            "structurize_config": structurize_config or {},
+            "plan_id": plan_id,
+        }
+    )
+
+
+def validate_rendered_section_content(content: Any) -> str:
+    """Проверить полноту оформленного раздела: не пустой, не обрывок кода/формулы."""
+    if not isinstance(content, str):
+        raise ValueError("содержимое раздела должно быть строкой")
+    cleaned = content.strip()
+    if not cleaned:
+        raise ValueError("содержимое раздела пустое")
+    if not _SLIDE_MARKER_RE.sub("", cleaned).strip():
+        raise ValueError("раздел содержит только маркеры слайдов без текста")
+
+    fence_char: str | None = None
+    fence_len = 0
+    in_display_math = False
+    for raw_line in cleaned.splitlines():
+        stripped = raw_line.lstrip()
+        if fence_char is None:
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                ch = stripped[0]
+                run_len = len(stripped) - len(stripped.lstrip(ch))
+                fence_char = ch
+                fence_len = run_len
+                continue
+            if stripped.strip() == "$$":
+                in_display_math = not in_display_math
+        else:
+            if (
+                stripped.startswith(fence_char * fence_len)
+                and stripped.strip(fence_char).strip() == ""
+            ):
+                fence_char = None
+                fence_len = 0
+
+    if fence_char is not None:
+        raise ValueError("обрывок раздела: незакрытый блок кода")
+    if in_display_math:
+        raise ValueError("обрывок раздела: незакрытый блок формул")
+    return cleaned
+
+
 def _validate_time_item(item: Any, *, require_end: bool, label: str) -> dict[str, str]:
     if not isinstance(item, dict):
         raise ValueError(f"{label}: элемент должен быть словарём")
@@ -409,6 +543,47 @@ class SectionPlanCheckpointRef(BaseModel):
     created_at: str
 
 
+class RenderedSectionCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = SECTION_RENDER_PROCESSING_VERSION
+    plan_id: str
+    section_index: int
+    fingerprint: str
+    srt_sha256: str
+    content_sha256: str
+    model: str | None = None
+    effort: str | None = None
+    quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class FinalStructureCheckpointRef(BaseModel):
+    schema_version: int = CHECKPOINTS_SCHEMA_VERSION
+    processing_version: str = FINAL_STRUCTURE_PROCESSING_VERSION
+    plan_id: str | None = None
+    fingerprint: str
+    srt_sha256: str
+    media_kind: str
+    slides_origin: str
+    topic_count: int
+    section_count: int
+    artifact: StoredArtifactRef
+    created_at: str
+
+
+class IndeterminateUnitRef(BaseModel):
+    """Запись неопределённого исхода единицы (ответ потерян до фиксации или таймаут)."""
+
+    stage: str
+    work_unit: str
+    attempts: int = 1
+    reason: str
+    model: str | None = None
+    effort: str | None = None
+    updated_at: str
+
+
 class TaskCheckpoints(BaseModel):
     """Версионированный реестр чекпоинтов текущей задачи в БД (без содержимого лекции)."""
 
@@ -417,6 +592,9 @@ class TaskCheckpoints(BaseModel):
     topics_plan: TopicsPlanCheckpointRef | None = None
     topic_subsplits: dict[str, TopicSubsplitCheckpointRef] = Field(default_factory=dict)
     section_plan: SectionPlanCheckpointRef | None = None
+    rendered_sections: dict[str, RenderedSectionCheckpointRef] = Field(default_factory=dict)
+    final_structure: FinalStructureCheckpointRef | None = None
+    indeterminate_units: dict[str, IndeterminateUnitRef] = Field(default_factory=dict)
 
     def diagnostic_dict(self) -> dict[str, object]:
         """Безопасная сводка для диагностики и логов: с моделью и effort, без хешей и ключей."""
@@ -473,6 +651,44 @@ class TaskCheckpoints(BaseModel):
                 if self.section_plan is not None
                 else {"present": False}
             ),
+            "rendered_sections": {
+                key: {
+                    "plan_id": item.plan_id,
+                    "processing_version": item.processing_version,
+                    "section_index": item.section_index,
+                    "model": item.model,
+                    "effort": item.effort,
+                    "quality_policy_version": item.quality_policy_version,
+                }
+                for key, item in sorted(
+                    self.rendered_sections.items(),
+                    key=lambda pair: int(pair[0]) if pair[0].isdigit() else pair[0],
+                )
+            },
+            "final_structure": (
+                {
+                    "present": True,
+                    "plan_id": self.final_structure.plan_id,
+                    "processing_version": self.final_structure.processing_version,
+                    "media_kind": self.final_structure.media_kind,
+                    "slides_origin": self.final_structure.slides_origin,
+                    "topic_count": self.final_structure.topic_count,
+                    "section_count": self.final_structure.section_count,
+                }
+                if self.final_structure is not None
+                else {"present": False}
+            ),
+            "indeterminate_units": {
+                key: {
+                    "stage": item.stage,
+                    "work_unit": item.work_unit,
+                    "attempts": item.attempts,
+                    "reason": item.reason,
+                    "model": item.model,
+                    "effort": item.effort,
+                }
+                for key, item in sorted(self.indeterminate_units.items())
+            },
         }
 
 

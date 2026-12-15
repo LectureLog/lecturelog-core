@@ -1072,6 +1072,47 @@ def record_checkpoint_hit(
     )
 
 
+def record_indeterminate_outcome(
+    *,
+    stage: str,
+    work_unit: str,
+    outcome: str,
+    model: str | None = None,
+    effort: str | None = None,
+    transcript_representation: str | None = None,
+    representation_fingerprint: str | None = None,
+    task_id: str | None = None,
+    sink: RouterTelemetrySink | None = None,
+    wall_clock: Callable[[], float] | None = None,
+) -> None:
+    """Зафиксировать неопределённый исход единицы (ответ потерян до долговечной фиксации)."""
+    resolved_sink = sink or _current_sink.get()
+    if resolved_sink is None:
+        return
+    resolved_task_id = task_id if task_id is not None else _current_task_id.get()
+    ts = (wall_clock or time.time)()
+    resolved_sink.record(
+        RouterAttemptEvent(
+            event_type="attempt_indeterminate",
+            operation_id=uuid4().hex[:16],
+            task_id=resolved_task_id,
+            stage=_safe_token(stage),
+            work_unit=_safe_token(work_unit),
+            timestamp=ts,
+            model=_safe_token(model) if model else None,
+            effort=_safe_token(effort) if effort else None,
+            outcome=_safe_token(outcome),
+            transcript_representation=(
+                _safe_token(transcript_representation) if transcript_representation else None
+            ),
+            representation_fingerprint=(
+                _safe_token(representation_fingerprint) if representation_fingerprint else None
+            ),
+            indeterminate=True,
+        )
+    )
+
+
 def skip_reason_for(error: Exception) -> str:
     """Единая классификация причины пропуска опциональных операций по ошибке LLM."""
     if isinstance(error, LlmCallError) and error.outcome:

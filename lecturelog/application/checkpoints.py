@@ -8,7 +8,7 @@ import json
 import logging
 import os
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,19 +22,27 @@ from lecturelog.application.usage_accumulator import UsageAccumulator
 from lecturelog.domain.checkpoints import (
     CHECKPOINTS_SCHEMA_VERSION,
     DEFAULT_QUALITY_POLICY_VERSION,
+    FINAL_STRUCTURE_PROCESSING_VERSION,
     SECTION_PLAN_PROCESSING_VERSION,
+    SECTION_RENDER_PROCESSING_VERSION,
     TOPIC_SUBSPLIT_PROCESSING_VERSION,
     TOPICS_PLAN_PROCESSING_VERSION,
     TRANSCRIPT_PROCESSING_VERSION,
+    FinalStructureCheckpointRef,
+    IndeterminateUnitRef,
+    RenderedSectionCheckpointRef,
     SectionPlanCheckpointRef,
     TaskCheckpoints,
     TopicsPlanCheckpointRef,
     TopicSubsplitCheckpointRef,
     TranscriptCheckpointRef,
     compute_plan_id,
+    final_structure_checkpoint_key,
     is_model_allowed,
     is_valid_checkpoint_key,
+    parse_srt_time,
     parse_task_checkpoints,
+    rendered_section_checkpoint_key,
     section_plan_checkpoint_key,
     sha256_text,
     task_checkpoints_prefix,
@@ -42,14 +50,16 @@ from lecturelog.domain.checkpoints import (
     topics_plan_checkpoint_key,
     transcript_checkpoint_key,
     validate_plan_boundaries,
+    validate_rendered_section_content,
     validate_topic_sections,
     validate_topics_data,
 )
 from lecturelog.domain.durable_inputs import StoredArtifactRef
 from lecturelog.domain.enums import PipelineStage
 from lecturelog.domain.exceptions import TaskOwnershipLost
-from lecturelog.domain.models import Task, TaskLease
+from lecturelog.domain.models import Task, TaskLease, Topic
 from lecturelog.domain.ports import Storage, TaskRepository
+from lecturelog.domain.slides import SlidePlacement, TranscriptRepresentationInfo
 from lecturelog.infrastructure.srt import parse_ordered_cues
 
 logger = logging.getLogger(__name__)
@@ -101,6 +111,25 @@ class LoadedSectionPlan:
     topics_sections: list[list[dict[str, str]]]
     cue_ranges: list[tuple[int, int]] | None
     ref: SectionPlanCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedRenderedSection:
+    section_index: int
+    title: str
+    start: str
+    end: str
+    content: str
+    ref: RenderedSectionCheckpointRef
+
+
+@dataclass(frozen=True)
+class LoadedFinalStructure:
+    topics: list[Topic]
+    slide_placements: tuple[SlidePlacement, ...]
+    representation: TranscriptRepresentationInfo | None
+    alignment_diagnostic: dict[str, Any] | None
+    ref: FinalStructureCheckpointRef
 
 
 class TaskCheckpointSession:
@@ -500,6 +529,8 @@ class TaskCheckpointSession:
                 state.topics_plan = None
                 state.topic_subsplits = {}
                 state.section_plan = None
+                state.rendered_sections = {}
+                state.final_structure = None
 
         await self._commit_state(
             _mutate,
@@ -622,6 +653,13 @@ class TaskCheckpointSession:
             }
             if state.section_plan is not None and state.section_plan.plan_id != plan_id:
                 state.section_plan = None
+            state.rendered_sections = {
+                idx_key: item
+                for idx_key, item in state.rendered_sections.items()
+                if item.plan_id == plan_id
+            }
+            if state.final_structure is not None and state.final_structure.plan_id != plan_id:
+                state.final_structure = None
 
         await self._commit_state(
             _mutate,
@@ -750,6 +788,7 @@ class TaskCheckpointSession:
                 )
             state.topic_subsplits[str(topic_index)] = ref
             state.section_plan = None
+            state.final_structure = None
 
         await self._commit_state(
             _mutate,
@@ -894,7 +933,388 @@ class TaskCheckpointSession:
                 raise ValueError(
                     f"несовместимый plan_id={plan_id} при плане {state.topics_plan.plan_id}"
                 )
+            if state.section_plan is not None and state.section_plan.fingerprint != fingerprint:
+                state.final_structure = None
             state.section_plan = ref
+
+        await self._commit_state(
+            _mutate,
+            stage=stage,
+            progress_pct=progress_pct,
+            stage_progress_pct=stage_progress_pct,
+        )
+        return ref
+
+    # ── Indeterminate outcomes & shared attempt budget ────────────────────
+
+    def get_indeterminate_attempts(self, *, stage: str, work_unit: str) -> int:
+        key = f"{stage}:{work_unit}"
+        entry = self._state.indeterminate_units.get(key)
+        return int(entry.attempts) if entry is not None else 0
+
+    async def record_indeterminate_unit(
+        self,
+        *,
+        stage: str,
+        work_unit: str,
+        reason: str,
+        attempts_delta: int = 1,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> IndeterminateUnitRef:
+        await self._ensure_lease_active()
+        key = f"{stage}:{work_unit}"
+        delta = max(1, int(attempts_delta))
+        created_ref: list[IndeterminateUnitRef] = []
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            existing = state.indeterminate_units.get(key)
+            prev_attempts = existing.attempts if existing is not None else 0
+            ref = IndeterminateUnitRef(
+                stage=stage,
+                work_unit=work_unit,
+                attempts=prev_attempts + delta,
+                reason=reason,
+                model=model,
+                effort=effort,
+                updated_at=self._now_iso(),
+            )
+            state.indeterminate_units[key] = ref
+            created_ref.clear()
+            created_ref.append(ref)
+
+        await self._commit_state(_mutate)
+        return created_ref[0]
+
+    # ── Rendered Section (Stage 4 per section, before slide markers) ──────
+
+    async def load_rendered_section(
+        self,
+        *,
+        plan_id: str,
+        section_index: int,
+        fingerprint: str,
+        srt_sha256: str,
+        allowed_models: Sequence[str],
+        processing_version: str = SECTION_RENDER_PROCESSING_VERSION,
+    ) -> LoadedRenderedSection | None:
+        ref = self._state.rendered_sections.get(str(section_index))
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.plan_id != plan_id
+            or ref.section_index != section_index
+            or ref.fingerprint != fingerprint
+            or ref.srt_sha256 != srt_sha256
+            or not is_model_allowed(ref.model, allowed_models)
+        ):
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label=f"rendered_section[{section_index}]",
+            expected_kind="rendered_section",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=srt_sha256,
+            expected_plan_id=plan_id,
+        )
+        if payload is None:
+            return None
+        if payload.get("section_index") != section_index:
+            return None
+        if not is_model_allowed(payload.get("model"), allowed_models):
+            return None
+        try:
+            content = validate_rendered_section_content(payload.get("content"))
+        except ValueError as exc:
+            logger.warning(
+                "Невалидный rendered_section[%d] task=%s (%s), пересобираем",
+                section_index,
+                self._task.task_id,
+                exc,
+            )
+            return None
+        if sha256_text(content) != ref.content_sha256:
+            return None
+        title = payload.get("title")
+        start = payload.get("start")
+        end = payload.get("end")
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or not isinstance(start, str)
+            or not start.strip()
+            or not isinstance(end, str)
+            or not end.strip()
+        ):
+            return None
+        return LoadedRenderedSection(
+            section_index=section_index,
+            title=title.strip(),
+            start=start.strip(),
+            end=end.strip(),
+            content=content,
+            ref=ref,
+        )
+
+    async def save_rendered_section(
+        self,
+        *,
+        plan_id: str,
+        section_index: int,
+        fingerprint: str,
+        srt_sha256: str,
+        title: str,
+        start: str,
+        end: str,
+        content: str,
+        model: str | None = None,
+        effort: str | None = None,
+        quality_policy_version: str = DEFAULT_QUALITY_POLICY_VERSION,
+        processing_version: str = SECTION_RENDER_PROCESSING_VERSION,
+        stage: PipelineStage | None = PipelineStage.STRUCTURIZE,
+        progress_pct: int | None = None,
+        stage_progress_pct: int | None = None,
+    ) -> RenderedSectionCheckpointRef:
+        await self._ensure_lease_active()
+        cleaned_content = validate_rendered_section_content(content)
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("отсутствует заголовок раздела")
+        content_sha = sha256_text(cleaned_content)
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "rendered_section",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "plan_id": plan_id,
+            "section_index": int(section_index),
+            "fingerprint": fingerprint,
+            "srt_sha256": srt_sha256,
+            "title": title.strip(),
+            "start": str(start).strip(),
+            "end": str(end).strip(),
+            "content": cleaned_content,
+            "model": model,
+            "effort": effort,
+            "quality_policy_version": quality_policy_version,
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = rendered_section_checkpoint_key(
+            self._task.task_id, plan_id, section_index, payload_sha
+        )
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = RenderedSectionCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            plan_id=plan_id,
+            section_index=int(section_index),
+            fingerprint=fingerprint,
+            srt_sha256=srt_sha256,
+            content_sha256=content_sha,
+            model=model,
+            effort=effort,
+            quality_policy_version=quality_policy_version,
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"section_{section_index}_{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            if state.topics_plan is not None and state.topics_plan.plan_id != plan_id:
+                raise ValueError(
+                    f"несовместимый plan_id={plan_id} при плане {state.topics_plan.plan_id}"
+                )
+            state.rendered_sections[str(section_index)] = ref
+            state.indeterminate_units.pop(f"render:section:{section_index}", None)
+            state.final_structure = None
+
+        await self._commit_state(
+            _mutate,
+            stage=stage,
+            progress_pct=progress_pct,
+            stage_progress_pct=stage_progress_pct,
+        )
+        return ref
+
+    # ── Final Structure (with slide markers, before cut / export / upload) ─
+
+    @staticmethod
+    def _validate_final_topics(raw_topics: Any) -> list[Topic]:
+        if not isinstance(raw_topics, list) or not raw_topics:
+            raise ValueError("final_structure должен содержать непустой список тем")
+        topics: list[Topic] = []
+        total_sections = 0
+        for t_idx, item in enumerate(raw_topics):
+            topic = Topic.model_validate(item)
+            if not topic.title.strip():
+                raise ValueError(f"topic[{t_idx}]: пустой заголовок")
+            if parse_srt_time(topic.end) <= parse_srt_time(topic.start):
+                raise ValueError(f"topic[{t_idx}]: end <= start")
+            for s_idx, sec in enumerate(topic.sections):
+                if not sec.title.strip():
+                    raise ValueError(f"topic[{t_idx}].section[{s_idx}]: пустой заголовок")
+                if parse_srt_time(sec.end) <= parse_srt_time(sec.start):
+                    raise ValueError(f"topic[{t_idx}].section[{s_idx}]: end <= start")
+                validate_rendered_section_content(sec.content)
+                total_sections += 1
+            topics.append(topic)
+        if total_sections == 0:
+            raise ValueError("final_structure не содержит ни одного раздела")
+        return topics
+
+    async def load_final_structure(
+        self,
+        *,
+        fingerprint: str,
+        srt_sha256: str,
+        media_kind: str,
+        slides_origin: str,
+        plan_id: str | None = None,
+        processing_version: str = FINAL_STRUCTURE_PROCESSING_VERSION,
+    ) -> LoadedFinalStructure | None:
+        ref = self._state.final_structure
+        if ref is None:
+            return None
+        if (
+            ref.schema_version != CHECKPOINTS_SCHEMA_VERSION
+            or ref.processing_version != processing_version
+            or ref.fingerprint != fingerprint
+            or ref.srt_sha256 != srt_sha256
+            or ref.media_kind != media_kind
+            or ref.slides_origin != slides_origin
+        ):
+            return None
+        if plan_id is not None and ref.plan_id is not None and ref.plan_id != plan_id:
+            return None
+        payload = await self._download_and_verify_json(
+            ref.artifact,
+            label="final_structure",
+            expected_kind="final_structure",
+            expected_fingerprint=fingerprint,
+            expected_srt_sha256=srt_sha256,
+            expected_plan_id=ref.plan_id,
+        )
+        if payload is None:
+            return None
+        if payload.get("media_kind") != media_kind or payload.get("slides_origin") != slides_origin:
+            return None
+        try:
+            topics = self._validate_final_topics(payload.get("topics"))
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "Невалидный final_structure task=%s (%s), пересобираем",
+                self._task.task_id,
+                exc,
+            )
+            return None
+        if len(topics) != ref.topic_count:
+            return None
+        if sum(len(t.sections) for t in topics) != ref.section_count:
+            return None
+
+        raw_placements = payload.get("slide_placements") or []
+        if not isinstance(raw_placements, list):
+            return None
+        try:
+            placements = tuple(SlidePlacement(**item) for item in raw_placements)
+        except (TypeError, ValueError):
+            return None
+
+        raw_rep = payload.get("representation")
+        representation: TranscriptRepresentationInfo | None = None
+        if isinstance(raw_rep, dict):
+            try:
+                representation = TranscriptRepresentationInfo(
+                    version=str(raw_rep["version"]),
+                    fingerprint=str(raw_rep["fingerprint"]),
+                    compact_enabled=bool(raw_rep["compact_enabled"]),
+                    prompt_versions={
+                        str(k): str(v) for k, v in dict(raw_rep["prompt_versions"]).items()
+                    },
+                    source_srt_sha256=str(raw_rep["source_srt_sha256"]),
+                    cue_count=int(raw_rep["cue_count"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                return None
+
+        raw_diag = payload.get("alignment_diagnostic")
+        alignment_diagnostic = raw_diag if isinstance(raw_diag, dict) else None
+
+        return LoadedFinalStructure(
+            topics=topics,
+            slide_placements=placements,
+            representation=representation,
+            alignment_diagnostic=alignment_diagnostic,
+            ref=ref,
+        )
+
+    async def save_final_structure(
+        self,
+        *,
+        fingerprint: str,
+        srt_sha256: str,
+        media_kind: str,
+        slides_origin: str,
+        topics: Sequence[Topic],
+        slide_placements: Sequence[SlidePlacement] = (),
+        representation: TranscriptRepresentationInfo | None = None,
+        alignment_diagnostic: dict[str, Any] | None = None,
+        plan_id: str | None = None,
+        processing_version: str = FINAL_STRUCTURE_PROCESSING_VERSION,
+        stage: PipelineStage | None = PipelineStage.STRUCTURIZE,
+        progress_pct: int | None = None,
+        stage_progress_pct: int | None = 100,
+    ) -> FinalStructureCheckpointRef:
+        await self._ensure_lease_active()
+        validated_topics = self._validate_final_topics(
+            [topic.model_dump(mode="json") for topic in topics]
+        )
+        envelope = {
+            "schema_version": CHECKPOINTS_SCHEMA_VERSION,
+            "kind": "final_structure",
+            "processing_version": processing_version,
+            "task_id": self._task.task_id,
+            "plan_id": plan_id,
+            "fingerprint": fingerprint,
+            "srt_sha256": srt_sha256,
+            "media_kind": media_kind,
+            "slides_origin": slides_origin,
+            "topics": [topic.model_dump(mode="json") for topic in validated_topics],
+            "slide_placements": [asdict(item) for item in slide_placements],
+            "representation": representation.to_dict() if representation is not None else None,
+            "alignment_diagnostic": alignment_diagnostic,
+        }
+        payload_bytes = _canonical_json_bytes(envelope)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        key = final_structure_checkpoint_key(self._task.task_id, payload_sha)
+        digest, size = await self._upload_bytes(key, payload_bytes)
+        ref = FinalStructureCheckpointRef(
+            schema_version=CHECKPOINTS_SCHEMA_VERSION,
+            processing_version=processing_version,
+            plan_id=plan_id,
+            fingerprint=fingerprint,
+            srt_sha256=srt_sha256,
+            media_kind=media_kind,
+            slides_origin=slides_origin,
+            topic_count=len(validated_topics),
+            section_count=sum(len(t.sections) for t in validated_topics),
+            artifact=StoredArtifactRef(
+                key=key,
+                filename=f"{payload_sha}.json",
+                sha256=digest,
+                size_bytes=size,
+            ),
+            created_at=self._now_iso(),
+        )
+
+        def _mutate(state: TaskCheckpoints) -> None:
+            state.final_structure = ref
 
         await self._commit_state(
             _mutate,

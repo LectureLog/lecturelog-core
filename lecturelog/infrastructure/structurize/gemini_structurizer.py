@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import inspect
 import json
 import logging
@@ -9,16 +11,19 @@ from typing import TYPE_CHECKING, Any
 
 from lecturelog.domain.checkpoints import (
     DEFAULT_QUALITY_POLICY_VERSION,
+    canonical_models_set,
     compute_plan_id,
+    compute_rendered_section_fingerprint,
     compute_section_plan_fingerprint,
     compute_topic_subsplit_fingerprint,
     compute_topics_plan_fingerprint,
     sha256_text,
     validate_plan_boundaries,
+    validate_rendered_section_content,
     validate_topic_sections,
     validate_topics_data,
 )
-from lecturelog.domain.exceptions import LlmOutputError
+from lecturelog.domain.exceptions import LlmCallError, LlmOutputError, TaskOwnershipLost
 from lecturelog.domain.models import Section, Topic
 from lecturelog.domain.ports import ProgressCallback, Structurizer, UsageCallback
 from lecturelog.domain.slides import (
@@ -33,7 +38,11 @@ from lecturelog.domain.slides import (
 )
 from lecturelog.infrastructure.concurrency import run_bounded_stage
 from lecturelog.infrastructure.llm.llm_client import LlmClient
-from lecturelog.infrastructure.llm.telemetry import llm_operation, record_checkpoint_hit
+from lecturelog.infrastructure.llm.telemetry import (
+    llm_operation,
+    record_checkpoint_hit,
+    record_indeterminate_outcome,
+)
 from lecturelog.infrastructure.slides.alignment.anchoring import anchor_assignment
 from lecturelog.infrastructure.slides.alignment.catalog import (
     detect_boilerplate_lines,
@@ -262,6 +271,30 @@ class GeminiStructurizer(Structurizer):
     def _resolve_prompt_filename(self, raw_filename: str, compact_filename: str) -> str:
         return compact_filename if self._compact_transcript else raw_filename
 
+    def structurize_fingerprint_inputs(self) -> dict[str, Any]:
+        """Параметры конфигурации structurize для отпечатка final_structure."""
+        split_file = self._resolve_prompt_filename(
+            "split_topics_v1.md", "split_topics_compact_v1.md"
+        )
+        subsplit_file = self._resolve_prompt_filename("split_v1.md", "split_compact_v1.md")
+        render_file = self._resolve_prompt_filename("section_v1.md", "section_compact_v1.md")
+        return {
+            "compact_transcript": bool(self._compact_transcript),
+            "document_alignment_mode": self._document_alignment_mode,
+            "quality_policy_version": self._quality_policy_version,
+            "effort_split": self._effort_split.strip().lower(),
+            "effort_subsplit": self._effort_subsplit.strip().lower(),
+            "effort_render": self._effort_render.strip().lower(),
+            "split_models": canonical_models_set(self._split_models),
+            "subsplit_models": canonical_models_set(self._subsplit_models),
+            "render_models": canonical_models_set(self._render_models),
+            "prompts": {
+                "split": [split_file, sha256_text(self._read_prompt(split_file))],
+                "subsplit": [subsplit_file, sha256_text(self._read_prompt(subsplit_file))],
+                "render": [render_file, sha256_text(self._read_prompt(render_file))],
+            },
+        }
+
     async def _split_topic_into_sections_with_meta(
         self,
         topic_index: int,
@@ -423,6 +456,139 @@ class GeminiStructurizer(Structurizer):
                 )
                 return (topic_index, {})
 
+    async def _render_section_with_meta(
+        self,
+        global_index: int,
+        section_data: dict[str, Any],
+        srt_content: str,
+        section_prompt_template: str,
+        slide_indices: list[int],
+        slide_bytes: list[bytes],
+        slide_context: str = "",
+        on_usage: UsageCallback | None = None,
+        cue_range: tuple[int, int] | None = None,
+        ordered_cues: Sequence[TranscriptBlock] | None = None,
+        representation: TranscriptRepresentationInfo | None = None,
+        fragment: str | None = None,
+        related_images: list[bytes] | None = None,
+        capture_model_from_usage: bool = False,
+        validate_content: bool = False,
+        prior_attempts: int = 0,
+        checkpoints: TaskCheckpointSession | None = None,
+    ) -> tuple[int, Section, str | None, str | None]:
+        title = str(section_data["title"])
+        start = str(section_data["start"])
+        end = str(section_data["end"])
+
+        if fragment is None:
+            if self._compact_transcript and ordered_cues is not None:
+                if cue_range is not None:
+                    fragment = format_compact_render_transcript(ordered_cues, cue_range=cue_range)
+                else:
+                    fragment = extract_compact_render_fragment(ordered_cues, start, end)
+            elif cue_range is not None:
+                fragment = extract_srt_cue_range(srt_content, *cue_range)
+            else:
+                fragment = extract_srt_fragment(srt_content, start, end)
+        prompt = section_prompt_template.format(title=title, start=start, end=end)
+        prompt = f"{prompt}\n{fragment}"
+        # Справочник идёт после фрагмента речи: шаблон кончается заголовком транскрипта,
+        # и блок между ним и репликами модель прочла бы как речь лектора.
+        if slide_context:
+            prompt = f"{prompt}\n{slide_context}"
+
+        if related_images is None:
+            related_images = [
+                slide_bytes[idx - 1] for idx in slide_indices if 1 <= idx <= len(slide_bytes)
+            ]
+
+        captured_model: str | None = None
+
+        async def _capture_usage(payload: dict) -> None:
+            nonlocal captured_model
+            model_val = payload.get("model")
+            if isinstance(model_val, str) and model_val.strip():
+                captured_model = model_val.strip()
+            if on_usage is not None:
+                maybe = on_usage(payload)
+                if inspect.isawaitable(maybe):
+                    await maybe
+
+        effective_on_usage = _capture_usage if capture_model_from_usage else on_usage
+        max_attempts_budget = int(getattr(self._gemini, "_max_attempts_required", 3))
+
+        with llm_operation(
+            stage="render",
+            work_unit=f"section:{global_index}",
+            transcript_representation=representation.version if representation else None,
+            representation_fingerprint=representation.fingerprint if representation else None,
+        ) as op:
+            if prior_attempts > 0:
+                op.attempts_used = prior_attempts
+                if prior_attempts >= max_attempts_budget:
+                    op.reject("budget_exhausted")
+                    raise LlmCallError(
+                        f"Бюджет попыток для section:{global_index} исчерпан "
+                        f"({prior_attempts}/{max_attempts_budget}) после неопределённого исхода",
+                        outcome="budget_exhausted",
+                        attempts_used=prior_attempts,
+                        indeterminate=True,
+                    )
+            try:
+                content = await self._gemini.call(
+                    prompt=prompt,
+                    models=self._render_models,
+                    images=related_images if related_images else None,
+                    on_usage=effective_on_usage,
+                    effort=self._effort_render,
+                )
+            except LlmCallError as exc:
+                if exc.indeterminate and checkpoints is not None:
+                    with contextlib.suppress(Exception):
+                        await checkpoints.record_indeterminate_unit(
+                            stage="render",
+                            work_unit=f"section:{global_index}",
+                            reason=exc.outcome or "llm_indeterminate",
+                            attempts_delta=max(1, exc.attempts_used - prior_attempts),
+                            model=captured_model
+                            or op.current_model
+                            or (self._render_models[0] if self._render_models else None),
+                            effort=op.effort or self._effort_render,
+                        )
+                raise
+            actual_model = (
+                captured_model
+                or op.current_model
+                or (self._render_models[0] if self._render_models else None)
+            )
+            actual_effort = op.effort or self._effort_render
+            if validate_content:
+                try:
+                    cleaned_content = validate_rendered_section_content(content)
+                except ValueError as err:
+                    op.reject("incomplete_section")
+                    raise LlmOutputError(
+                        f"Раздел #{global_index} не прошёл проверку полноты: {err}",
+                        reason="incomplete_section",
+                    ) from err
+            else:
+                cleaned_content = content.strip()
+            op.accept()
+        return (
+            global_index,
+            Section(
+                title=title,
+                # Модель может скопировать полный SRT-таймкод (ЧЧ:ММ:СС,МСС);
+                # ридер веба принимает только ЧЧ:ММ:СС — нормализуем на границе.
+                start=format_time(start),
+                end=format_time(end),
+                content=cleaned_content,
+                slide_indices=slide_indices,
+            ),
+            actual_model,
+            actual_effort,
+        )
+
     async def _render_section(
         self,
         global_index: int,
@@ -437,56 +603,20 @@ class GeminiStructurizer(Structurizer):
         ordered_cues: Sequence[TranscriptBlock] | None = None,
         representation: TranscriptRepresentationInfo | None = None,
     ) -> tuple[int, Section]:
-        title = str(section_data["title"])
-        start = str(section_data["start"])
-        end = str(section_data["end"])
-
-        if self._compact_transcript and ordered_cues is not None:
-            if cue_range is not None:
-                fragment = format_compact_render_transcript(ordered_cues, cue_range=cue_range)
-            else:
-                fragment = extract_compact_render_fragment(ordered_cues, start, end)
-        elif cue_range is not None:
-            fragment = extract_srt_cue_range(srt_content, *cue_range)
-        else:
-            fragment = extract_srt_fragment(srt_content, start, end)
-        prompt = section_prompt_template.format(title=title, start=start, end=end)
-        prompt = f"{prompt}\n{fragment}"
-        # Справочник идёт после фрагмента речи: шаблон кончается заголовком транскрипта,
-        # и блок между ним и репликами модель прочла бы как речь лектора.
-        if slide_context:
-            prompt = f"{prompt}\n{slide_context}"
-
-        related_images = [
-            slide_bytes[idx - 1] for idx in slide_indices if 1 <= idx <= len(slide_bytes)
-        ]
-
-        with llm_operation(
-            stage="render",
-            work_unit=f"section:{global_index}",
-            transcript_representation=representation.version if representation else None,
-            representation_fingerprint=representation.fingerprint if representation else None,
-        ) as op:
-            content = await self._gemini.call(
-                prompt=prompt,
-                models=self._render_models,
-                images=related_images if related_images else None,
-                on_usage=on_usage,
-                effort=self._effort_render,
-            )
-            op.accept()
-        return (
-            global_index,
-            Section(
-                title=title,
-                # Модель может скопировать полный SRT-таймкод (ЧЧ:ММ:СС,МСС);
-                # ридер веба принимает только ЧЧ:ММ:СС — нормализуем на границе.
-                start=format_time(start),
-                end=format_time(end),
-                content=content.strip(),
-                slide_indices=slide_indices,
-            ),
+        idx, section, _, _ = await self._render_section_with_meta(
+            global_index=global_index,
+            section_data=section_data,
+            srt_content=srt_content,
+            section_prompt_template=section_prompt_template,
+            slide_indices=slide_indices,
+            slide_bytes=slide_bytes,
+            slide_context=slide_context,
+            on_usage=on_usage,
+            cue_range=cue_range,
+            ordered_cues=ordered_cues,
+            representation=representation,
         )
+        return (idx, section)
 
     async def structurize(
         self,
@@ -958,6 +1088,7 @@ class GeminiStructurizer(Structurizer):
 
         # ── Этап 4: Render (50% → 100%) ────────────────────────────
         section_prompt_template = self._read_prompt(render_prompt_file)
+        render_prompt_sha256 = sha256_text(section_prompt_template)
 
         section_spelling_slides = _section_spelling_slides(v2_assignments, v2_catalog)
 
@@ -975,44 +1106,199 @@ class GeminiStructurizer(Structurizer):
 
         total_renders = len(render_specs)
         rendered: dict[int, Section] = {}
-        render_done = 0
+        effective_slide_bytes = slide_bytes if self._document_alignment_mode != "v2" else []
+        pending_render_items: list[
+            tuple[int, dict[str, Any], list[int], str, str, list[bytes], str]
+        ] = []
+
+        for gidx, sec_data, sec_slides in render_specs:
+            sec_start = str(sec_data["start"])
+            sec_end = str(sec_data["end"])
+            sec_cue_range = cue_ranges[gidx] if cue_ranges else None
+            if self._compact_transcript:
+                if sec_cue_range is not None:
+                    sec_fragment = format_compact_render_transcript(
+                        ordered_cues, cue_range=sec_cue_range
+                    )
+                else:
+                    sec_fragment = extract_compact_render_fragment(ordered_cues, sec_start, sec_end)
+            elif sec_cue_range is not None:
+                sec_fragment = extract_srt_cue_range(srt_content, *sec_cue_range)
+            else:
+                sec_fragment = extract_srt_fragment(srt_content, sec_start, sec_end)
+
+            sec_slide_context = _slide_context_block(
+                [v2_catalog[num] for num in section_spelling_slides.get(gidx, ())]
+            )
+            sec_related_images = [
+                effective_slide_bytes[idx - 1]
+                for idx in sec_slides
+                if 1 <= idx <= len(effective_slide_bytes)
+            ]
+            sec_fp = ""
+            if checkpoints is not None:
+                sec_fp = compute_rendered_section_fingerprint(
+                    plan_id=plan_id,
+                    section_plan_fingerprint=section_plan_fp,
+                    srt_sha256=srt_sha256,
+                    section_index=gidx,
+                    title=str(sec_data["title"]),
+                    start=sec_start,
+                    end=sec_end,
+                    cue_range=sec_cue_range,
+                    fragment_sha256=sha256_text(sec_fragment),
+                    compact_transcript=self._compact_transcript,
+                    representation_version=representation.version,
+                    slide_context_sha256=sha256_text(sec_slide_context)
+                    if sec_slide_context
+                    else "",
+                    images_sha256=[hashlib.sha256(img).hexdigest() for img in sec_related_images],
+                    prompt_file=render_prompt_file,
+                    prompt_sha256=render_prompt_sha256,
+                    effort=self._effort_render,
+                    models=self._render_models,
+                    quality_policy_version=self._quality_policy_version,
+                )
+                loaded_sec = await checkpoints.load_rendered_section(
+                    plan_id=plan_id,
+                    section_index=gidx,
+                    fingerprint=sec_fp,
+                    srt_sha256=srt_sha256,
+                    allowed_models=self._render_models,
+                )
+                if loaded_sec is not None:
+                    rendered[gidx] = Section(
+                        title=str(sec_data["title"]),
+                        start=format_time(sec_start),
+                        end=format_time(sec_end),
+                        content=loaded_sec.content,
+                        slide_indices=list(sec_slides),
+                    )
+                    record_checkpoint_hit(
+                        stage="render",
+                        work_unit=f"section:{gidx}",
+                        model=loaded_sec.ref.model,
+                        effort=loaded_sec.ref.effort,
+                        transcript_representation=representation.version,
+                        representation_fingerprint=representation.fingerprint,
+                    )
+                    continue
+            pending_render_items.append(
+                (
+                    gidx,
+                    sec_data,
+                    sec_slides,
+                    sec_fragment,
+                    sec_slide_context,
+                    sec_related_images,
+                    sec_fp,
+                )
+            )
+
+        render_done = len(rendered)
+        if render_done > 0:
+            init_pct = 50 + int((render_done / max(total_renders, 1)) * 50)
+            await _emit_progress(
+                on_progress, min(init_pct, 99) if checkpoints is not None else init_pct
+            )
 
         async def _render_worker(
-            spec: tuple[int, dict[str, Any], list[int]],
-        ) -> tuple[int, Section]:
-            gidx, sec_data, sec_slides = spec
-            return await self._render_section(
+            item: tuple[int, dict[str, Any], list[int], str, str, list[bytes], str],
+        ) -> tuple[int, Section, str | None, str | None]:
+            (
+                gidx,
+                sec_data,
+                sec_slides,
+                sec_fragment,
+                sec_slide_context,
+                sec_related_images,
+                _sec_fp,
+            ) = item
+            prior_attempts = (
+                checkpoints.get_indeterminate_attempts(stage="render", work_unit=f"section:{gidx}")
+                if checkpoints is not None
+                else 0
+            )
+            return await self._render_section_with_meta(
                 global_index=gidx,
                 section_data=sec_data,
                 srt_content=srt_content,
                 section_prompt_template=section_prompt_template,
                 slide_indices=sec_slides,
-                slide_bytes=slide_bytes if self._document_alignment_mode != "v2" else [],
-                slide_context=_slide_context_block(
-                    [v2_catalog[num] for num in section_spelling_slides.get(gidx, ())]
-                ),
+                slide_bytes=effective_slide_bytes,
+                slide_context=sec_slide_context,
                 on_usage=on_usage,
                 cue_range=cue_ranges[gidx] if cue_ranges else None,
                 ordered_cues=ordered_cues,
                 representation=representation,
+                fragment=sec_fragment,
+                related_images=sec_related_images,
+                capture_model_from_usage=checkpoints is not None,
+                validate_content=checkpoints is not None,
+                prior_attempts=prior_attempts,
+                checkpoints=checkpoints,
             )
 
         async def _on_render_done(
-            _spec: tuple[int, dict[str, Any], list[int]],
-            result: tuple[int, Section],
+            item: tuple[int, dict[str, Any], list[int], str, str, list[bytes], str],
+            result: tuple[int, Section, str | None, str | None],
         ) -> None:
             nonlocal render_done
-            gidx, section = result
-            rendered[gidx] = section
+            gidx, _sec_data, _sec_slides, _frag, _ctx, _imgs, sec_fp = item
+            idx, section, used_model, used_effort = result
             render_done += 1
-            await _emit_progress(on_progress, 50 + int((render_done / max(total_renders, 1)) * 50))
+            pct = 50 + int((render_done / max(total_renders, 1)) * 50)
+            if checkpoints is not None:
+                try:
+                    await checkpoints.save_rendered_section(
+                        plan_id=plan_id,
+                        section_index=idx,
+                        fingerprint=sec_fp,
+                        srt_sha256=srt_sha256,
+                        title=section.title,
+                        start=section.start,
+                        end=section.end,
+                        content=section.content,
+                        model=used_model,
+                        effort=used_effort,
+                        quality_policy_version=self._quality_policy_version,
+                        stage_progress_pct=min(pct, 99),
+                    )
+                except TaskOwnershipLost:
+                    raise
+                except Exception:
+                    # Ответ LLM получен, но долговечная фиксация не удалась:
+                    # фиксируем неопределённый исход и не запускаем бесконтрольный повтор.
+                    record_indeterminate_outcome(
+                        stage="render",
+                        work_unit=f"section:{gidx}",
+                        outcome="checkpoint_save_failed",
+                        model=used_model,
+                        effort=used_effort,
+                        transcript_representation=representation.version,
+                        representation_fingerprint=representation.fingerprint,
+                    )
+                    with contextlib.suppress(Exception):
+                        await checkpoints.record_indeterminate_unit(
+                            stage="render",
+                            work_unit=f"section:{gidx}",
+                            reason="checkpoint_save_failed",
+                            model=used_model,
+                            effort=used_effort,
+                        )
+                    raise
+                rendered[idx] = section
+            else:
+                rendered[idx] = section
+                await _emit_progress(on_progress, pct)
 
-        await run_bounded_stage(
-            render_specs,
-            _render_worker,
-            concurrency=self._concurrency_render,
-            on_item_done=_on_render_done,
-        )
+        if pending_render_items:
+            await run_bounded_stage(
+                pending_render_items,
+                _render_worker,
+                concurrency=self._concurrency_render,
+                on_item_done=_on_render_done,
+            )
 
         # Собираем результат: list[Topic]
         result: list[Topic] = []

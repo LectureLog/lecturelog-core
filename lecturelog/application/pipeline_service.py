@@ -22,7 +22,11 @@ from lecturelog.application.error_classifier import classify_error, primary_exce
 from lecturelog.application.factories import cutter_factory
 from lecturelog.application.progress_plan import ProgressPlan
 from lecturelog.application.usage_accumulator import UsageAccumulator
-from lecturelog.domain.checkpoints import compute_transcript_fingerprint
+from lecturelog.domain.checkpoints import (
+    compute_final_structure_fingerprint,
+    compute_transcript_fingerprint,
+    sha256_text,
+)
 from lecturelog.domain.durable_inputs import safe_input_filename, task_artifacts_prefix
 from lecturelog.domain.enums import PipelineStage, TaskStatus
 from lecturelog.domain.exceptions import MediaIngestError, TaskOwnershipLost
@@ -75,6 +79,31 @@ _TERMINAL = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def _compute_slides_signature(slide_items: list[SlideAsset]) -> str:
+    """Детерминированный отпечаток набора слайдов для проверки актуальности final_structure."""
+    if not slide_items:
+        return "none"
+    entries = []
+    for asset in slide_items:
+        file_sha = sha256_file(asset.path)[0] if asset.path.is_file() else ""
+        entries.append(
+            {
+                "slide_num": asset.slide_num,
+                "origin": asset.origin,
+                "timestamp": asset.timestamp,
+                "caption": asset.caption,
+                "extracted_text_sha": (
+                    sha256_text(asset.extracted_text) if asset.extracted_text else ""
+                ),
+                "native_text_quality": asset.native_text_quality,
+                "file_sha256": file_sha,
+            }
+        )
+    return sha256_text(
+        json.dumps(entries, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    )
 
 
 def _transcribe_settings_for(transcriber: Transcriber) -> dict[str, object]:
@@ -661,54 +690,17 @@ class PipelineService:
                     for index, item in enumerate(provided_slides, start=1)
                 ]
 
-            await self._set(
-                task,
-                stage=PipelineStage.STRUCTURIZE,
-                progress=plan.stage_start(PipelineStage.STRUCTURIZE),
-                lease=lease,
-            )
-
-            async def structurize_progress(pct: int):
-                await self._set(
-                    task,
-                    stage=PipelineStage.STRUCTURIZE,
-                    progress=plan.scale(PipelineStage.STRUCTURIZE, pct),
-                    lease=lease,
+            media_kind = "video" if is_video else "audio"
+            slides_origin = (
+                "document"
+                if slide_provider is not None
+                else (
+                    "video_extracted"
+                    if (video_slide_provider_factory is not None and is_video)
+                    else "none"
                 )
-
-            structurize_kwargs = {
-                "srt_path": srt_path,
-                "output_dir": work_dir / "structurize",
-                "on_progress": structurize_progress,
-                "on_usage": structurize_usage,
-            }
-            structurize_parameters = inspect.signature(self._structurizer.structurize).parameters
-            if "slide_assets" in structurize_parameters:
-                structurize_kwargs["slide_assets"] = slide_items
-                structurize_kwargs["context"] = StructurizeContext(
-                    source_kind="video" if is_video else "audio",
-                    local_video_path=local_video if is_video else None,
-                )
-            else:  # transitional compatibility for third-party/test adapters
-                structurize_kwargs["slide_images"] = [asset.path for asset in slide_items]
-            if checkpoints is not None and "checkpoints" in structurize_parameters:
-                structurize_kwargs["checkpoints"] = checkpoints
-            raw_structurize_result = await self._structurizer.structurize(**structurize_kwargs)
-            structurize_result = (
-                raw_structurize_result
-                if isinstance(raw_structurize_result, StructurizeResult)
-                else StructurizeResult(raw_structurize_result)
             )
-            topics = structurize_result.topics
-            slide_placements = structurize_result.slide_placements
-            await self._persist_usage(task, acc, lease=lease)
-
             if video_frames:
-                # G: привязка кадров к секциям по таймкодам + монотонизация
-                bind_frames_to_sections(video_frames, topics)
-                # Маркеры <!-- slide:N --> внутри content секций — позиция
-                # кадра между абзацами (взвешенная пропорция по timestamp)
-                place_slides_in_sections(video_frames, topics)
                 slide_items = [
                     SlideAsset(
                         slide_num=index,
@@ -719,31 +711,201 @@ class PipelineService:
                     )
                     for index, item in enumerate(video_frames, start=1)
                 ]
-                placement_by_slide: dict[int, SlidePlacement] = {}
-                for global_section_id, section in enumerate(
-                    section for topic in topics for section in topic.sections
-                ):
-                    for slide_num in section.slide_indices:
-                        placement_by_slide[slide_num] = SlidePlacement(
-                            slide_num,
-                            "inline",
-                            global_section_id,
-                            anchor_confidence="fallback",
-                            fallback_reason="video_timestamp",
-                        )
-                slide_placements = tuple(
-                    placement_by_slide.get(
-                        asset.slide_num,
-                        SlidePlacement(
-                            asset.slide_num,
-                            "appendix",
-                            None,
-                            anchor_confidence="none",
-                            fallback_reason="video_unassigned",
-                        ),
+
+            loaded_final = None
+            srt_sha256_for_final: str | None = None
+            slides_signature: str | None = None
+            structurize_config: dict[str, object] = {}
+            if checkpoints is not None:
+                if checkpoints.state.transcript is not None:
+                    srt_sha256_for_final = checkpoints.state.transcript.srt_sha256
+                elif srt_path.is_file():
+                    srt_sha256_for_final = sha256_text(
+                        await asyncio.to_thread(srt_path.read_text, encoding="utf-8")
                     )
-                    for asset in slide_items
+                if srt_sha256_for_final is not None:
+                    slides_signature = await asyncio.to_thread(
+                        _compute_slides_signature, slide_items
+                    )
+                    if hasattr(self._structurizer, "structurize_fingerprint_inputs"):
+                        structurize_config = self._structurizer.structurize_fingerprint_inputs()
+                    existing_plan_id = (
+                        checkpoints.state.topics_plan.plan_id
+                        if checkpoints.state.topics_plan is not None
+                        else None
+                    )
+                    final_fp = compute_final_structure_fingerprint(
+                        srt_sha256=srt_sha256_for_final,
+                        media_kind=media_kind,
+                        slides_origin=slides_origin,
+                        slides_signature=slides_signature,
+                        structurize_config=structurize_config,
+                        plan_id=existing_plan_id,
+                    )
+                    loaded_final = await checkpoints.load_final_structure(
+                        fingerprint=final_fp,
+                        srt_sha256=srt_sha256_for_final,
+                        media_kind=media_kind,
+                        slides_origin=slides_origin,
+                        plan_id=existing_plan_id,
+                    )
+
+            alignment_diagnostic = work_dir / "structurize" / "document-slide-alignment.json"
+            if loaded_final is not None:
+                topics = loaded_final.topics
+                slide_placements = loaded_final.slide_placements
+                representation = loaded_final.representation
+                if loaded_final.alignment_diagnostic is not None:
+                    alignment_diagnostic.parent.mkdir(parents=True, exist_ok=True)
+                    await asyncio.to_thread(
+                        alignment_diagnostic.write_text,
+                        json.dumps(loaded_final.alignment_diagnostic, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                record_checkpoint_hit(
+                    stage="final_structure",
+                    work_unit="lecture",
+                    model=None,
+                    effort=None,
+                    transcript_representation=(representation.version if representation else None),
+                    representation_fingerprint=(
+                        representation.fingerprint if representation else None
+                    ),
                 )
+                if task.progress_pct < plan.scale(PipelineStage.STRUCTURIZE, 100):
+                    await self._set(
+                        task,
+                        stage=task.stage or PipelineStage.STRUCTURIZE,
+                        progress=plan.scale(PipelineStage.STRUCTURIZE, 100),
+                        lease=lease,
+                    )
+            else:
+                await self._set(
+                    task,
+                    stage=PipelineStage.STRUCTURIZE,
+                    progress=plan.stage_start(PipelineStage.STRUCTURIZE),
+                    lease=lease,
+                )
+
+                async def structurize_progress(pct: int):
+                    # При активных чекпоинтах 100% STRUCTURIZE фиксируется атомарно
+                    # в save_final_structure() перед нарезкой и экспортом.
+                    capped = min(pct, 99) if checkpoints is not None else pct
+                    await self._set(
+                        task,
+                        stage=PipelineStage.STRUCTURIZE,
+                        progress=plan.scale(PipelineStage.STRUCTURIZE, capped),
+                        lease=lease,
+                    )
+
+                structurize_kwargs = {
+                    "srt_path": srt_path,
+                    "output_dir": work_dir / "structurize",
+                    "on_progress": structurize_progress,
+                    "on_usage": structurize_usage,
+                }
+                structurize_parameters = inspect.signature(
+                    self._structurizer.structurize
+                ).parameters
+                if "slide_assets" in structurize_parameters:
+                    structurize_kwargs["slide_assets"] = (
+                        slide_items if slides_origin == "document" else []
+                    )
+                    structurize_kwargs["context"] = StructurizeContext(
+                        source_kind="video" if is_video else "audio",
+                        local_video_path=local_video if is_video else None,
+                    )
+                else:  # transitional compatibility for third-party/test adapters
+                    structurize_kwargs["slide_images"] = (
+                        [asset.path for asset in slide_items] if slides_origin == "document" else []
+                    )
+                if checkpoints is not None and "checkpoints" in structurize_parameters:
+                    structurize_kwargs["checkpoints"] = checkpoints
+                raw_structurize_result = await self._structurizer.structurize(**structurize_kwargs)
+                structurize_result = (
+                    raw_structurize_result
+                    if isinstance(raw_structurize_result, StructurizeResult)
+                    else StructurizeResult(raw_structurize_result)
+                )
+                topics = structurize_result.topics
+                slide_placements = structurize_result.slide_placements
+                representation = structurize_result.representation
+                await self._persist_usage(task, acc, lease=lease)
+
+                if video_frames:
+                    # G: привязка кадров к секциям по таймкодам + монотонизация
+                    bind_frames_to_sections(video_frames, topics)
+                    # Маркеры <!-- slide:N --> внутри content секций — позиция
+                    # кадра между абзацами (взвешенная пропорция по timestamp)
+                    place_slides_in_sections(video_frames, topics)
+                    placement_by_slide: dict[int, SlidePlacement] = {}
+                    for global_section_id, section in enumerate(
+                        section for topic in topics for section in topic.sections
+                    ):
+                        for slide_num in section.slide_indices:
+                            placement_by_slide[slide_num] = SlidePlacement(
+                                slide_num,
+                                "inline",
+                                global_section_id,
+                                anchor_confidence="fallback",
+                                fallback_reason="video_timestamp",
+                            )
+                    slide_placements = tuple(
+                        placement_by_slide.get(
+                            asset.slide_num,
+                            SlidePlacement(
+                                asset.slide_num,
+                                "appendix",
+                                None,
+                                anchor_confidence="none",
+                                fallback_reason="video_unassigned",
+                            ),
+                        )
+                        for asset in slide_items
+                    )
+
+                # Долговечно сохраняем полную структуру (с маркерами слайдов) ДО нарезки и экспорта.
+                if (
+                    checkpoints is not None
+                    and srt_sha256_for_final is not None
+                    and slides_signature is not None
+                ):
+                    saved_plan_id = (
+                        checkpoints.state.topics_plan.plan_id
+                        if checkpoints.state.topics_plan is not None
+                        else None
+                    )
+                    final_save_fp = compute_final_structure_fingerprint(
+                        srt_sha256=srt_sha256_for_final,
+                        media_kind=media_kind,
+                        slides_origin=slides_origin,
+                        slides_signature=slides_signature,
+                        structurize_config=structurize_config,
+                        plan_id=saved_plan_id,
+                    )
+                    alignment_diag_payload: dict[str, object] | None = None
+                    if alignment_diagnostic.is_file():
+                        with contextlib.suppress(OSError, json.JSONDecodeError):
+                            loaded_diag = json.loads(
+                                await asyncio.to_thread(
+                                    alignment_diagnostic.read_text, encoding="utf-8"
+                                )
+                            )
+                            if isinstance(loaded_diag, dict):
+                                alignment_diag_payload = loaded_diag
+                    await checkpoints.save_final_structure(
+                        plan_id=saved_plan_id,
+                        fingerprint=final_save_fp,
+                        srt_sha256=srt_sha256_for_final,
+                        media_kind=media_kind,
+                        slides_origin=slides_origin,
+                        topics=topics,
+                        slide_placements=slide_placements,
+                        representation=representation,
+                        alignment_diagnostic=alignment_diag_payload,
+                        stage=PipelineStage.STRUCTURIZE,
+                        stage_progress_pct=100,
+                    )
 
             sections = [s for t in topics for s in t.sections]
             cutter = cutter_factory(
@@ -764,7 +926,6 @@ class PipelineService:
                 progress=plan.stage_start(PipelineStage.EXPORT),
                 lease=lease,
             )
-            media_kind = "video" if is_video else "audio"
             export_kwargs = {
                 "topics": topics,
                 "media_fragments": fragments,
@@ -780,7 +941,6 @@ class PipelineService:
             export_result = await self._exporter.export(**export_kwargs)
             output_root = export_result.output_root
 
-            alignment_diagnostic = work_dir / "structurize" / "document-slide-alignment.json"
             if alignment_diagnostic.is_file():
                 try:
                     shutil.copy2(alignment_diagnostic, output_root / alignment_diagnostic.name)
@@ -796,8 +956,8 @@ class PipelineService:
             # Кладём в output_root, чтобы он попал и в пофайловую заливку, и в
             # автономный локальный zip.
             structure_metadata = (
-                {"transcript_representation": structurize_result.representation.to_dict()}
-                if structurize_result.representation is not None
+                {"transcript_representation": representation.to_dict()}
+                if representation is not None
                 else None
             )
             structure = build_structure(
