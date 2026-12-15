@@ -1277,15 +1277,24 @@ class GeminiStructurizer(Structurizer):
         v2_catalog: dict[int, SlideCatalogEntry] = {}
         if slide_assets and self._document_alignment_mode in {"shadow", "v2"}:
             try:
-                alignment = await self._document_alignment.align(
-                    assets=slide_assets,
-                    section_layout=topics_sections,
-                    srt_content=srt_content,
-                    on_usage=on_usage,
-                    checkpoints=checkpoints,
-                    plan_id=plan_id,
-                    slide_windows=context.slide_windows,
+                align_kwargs: dict[str, Any] = {
+                    "assets": slide_assets,
+                    "section_layout": topics_sections,
+                    "srt_content": srt_content,
+                    "on_usage": on_usage,
+                }
+                align_params = inspect.signature(self._document_alignment.align).parameters
+                accepts_var_kw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in align_params.values()
                 )
+                for key, value in (
+                    ("checkpoints", checkpoints),
+                    ("plan_id", plan_id),
+                    ("slide_windows", context.slide_windows),
+                ):
+                    if accepts_var_kw or key in align_params:
+                        align_kwargs[key] = value
+                alignment = await self._document_alignment.align(**align_kwargs)
                 v2_assignments = alignment.assignments
                 v2_catalog = alignment.catalog
             except TaskOwnershipLost:
