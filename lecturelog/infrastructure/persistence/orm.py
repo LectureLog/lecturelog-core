@@ -65,6 +65,47 @@ class YoutubeCookieRow(Base):
     __table_args__ = (CheckConstraint("id = 1", name="ck_youtube_cookies_singleton"),)
 
 
+class QuotaPacingStateRow(Base):
+    """Общее состояние темпа и блокировок для области квоты (project_group, model_group)."""
+
+    __tablename__ = "quota_pacing_state"
+
+    scope_key: Mapped[str] = mapped_column(String(256), primary_key=True)
+    project_group: Mapped[str] = mapped_column(String(128))
+    model_group: Mapped[str] = mapped_column(String(128))
+    next_allowed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    blocked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    blocked_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_quota_pacing_state_project_model", "project_group", "model_group"),)
+
+
+class QuotaPermitRow(Base):
+    """Временное разрешение на отправку HTTP-запроса и запись в скользящем окне RPM."""
+
+    __tablename__ = "quota_permits"
+
+    permit_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope_key: Mapped[str] = mapped_column(String(256))
+    project_group: Mapped[str] = mapped_column(String(128))
+    model_group: Mapped[str] = mapped_column(String(128))
+    model: Mapped[str] = mapped_column(String(128))
+    holder_id: Mapped[str] = mapped_column(String(128))
+    task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    stage: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    __table_args__ = (
+        Index("ix_quota_permits_scope_acquired_at", "scope_key", "acquired_at"),
+        Index("ix_quota_permits_active", "released_at", "expires_at"),
+        Index("ix_quota_permits_scope_active", "scope_key", "released_at", "expires_at"),
+    )
+
+
 def task_to_row(task: Task) -> TaskRow:
     return TaskRow(
         task_id=task.task_id,

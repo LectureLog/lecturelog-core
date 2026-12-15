@@ -23,6 +23,8 @@ from lecturelog.infrastructure.export.obsidian_exporter import ObsidianExporter
 from lecturelog.infrastructure.frames.provider import VideoFrameProvider
 from lecturelog.infrastructure.llm.llm_client import LlmClient
 from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
+from lecturelog.infrastructure.llm.quota_pacer import GlobalQuotaPacer
+from lecturelog.infrastructure.llm.quota_store import PostgresQuotaStore
 from lecturelog.infrastructure.llm.telemetry import (
     RouterTelemetryRegistry,
     build_openrouter_http_client,
@@ -74,6 +76,15 @@ async def lifespan(app: FastAPI):
         max_retries=0,
     )
     cooldown = ModelCooldown()
+    quota_store = PostgresQuotaStore(session_factory=session_factory)
+    llm_pacer = GlobalQuotaPacer(
+        store=quota_store,
+        policy=cfg.llm.pacing_policy,
+        cooldown=cooldown,
+        telemetry=llm_telemetry,
+        permit_ttl_s=cfg.llm.quota_permit_ttl_s,
+        heartbeat_interval_s=cfg.llm.quota_permit_heartbeat_s,
+    )
     llm = LlmClient(
         openai_client,
         cooldown,
@@ -83,6 +94,7 @@ async def lifespan(app: FastAPI):
         operation_deadline_s=cfg.llm.operation_deadline_s,
         request_timeout_s=cfg.llm.request_timeout_s,
         telemetry=llm_telemetry,
+        pacer=llm_pacer,
     )
 
     # Локальный эфемерный scratch для внутренних стадий пайплайна (не S3).
@@ -217,6 +229,7 @@ async def lifespan(app: FastAPI):
     app.state.presign_expiry = cfg.s3.presign_expiry
     app.state.work_dir = work_dir
     app.state.llm = llm
+    app.state.llm_pacer = llm_pacer
     app.state.llm_telemetry = llm_telemetry
     app.state.prompts_dir = Path("prompts")
     try:
@@ -226,6 +239,7 @@ async def lifespan(app: FastAPI):
             sweeper_task.cancel()
             await asyncio.gather(sweeper_task, return_exceptions=True)
         await worker.stop()
+        await llm_pacer.aclose()
         # Закрываем HTTP-клиент OpenRouter, чтобы не оставлять открытые сокеты.
         await openai_client.close()
         await engine.dispose()

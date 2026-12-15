@@ -1,0 +1,278 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from lecturelog.config.quota_policy import QuotaGroupLimit, QuotaPacingPolicy, QuotaScope
+from lecturelog.infrastructure.llm.quota_store import InMemoryQuotaStore, PostgresQuotaStore
+from lecturelog.infrastructure.persistence.orm import Base
+
+
+class _MutableClock:
+    def __init__(self, start: datetime | None = None) -> None:
+        self.now = start or datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+async def store_and_clock(request, tmp_path: Path):
+    clock = _MutableClock()
+    if request.param == "memory":
+        yield InMemoryQuotaStore(clock=clock), clock
+        return
+    db_path = tmp_path / "quota_store.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        yield PostgresQuotaStore(session_factory=session_factory, clock=clock), clock
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_concurrency_limits_global_scarce_and_unconfigured(store_and_clock):
+    store, _clock = store_and_clock
+    flash = QuotaScope("proj", "gemini-3.6-flash")
+    scarce = QuotaScope("proj", "gemini-3.8-flash")
+    unconf = QuotaScope("proj", "gemini-3.5-flash-lite")
+
+    policy = QuotaPacingPolicy(
+        default_project_group="proj",
+        global_max_inflight=2,
+        scarce_max_inflight=1,
+        unconfigured_max_inflight=1,
+        limits={
+            flash: QuotaGroupLimit(rpm=120.0),
+            scarce: QuotaGroupLimit(rpm=120.0, scarce=True),
+        },
+    )
+
+    # Дефицитная модель допускает максимум 1 одновременный запрос.
+    d1 = await store.try_acquire(
+        scope=scarce,
+        model="google/gemini-3.8-flash",
+        holder_id="w1",
+        policy=policy,
+        permit_ttl_s=30.0,
+    )
+    assert d1.granted and d1.permit is not None
+    assert d1.global_inflight == 1 and d1.scope_inflight == 1
+
+    d2 = await store.try_acquire(
+        scope=scarce,
+        model="google/gemini-3.8-flash",
+        holder_id="w2",
+        policy=policy,
+        permit_ttl_s=30.0,
+    )
+    assert not d2.granted
+    assert d2.reason == "scope_inflight"
+
+    # Независимая модель flash может занять второй глобальный слот.
+    d3 = await store.try_acquire(
+        scope=flash,
+        model="google/gemini-3.6-flash",
+        holder_id="w2",
+        policy=policy,
+        permit_ttl_s=30.0,
+    )
+    assert d3.granted and d3.permit is not None
+    assert d3.global_inflight == 2
+
+    # Третий запрос упирается в global_max_inflight=2 даже для другой области.
+    d4 = await store.try_acquire(
+        scope=unconf,
+        model="google/gemini-3.5-flash-lite",
+        holder_id="w3",
+        policy=policy,
+        permit_ttl_s=30.0,
+    )
+    assert not d4.granted
+    assert d4.reason == "global_inflight"
+
+    # Освобождаем оба слота и проверяем, что ненастроенная область ограничена 1 inflight.
+    assert await store.release_permit(d1.permit.permit_id, holder_id="w1", outcome="ok")
+    assert await store.release_permit(d3.permit.permit_id, holder_id="w2", outcome="ok")
+    assert not await store.release_permit(d3.permit.permit_id, holder_id="w2", outcome="ok")
+
+    u1 = await store.try_acquire(
+        scope=unconf,
+        model="google/gemini-3.5-flash-lite",
+        holder_id="w3",
+        policy=policy,
+        permit_ttl_s=30.0,
+    )
+    assert u1.granted and u1.permit is not None
+    u2 = await store.try_acquire(
+        scope=unconf,
+        model="google/gemini-3.5-flash-lite",
+        holder_id="w4",
+        policy=policy,
+        permit_ttl_s=30.0,
+    )
+    assert not u2.granted
+    assert u2.reason == "scope_inflight"
+
+
+@pytest.mark.asyncio
+async def test_uniform_pacing_no_burst_after_idle_and_rolling_rpm_window(store_and_clock):
+    store, clock = store_and_clock
+    scope = QuotaScope("default", "gemini-3.6-flash")
+    # 10 RPM * 0.8 = 8.0 effective RPM -> шаг 7.5 с, окно 60 с допускает <= 8 запросов.
+    policy = QuotaPacingPolicy(
+        rpm_utilization=0.8,
+        global_max_inflight=2,
+        limits={scope: QuotaGroupLimit(rpm=10.0)},
+    )
+
+    first = await store.try_acquire(
+        scope=scope, model="google/gemini-3.6-flash", holder_id="w1", policy=policy, permit_ttl_s=30
+    )
+    assert first.granted and first.permit is not None
+    await store.release_permit(first.permit.permit_id, holder_id="w1")
+
+    # Сразу второй запрос запрещён по равномерному шагу 7.5 с.
+    too_early = await store.try_acquire(
+        scope=scope, model="google/gemini-3.6-flash", holder_id="w1", policy=policy, permit_ttl_s=30
+    )
+    assert not too_early.granted
+    assert too_early.reason == "pacing"
+    assert too_early.wait_seconds == pytest.approx(7.5)
+
+    # Долгий простой (5 минут): после простоя стартует 1 запрос, и сразу следующий
+    # снова ждёт полные 7.5 с (всплеск не накапливается).
+    clock.advance(300.0)
+    after_idle = await store.try_acquire(
+        scope=scope, model="google/gemini-3.6-flash", holder_id="w1", policy=policy, permit_ttl_s=30
+    )
+    assert after_idle.granted and after_idle.permit is not None
+    await store.release_permit(after_idle.permit.permit_id, holder_id="w1")
+
+    burst_check = await store.try_acquire(
+        scope=scope, model="google/gemini-3.6-flash", holder_id="w1", policy=policy, permit_ttl_s=30
+    )
+    assert not burst_check.granted
+    assert burst_check.reason == "pacing"
+    assert burst_check.wait_seconds == pytest.approx(7.5)
+
+    # Проверяем 60-секундное скользящее окно отдельно от шага (3 RPM * 0.8 = 2.4 -> window_max=2,
+    # spacing=25s; на t=0 и t=25 — 2 запроса, на t=50 spacing прошёл, но окно 60 с полно до t=60).
+    scope_win = QuotaScope("default", "gemini-3.8-flash")
+    policy_win = QuotaPacingPolicy(
+        rpm_utilization=0.8,
+        global_max_inflight=2,
+        limits={scope_win: QuotaGroupLimit(rpm=3.0)},
+    )
+    p1 = await store.try_acquire(
+        scope=scope_win,
+        model="google/gemini-3.8-flash",
+        holder_id="w1",
+        policy=policy_win,
+        permit_ttl_s=10,
+    )
+    assert p1.granted and p1.permit is not None
+    await store.release_permit(p1.permit.permit_id, holder_id="w1")
+
+    clock.advance(25.0)
+    p2 = await store.try_acquire(
+        scope=scope_win,
+        model="google/gemini-3.8-flash",
+        holder_id="w1",
+        policy=policy_win,
+        permit_ttl_s=10,
+    )
+    assert p2.granted and p2.permit is not None
+    await store.release_permit(p2.permit.permit_id, holder_id="w1")
+
+    clock.advance(25.0)  # t = 50: pacing (25s) пройден, но в окне 60 с уже 2 запроса
+    p3 = await store.try_acquire(
+        scope=scope_win,
+        model="google/gemini-3.8-flash",
+        holder_id="w1",
+        policy=policy_win,
+        permit_ttl_s=10,
+    )
+    assert not p3.granted
+    assert p3.reason == "rpm_window"
+    assert p3.wait_seconds == pytest.approx(10.0)
+
+    clock.advance(10.0)  # t = 60: первый запрос вышел из 60-секундного окна
+    p4 = await store.try_acquire(
+        scope=scope_win,
+        model="google/gemini-3.8-flash",
+        holder_id="w1",
+        policy=policy_win,
+        permit_ttl_s=10,
+    )
+    assert p4.granted and p4.permit is not None
+
+
+@pytest.mark.asyncio
+async def test_permit_ttl_expiry_renewal_and_monotonic_blocks(store_and_clock):
+    store, clock = store_and_clock
+    scope = QuotaScope("default", "gemini-3.8-flash")
+    policy = QuotaPacingPolicy(
+        global_max_inflight=2,
+        scarce_max_inflight=1,
+        limits={scope: QuotaGroupLimit(rpm=60.0, scarce=True)},
+    )
+
+    d1 = await store.try_acquire(
+        scope=scope, model="google/gemini-3.8-flash", holder_id="w1", policy=policy, permit_ttl_s=10
+    )
+    assert d1.granted and d1.permit is not None
+
+    # Через 6 с продлеваем разрешение ещё на 10 с (до t=16).
+    clock.advance(6.0)
+    assert await store.renew_permit(d1.permit.permit_id, holder_id="w1", ttl_s=10.0)
+    assert not await store.renew_permit(d1.permit.permit_id, holder_id="other", ttl_s=10.0)
+
+    # На t=12 (после исходных 10 с) разрешение всё ещё активно благодаря renew.
+    clock.advance(6.0)
+    d2 = await store.try_acquire(
+        scope=scope, model="google/gemini-3.8-flash", holder_id="w2", policy=policy, permit_ttl_s=10
+    )
+    assert not d2.granted
+    assert d2.reason == "scope_inflight"
+
+    # После t=16 разрешение истекает без release (имитация падения работника).
+    clock.advance(5.0)
+    snap = await store.active_counts()
+    assert snap.global_inflight == 0
+    assert not await store.renew_permit(d1.permit.permit_id, holder_id="w1", ttl_s=10.0)
+
+    d3 = await store.try_acquire(
+        scope=scope, model="google/gemini-3.8-flash", holder_id="w2", policy=policy, permit_ttl_s=10
+    )
+    assert d3.granted and d3.permit is not None
+    await store.release_permit(d3.permit.permit_id, holder_id="w2")
+
+    # Монотонность блокировки: более короткий поздний блок не сокращает длинный RPD.
+    long_until = clock.now + timedelta(seconds=3600)
+    short_until = clock.now + timedelta(seconds=60)
+    eff1 = await store.record_block(scope=scope, blocked_until=long_until, kind="rpd")
+    eff2 = await store.record_block(scope=scope, blocked_until=short_until, kind="rpm")
+    assert eff1 == long_until
+    assert eff2 == long_until
+
+    blk = await store.get_block(scope)
+    assert blk is not None
+    assert blk.blocked_kind == "rpd"
+    assert blk.blocked_until == long_until
+
+    d_blocked = await store.try_acquire(
+        scope=scope, model="google/gemini-3.8-flash", holder_id="w2", policy=policy, permit_ttl_s=10
+    )
+    assert not d_blocked.granted
+    assert d_blocked.reason == "blocked"
+    assert d_blocked.blocked_kind == "rpd"

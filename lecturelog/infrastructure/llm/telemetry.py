@@ -40,6 +40,8 @@ EventType = Literal[
     "result_rejected",
     "attempt_indeterminate",
     "quota_cooldown",
+    "quota_pacing",
+    "quota_limit_unconfigured",
     "operation_skipped",
     "operation_finished",
 ]
@@ -97,6 +99,10 @@ class RouterAttemptEvent:
     quota_kind: str | None = None
     retry_after_s: float | None = None
     next_available_at: float | None = None
+    quota_scope: str | None = None
+    wait_ms: float | None = None
+    queue_depth: int | None = None
+    active_inflight: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +132,10 @@ class RouterAttemptEvent:
             "quota_kind": self.quota_kind,
             "retry_after_s": self.retry_after_s,
             "next_available_at": self.next_available_at,
+            "quota_scope": self.quota_scope,
+            "wait_ms": self.wait_ms,
+            "queue_depth": self.queue_depth,
+            "active_inflight": self.active_inflight,
         }
 
 
@@ -146,6 +156,10 @@ class StageAttemptSummary:
     transcript_representations: tuple[str, ...] = ()
     representation_fingerprints: tuple[str, ...] = ()
     models_and_efforts: tuple[tuple[str, str | None], ...] = ()
+    pacing_wait_ms: float = 0.0
+    max_queue_depth: int = 0
+    max_active_inflight: int = 0
+    unconfigured_quota_scopes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -165,6 +179,10 @@ class TaskAttemptSummary:
     transcript_representations: tuple[str, ...] = ()
     representation_fingerprints: tuple[str, ...] = ()
     models_and_efforts: tuple[tuple[str, str | None], ...] = ()
+    pacing_wait_ms: float = 0.0
+    max_queue_depth: int = 0
+    max_active_inflight: int = 0
+    unconfigured_quota_scopes: tuple[str, ...] = ()
     by_stage: dict[str, StageAttemptSummary] = field(default_factory=dict)
 
 
@@ -207,6 +225,11 @@ class RouterTelemetryRegistry:
         self._skipped_operations: Counter[tuple[str, str]] = Counter()
         self._prompt_tokens: Counter[tuple[str, str]] = Counter()
         self._output_tokens: Counter[tuple[str, str]] = Counter()
+        self._pacing_acquires: Counter[tuple[str, str, str]] = Counter()
+        self._pacing_wait_ms_sum: dict[tuple[str, str, str], float] = {}
+        self._pacing_queue_depth_max: dict[str, int] = {}
+        self._pacing_active_inflight_max: dict[str, int] = {}
+        self._unconfigured_scopes: Counter[str] = Counter()
 
     def record(self, event: RouterAttemptEvent) -> None:
         bucket = self._events_by_task.get(event.task_id)
@@ -236,6 +259,25 @@ class RouterTelemetryRegistry:
             self._indeterminate_attempts[(event.stage, model, event.outcome)] += 1
         elif event.event_type == "operation_skipped":
             self._skipped_operations[(event.stage, event.outcome)] += 1
+        elif event.event_type == "quota_pacing":
+            scope = event.quota_scope or "unknown"
+            key = (event.stage, scope, event.outcome)
+            self._pacing_acquires[key] += 1
+            self._pacing_wait_ms_sum[key] = round(
+                self._pacing_wait_ms_sum.get(key, 0.0) + float(event.wait_ms or 0.0),
+                3,
+            )
+            if event.queue_depth is not None:
+                self._pacing_queue_depth_max[scope] = max(
+                    self._pacing_queue_depth_max.get(scope, 0), int(event.queue_depth)
+                )
+            if event.active_inflight is not None:
+                self._pacing_active_inflight_max[scope] = max(
+                    self._pacing_active_inflight_max.get(scope, 0), int(event.active_inflight)
+                )
+        elif event.event_type == "quota_limit_unconfigured":
+            scope = event.quota_scope or "unknown"
+            self._unconfigured_scopes[scope] += 1
 
     def events_for(self, task_id: str) -> tuple[RouterAttemptEvent, ...]:
         return tuple(self._events_by_task.get(task_id, ()))
@@ -266,6 +308,10 @@ class RouterTelemetryRegistry:
                     "transcript_representations": set(),
                     "representation_fingerprints": set(),
                     "models_and_efforts": set(),
+                    "pacing_wait_ms": 0.0,
+                    "max_queue_depth": 0,
+                    "max_active_inflight": 0,
+                    "unconfigured_quota_scopes": set(),
                 },
             )
 
@@ -296,6 +342,16 @@ class RouterTelemetryRegistry:
             elif ev.event_type == "operation_skipped":
                 st["skipped_operations"] += 1
                 st["skipped_reasons"].append((ev.work_unit, ev.outcome))
+            elif ev.event_type == "quota_pacing":
+                st["pacing_wait_ms"] = round(st["pacing_wait_ms"] + float(ev.wait_ms or 0.0), 3)
+                if ev.queue_depth is not None:
+                    st["max_queue_depth"] = max(st["max_queue_depth"], int(ev.queue_depth))
+                if ev.active_inflight is not None:
+                    st["max_active_inflight"] = max(
+                        st["max_active_inflight"], int(ev.active_inflight)
+                    )
+            elif ev.event_type == "quota_limit_unconfigured" and ev.quota_scope:
+                st["unconfigured_quota_scopes"].add(ev.quota_scope)
 
         by_stage = {
             name: StageAttemptSummary(
@@ -316,6 +372,10 @@ class RouterTelemetryRegistry:
                 models_and_efforts=tuple(
                     sorted(vals["models_and_efforts"], key=lambda item: (item[0], item[1] or ""))
                 ),
+                pacing_wait_ms=vals["pacing_wait_ms"],
+                max_queue_depth=vals["max_queue_depth"],
+                max_active_inflight=vals["max_active_inflight"],
+                unconfigured_quota_scopes=tuple(sorted(vals["unconfigured_quota_scopes"])),
             )
             for name, vals in stage_acc.items()
         }
@@ -325,6 +385,7 @@ class RouterTelemetryRegistry:
             {pair for s in by_stage.values() for pair in s.models_and_efforts},
             key=lambda item: (item[0], item[1] or ""),
         )
+        all_unconf = sorted({sc for s in by_stage.values() for sc in s.unconfigured_quota_scopes})
         return TaskAttemptSummary(
             task_id=task_id,
             logical_operations=sum(s.logical_operations for s in by_stage.values()),
@@ -341,6 +402,10 @@ class RouterTelemetryRegistry:
             transcript_representations=tuple(all_reps),
             representation_fingerprints=tuple(all_fps),
             models_and_efforts=tuple(all_me),
+            pacing_wait_ms=round(sum(s.pacing_wait_ms for s in by_stage.values()), 3),
+            max_queue_depth=max((s.max_queue_depth for s in by_stage.values()), default=0),
+            max_active_inflight=max((s.max_active_inflight for s in by_stage.values()), default=0),
+            unconfigured_quota_scopes=tuple(all_unconf),
             by_stage=by_stage,
         )
 
@@ -420,6 +485,46 @@ class RouterTelemetryRegistry:
                 {
                     "metric": "router_output_tokens_total",
                     "labels": {"stage": stage, "model": model},
+                    "value": value,
+                }
+            )
+        for (stage, scope, outcome), value in sorted(self._pacing_acquires.items()):
+            series.append(
+                {
+                    "metric": "quota_pacing_acquires_total",
+                    "labels": {"stage": stage, "scope": scope, "outcome": outcome},
+                    "value": value,
+                }
+            )
+        for (stage, scope, outcome), value in sorted(self._pacing_wait_ms_sum.items()):
+            series.append(
+                {
+                    "metric": "quota_pacing_wait_ms_total",
+                    "labels": {"stage": stage, "scope": scope, "outcome": outcome},
+                    "value": value,
+                }
+            )
+        for scope, value in sorted(self._pacing_queue_depth_max.items()):
+            series.append(
+                {
+                    "metric": "quota_pacing_queue_depth_max",
+                    "labels": {"scope": scope},
+                    "value": value,
+                }
+            )
+        for scope, value in sorted(self._pacing_active_inflight_max.items()):
+            series.append(
+                {
+                    "metric": "quota_pacing_active_inflight_max",
+                    "labels": {"scope": scope},
+                    "value": value,
+                }
+            )
+        for scope, value in sorted(self._unconfigured_scopes.items()):
+            series.append(
+                {
+                    "metric": "quota_limit_unconfigured_total",
+                    "labels": {"scope": scope},
                     "value": value,
                 }
             )
@@ -785,6 +890,67 @@ class ActiveOperation:
                 quota_kind=_safe_token(quota_kind),
                 retry_after_s=round(max(0.0, float(retry_after_s)), 3),
                 next_available_at=next_available_at,
+            ),
+            fallback_sink=fallback_sink,
+        )
+
+    def record_quota_pacing(
+        self,
+        *,
+        model: str | None,
+        quota_scope: str,
+        wait_ms: float,
+        queue_depth: int,
+        active_inflight: int,
+        outcome: str = "granted",
+        fallback_sink: RouterTelemetrySink | None = None,
+    ) -> None:
+        resolved_model = (
+            _safe_token(model or self.current_model) if (model or self.current_model) else None
+        )
+        self.emit(
+            RouterAttemptEvent(
+                event_type="quota_pacing",
+                operation_id=self.operation_id,
+                task_id=self.task_id,
+                stage=self.stage,
+                work_unit=self.work_unit,
+                timestamp=self._wall_clock(),
+                model=resolved_model,
+                attempt=self.attempt,
+                http_attempt=self.http_attempt,
+                outcome=_safe_token(outcome),
+                quota_scope=_safe_token(quota_scope),
+                wait_ms=round(max(0.0, float(wait_ms)), 3),
+                queue_depth=max(0, int(queue_depth)),
+                active_inflight=max(0, int(active_inflight)),
+            ),
+            fallback_sink=fallback_sink,
+        )
+
+    def record_unconfigured_quota_scope(
+        self,
+        *,
+        model: str | None,
+        quota_scope: str,
+        fallback_sink: RouterTelemetrySink | None = None,
+    ) -> None:
+        resolved_model = (
+            _safe_token(model or self.current_model) if (model or self.current_model) else None
+        )
+        self.emit(
+            RouterAttemptEvent(
+                event_type="quota_limit_unconfigured",
+                operation_id=self.operation_id,
+                task_id=self.task_id,
+                stage=self.stage,
+                work_unit=self.work_unit,
+                timestamp=self._wall_clock(),
+                model=resolved_model,
+                attempt=self.attempt,
+                http_attempt=self.http_attempt,
+                outcome="unconfigured",
+                quota_scope=_safe_token(quota_scope),
             ),
             fallback_sink=fallback_sink,
         )

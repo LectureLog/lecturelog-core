@@ -26,6 +26,11 @@ import openai
 from lecturelog.config.model_policy import BYOK_PROVIDER, sanitize_stage_models
 from lecturelog.domain.exceptions import LlmCallError
 from lecturelog.infrastructure.llm.model_cooldown import CooldownBlock, ModelCooldown
+from lecturelog.infrastructure.llm.quota_pacer import (
+    AcquiredPermit,
+    GlobalQuotaPacer,
+    QuotaAcquireBlocked,
+)
 from lecturelog.infrastructure.llm.rate_limit import parse_rate_limit_error
 from lecturelog.infrastructure.llm.telemetry import (
     ActiveOperation,
@@ -229,6 +234,9 @@ class LlmClient:
         sleep: Callable[[float], Awaitable[None]] | None = None,
         jitter: Callable[[], float] | None = None,
         telemetry: RouterTelemetrySink | None = None,
+        pacer: GlobalQuotaPacer | None = None,
+        quota_key_id: str | None = None,
+        quota_project_group: str | None = None,
     ) -> None:
         self._client = async_openai_client
         self._cooldown = cooldown
@@ -245,6 +253,13 @@ class LlmClient:
         self._sleep = sleep
         self._jitter = jitter or random.random
         self._telemetry = telemetry
+        self._pacer = pacer
+        self._quota_key_id = quota_key_id
+        self._quota_project_group = quota_project_group
+
+    @property
+    def pacer(self) -> GlobalQuotaPacer | None:
+        return self._pacer
 
     async def _wait(self, delay: float) -> None:
         sleep_fn = self._sleep or asyncio.sleep
@@ -372,10 +387,11 @@ class LlmClient:
             failed_model: str,
             err: Exception,
             attempt_num: int,
-        ) -> tuple[bool, bool]:
+        ) -> tuple[bool, bool, float | None]:
             """Единая обработка HTTP 503 и overload payload внутри HTTP 200.
 
-            Возвращает (should_continue, expired_deadline).
+            Возвращает (should_continue, expired_deadline, wait_before_retry_s).
+            Ожидание выполняется снаружи, уже после освобождения permit в pacer.
             """
             nonlocal preferred_model, overload_retries
             overload_retries += 1
@@ -383,6 +399,16 @@ class LlmClient:
             if circuit_opened:
                 preferred_model = None
                 op.set_next_route_change_reason("upstream_5xx")
+                if self._pacer is not None:
+                    cd_block = await self._cooldown.next_available([failed_model])
+                    if cd_block is not None:
+                        await self._pacer.record_block(
+                            model=failed_model,
+                            blocked_until=cd_block.blocked_until,
+                            kind="upstream_5xx",
+                            key_id=self._quota_key_id,
+                            project_group=self._quota_project_group,
+                        )
             else:
                 # Одиночный 503: повторяем на той же модели с backoff+jitter,
                 # не переключая остальные разделы на резерв.
@@ -390,10 +416,10 @@ class LlmClient:
                 op.set_next_route_change_reason("overload_retry_same_model")
 
             if op.remaining_attempts is not None and op.remaining_attempts <= 0:
-                return False, False
+                return False, False, None
             remaining_after = op.remaining_seconds(self._clock())
             if remaining_after is not None and remaining_after <= 0:
-                return False, True
+                return False, True, None
 
             if circuit_opened:
                 wait = await self._cooldown.seconds_until_free(safe_models)
@@ -403,7 +429,7 @@ class LlmClient:
                 wait = self._compute_overload_backoff(overload_retries)
 
             if remaining_after is not None and wait >= remaining_after:
-                return False, True
+                return False, True, None
             logger.warning(
                 "Апстрим перегружен (%s), попытка %d/%d, ждём %.2f с: %s",
                 failed_model,
@@ -412,8 +438,7 @@ class LlmClient:
                 wait,
                 err,
             )
-            await self._wait(wait)
-            return True, False
+            return True, False, wait
 
         while True:
             if op.remaining_attempts is not None and op.remaining_attempts <= 0:
@@ -425,7 +450,72 @@ class LlmClient:
                     last_reason = "истёк срок операции"
                 break
 
-            if type(self._cooldown).acquire is not ModelCooldown.acquire:
+            acquired_permit: AcquiredPermit | None = None
+            permit_outcome = "released"
+            pending_backoff_wait: float | None = None
+            should_retry = False
+            should_break = False
+
+            if self._pacer is not None:
+                try:
+                    pacer_res = await self._pacer.acquire(
+                        safe_models,
+                        exclude=local_excluded or None,
+                        preferred=preferred_model,
+                        wait_timeout_s=remaining_s,
+                        task_id=op.task_id,
+                        stage=op.stage,
+                        key_id=self._quota_key_id,
+                        project_group=self._quota_project_group,
+                        operation=op,
+                    )
+                except TimeoutError:
+                    deadline_expired = True
+                    if last_error is None:
+                        last_reason = "истёк срок операции"
+                    break
+                if isinstance(pacer_res, QuotaAcquireBlocked):
+                    block = pacer_res.block
+                    blocked_info = block
+                    if pacer_res.unknown_probes_exhausted:
+                        op.record_quota_cooldown(
+                            model=block.model,
+                            quota_kind=block.kind,
+                            retry_after_s=block.remaining_seconds,
+                            next_available_at=block.blocked_until,
+                            outcome="unknown_probes_exhausted",
+                            fallback_sink=self._telemetry,
+                        )
+                        logger.warning(
+                            "Исчерпаны пробы 429 unknown для всех моделей (%s); "
+                            "следующая попытка не ранее %s (через %.1f с)",
+                            ", ".join(safe_models),
+                            _format_utc_iso(block.blocked_until),
+                            block.remaining_seconds,
+                        )
+                        break
+                    op.record_quota_cooldown(
+                        model=block.model,
+                        quota_kind=block.kind,
+                        retry_after_s=block.remaining_seconds,
+                        next_available_at=block.blocked_until,
+                        outcome="all_models_blocked",
+                        fallback_sink=self._telemetry,
+                    )
+                    deadline_expired = True
+                    logger.warning(
+                        "Все модели заблокированы (%s, следующая попытка %s через %.1f с), "
+                        "что превышает остаток срока операции (%.1f с)",
+                        block.kind,
+                        _format_utc_iso(block.blocked_until),
+                        block.remaining_seconds,
+                        remaining_s if remaining_s is not None else 0.0,
+                    )
+                    break
+                acquired_permit = pacer_res
+                model = acquired_permit.model
+                is_probe = acquired_permit.is_probe
+            elif type(self._cooldown).acquire is not ModelCooldown.acquire:
                 candidates = [m for m in safe_models if m not in local_excluded] or safe_models
                 model, is_probe = await self._cooldown.acquire(candidates), False
             elif hasattr(self._cooldown, "try_acquire_with_probe"):
@@ -564,6 +654,7 @@ class LlmClient:
                         timeout=attempt_timeout,
                     )
                 except asyncio.CancelledError:
+                    permit_outcome = "cancelled"
                     elapsed_ms = round((self._clock() - attempt_started) * 1000.0, 3)
                     if not op.transport_recorded_current:
                         op.record_http_attempt(
@@ -583,6 +674,7 @@ class LlmClient:
                         )
                     raise
                 except openai.RateLimitError as error:
+                    permit_outcome = "rate_limited"
                     preferred_model = None
                     if not op.transport_recorded_current:
                         op.record_http_attempt(
@@ -607,6 +699,14 @@ class LlmClient:
                     )
                     probe_settled = True
                     next_at = self._cooldown.now() + effective_ttl
+                    if self._pacer is not None:
+                        await self._pacer.record_block(
+                            model=model,
+                            blocked_until=next_at,
+                            kind=parsed.kind,
+                            key_id=self._quota_key_id,
+                            project_group=self._quota_project_group,
+                        )
                     last_quota_kind = parsed.kind
                     last_retry_after_s = effective_ttl
                     last_next_available_at = next_at
@@ -627,6 +727,7 @@ class LlmClient:
                     )
                     continue
                 except openai.AuthenticationError as error:
+                    permit_outcome = "auth_error"
                     preferred_model = None
                     if not op.transport_recorded_current:
                         op.record_http_attempt(
@@ -653,6 +754,15 @@ class LlmClient:
                         model, _BYOK_AUTH_COOLDOWN_S, kind="byok_auth"
                     )
                     probe_settled = True
+                    byok_until = self._cooldown.now() + effective_ttl
+                    if self._pacer is not None:
+                        await self._pacer.record_block(
+                            model=model,
+                            blocked_until=byok_until,
+                            kind="byok_auth",
+                            key_id=self._quota_key_id,
+                            project_group=self._quota_project_group,
+                        )
                     parsed_auth = parse_rate_limit_error(
                         error,
                         seconds_to_midnight=self._cooldown.seconds_to_midnight(),
@@ -664,11 +774,20 @@ class LlmClient:
                         effective_ttl = await self._cooldown.mark_rate_limited(
                             model, max_rpd_ttl, kind="rpd"
                         )
+                        rpd_until = self._cooldown.now() + effective_ttl
+                        if self._pacer is not None:
+                            await self._pacer.record_block(
+                                model=model,
+                                blocked_until=rpd_until,
+                                kind="rpd",
+                                key_id=self._quota_key_id,
+                                project_group=self._quota_project_group,
+                            )
                         op.record_quota_cooldown(
                             model=model,
                             quota_kind="rpd",
                             retry_after_s=effective_ttl,
-                            next_available_at=self._cooldown.now() + effective_ttl,
+                            next_available_at=rpd_until,
                             outcome="byok_auth_previous_rpd",
                             fallback_sink=self._telemetry,
                         )
@@ -676,6 +795,7 @@ class LlmClient:
                     last_next_available_at = self._cooldown.now() + effective_ttl
                     continue
                 except openai.PermissionDeniedError as error:
+                    permit_outcome = "auth_error"
                     if not op.transport_recorded_current:
                         op.record_http_attempt(
                             model=model,
@@ -688,6 +808,7 @@ class LlmClient:
                 except openai.InternalServerError as error:
                     status_code = getattr(error, "status_code", 503)
                     is_gateway_timeout = status_code == 504
+                    permit_outcome = "gateway_timeout" if is_gateway_timeout else "upstream_error"
                     if not op.transport_recorded_current:
                         op.record_http_attempt(
                             model=model,
@@ -719,19 +840,25 @@ class LlmClient:
                         if remaining_after is not None and wait >= remaining_after:
                             deadline_expired = True
                             break
-                        await self._wait(wait)
-                        continue
-                    should_continue, expired = await _handle_overload(model, error, attempt_no)
-                    probe_settled = True
-                    if expired:
-                        deadline_expired = True
-                    if should_continue:
-                        continue
-                    break
+                        pending_backoff_wait = wait
+                        should_retry = True
+                    else:
+                        should_continue, expired, wait = await _handle_overload(
+                            model, error, attempt_no
+                        )
+                        probe_settled = True
+                        if expired:
+                            deadline_expired = True
+                        if should_continue:
+                            pending_backoff_wait = wait
+                            should_retry = True
+                        else:
+                            should_break = True
                 except (openai.APITimeoutError, openai.APIConnectionError, TimeoutError) as error:
                     preferred_model = None
                     is_timeout = isinstance(error, (openai.APITimeoutError, TimeoutError))
                     outcome_name = "timeout" if is_timeout else "network_error"
+                    permit_outcome = outcome_name
                     elapsed_ms = round((self._clock() - attempt_started) * 1000.0, 3)
                     if not op.transport_recorded_current:
                         op.record_http_attempt(
@@ -775,172 +902,202 @@ class LlmClient:
                         op.max_attempts or attempt_no,
                         error,
                     )
-                    await self._wait(wait)
-                    continue
-                if not op.transport_recorded_current:
-                    op.record_http_attempt(
-                        model=model,
-                        http_status=200,
-                        outcome="ok",
-                        duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
-                        fallback_sink=self._telemetry,
-                    )
-                _assert_byok_usage(resp, model=model)
+                    pending_backoff_wait = wait
+                    should_retry = True
+                if not should_retry and not should_break:
+                    if not op.transport_recorded_current:
+                        op.record_http_attempt(
+                            model=model,
+                            http_status=200,
+                            outcome="ok",
+                            duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                            fallback_sink=self._telemetry,
+                        )
+                    _assert_byok_usage(resp, model=model)
 
-                # Провайдер может отвалиться до начала генерации: тогда OpenRouter
-                # отдаёт 200 с телом из одной ошибки, а `choices` приходит пустым или
-                # отсутствует вовсе. Перегрузка в теле HTTP 200 обрабатывается так же,
-                # как сетевой HTTP 503.
-                choices = getattr(resp, "choices", None)
-                if not choices:
-                    resp_error = getattr(resp, "error", None)
-                    if _is_overload_error_payload(resp_error):
-                        op.reject("upstream_unavailable", fallback_sink=self._telemetry)
-                        last_error = RuntimeError(
-                            f"ответ модели {model} пришёл без choices (error={resp_error})"
-                        )
-                        last_reason = "HTTP 503 (перегрузка апстрима / без choices)"
-                        last_outcome = "upstream_unavailable"
-                        last_indeterminate = False
-                        should_continue, expired = await _handle_overload(
-                            model, last_error, attempt_no
-                        )
-                        probe_settled = True
-                        if expired:
-                            deadline_expired = True
-                        if should_continue:
-                            continue
-                        break
-                    preferred_model = None
-                    op.reject("empty_choices", fallback_sink=self._telemetry)
-                    op.set_next_route_change_reason("empty_choices")
-                    last_error = RuntimeError(
-                        f"ответ модели {model} пришёл без choices (error={resp_error})"
-                    )
-                    last_reason = "ответы апстрима без choices"
-                    last_outcome = "empty_choices"
-                    last_quota_kind = None
-                    last_next_available_at = None
-                    last_retry_after_s = None
-                    last_indeterminate = False
-                    logger.warning("%s; пробуем следующую модель", last_error)
-                    await self._cooldown.mark_rate_limited(
-                        model, _UPSTREAM_ERROR_COOLDOWN_S, kind="empty_choices"
-                    )
-                    probe_settled = True
-                    continue
-
-                choice = choices[0]
-                # Апстрим может оборвать генерацию посреди потока: HTTP-ошибки нет,
-                # приходит 200 с частичным контентом и признаком отказа (RECITATION,
-                # 503 provider_overloaded, ограничение длины max_tokens/length).
-                choice_error = getattr(choice, "error", None)
-                overload_error = (
-                    choice_error if choice_error is not None else getattr(resp, "error", None)
-                )
-                raw_finish = getattr(choice, "finish_reason", None)
-                raw_native_finish = getattr(choice, "native_finish_reason", None)
-                finish_lower = str(raw_finish or "").lower()
-                native_upper = str(raw_native_finish or "").upper()
-                if (
-                    finish_lower in ("error", "recitation")
-                    or native_upper == "RECITATION"
-                    or choice_error
-                ):
-                    is_recitation = finish_lower == "recitation" or native_upper == "RECITATION"
-                    if not is_recitation and _is_overload_error_payload(overload_error):
-                        op.reject("upstream_unavailable", fallback_sink=self._telemetry)
-                        last_error = RuntimeError(
-                            f"ответ модели {model} оборван перегрузкой апстрима "
-                            f"(error={overload_error})"
-                        )
-                        last_reason = "HTTP 503 (перегрузка апстрима)"
-                        last_outcome = "upstream_unavailable"
-                        last_quota_kind = "upstream_5xx"
-                        last_next_available_at = None
-                        last_retry_after_s = None
-                        last_indeterminate = False
-                        should_continue, expired = await _handle_overload(
-                            model, last_error, attempt_no
-                        )
-                        probe_settled = True
-                        if expired:
-                            deadline_expired = True
-                        if should_continue:
-                            continue
-                        break
-                    reject_reason = "recitation" if is_recitation else "truncated_response"
-                    op.reject(reject_reason, fallback_sink=self._telemetry)
-                    op.set_next_route_change_reason(reject_reason)
-                    last_error = RuntimeError(
-                        f"ответ модели {model} оборван апстримом "
-                        f"(native_finish_reason={raw_native_finish}, error={choice_error})"
-                    )
-                    last_reason = "оборванные ответы апстрима"
-                    last_outcome = reject_reason
-                    last_quota_kind = None
-                    last_next_available_at = None
-                    last_retry_after_s = None
-                    last_indeterminate = False
-                    preferred_model = None
-                    if is_recitation:
-                        # RECITATION — проблема конкретного входа, а не маршрута:
-                        # исключаем модель только в текущей операции, не закрывая её для остальных.
-                        local_excluded.add(model)
-                        logger.warning(
-                            "%s; пропускаем модель только для текущего запроса", last_error
-                        )
+                    # Провайдер может отвалиться до начала генерации: тогда OpenRouter
+                    # отдаёт 200 с телом из одной ошибки, а `choices` приходит пустым или
+                    # отсутствует вовсе. Перегрузка в теле HTTP 200 обрабатывается так же,
+                    # как сетевой HTTP 503.
+                    choices = getattr(resp, "choices", None)
+                    if not choices:
+                        resp_error = getattr(resp, "error", None)
+                        if _is_overload_error_payload(resp_error):
+                            permit_outcome = "upstream_unavailable"
+                            op.reject("upstream_unavailable", fallback_sink=self._telemetry)
+                            last_error = RuntimeError(
+                                f"ответ модели {model} пришёл без choices (error={resp_error})"
+                            )
+                            last_reason = "HTTP 503 (перегрузка апстрима / без choices)"
+                            last_outcome = "upstream_unavailable"
+                            last_indeterminate = False
+                            should_continue, expired, wait = await _handle_overload(
+                                model, last_error, attempt_no
+                            )
+                            probe_settled = True
+                            if expired:
+                                deadline_expired = True
+                            if should_continue:
+                                pending_backoff_wait = wait
+                                should_retry = True
+                            else:
+                                should_break = True
+                        else:
+                            permit_outcome = "empty_choices"
+                            preferred_model = None
+                            op.reject("empty_choices", fallback_sink=self._telemetry)
+                            op.set_next_route_change_reason("empty_choices")
+                            last_error = RuntimeError(
+                                f"ответ модели {model} пришёл без choices (error={resp_error})"
+                            )
+                            last_reason = "ответы апстрима без choices"
+                            last_outcome = "empty_choices"
+                            last_quota_kind = None
+                            last_next_available_at = None
+                            last_retry_after_s = None
+                            last_indeterminate = False
+                            logger.warning("%s; пробуем следующую модель", last_error)
+                            await self._cooldown.mark_rate_limited(
+                                model, _UPSTREAM_ERROR_COOLDOWN_S, kind="empty_choices"
+                            )
+                            probe_settled = True
+                            should_retry = True
                     else:
-                        logger.warning("%s; пробуем следующую модель", last_error)
-                        await self._cooldown.mark_rate_limited(
-                            model, _UPSTREAM_ERROR_COOLDOWN_S, kind=reject_reason
+                        choice = choices[0]
+                        # Апстрим может оборвать генерацию посреди потока: HTTP-ошибки нет,
+                        # приходит 200 с частичным контентом и признаком отказа (RECITATION,
+                        # 503 provider_overloaded, ограничение длины max_tokens/length).
+                        choice_error = getattr(choice, "error", None)
+                        overload_error = (
+                            choice_error
+                            if choice_error is not None
+                            else getattr(resp, "error", None)
                         )
-                        probe_settled = True
-                    continue
-
-                if finish_lower == "length" or native_upper in ("MAX_TOKENS", "LENGTH"):
-                    preferred_model = None
-                    op.reject("length_limit", fallback_sink=self._telemetry)
-                    op.set_next_route_change_reason("length_limit")
-                    last_error = RuntimeError(
-                        f"ответ модели {model} обрезан по лимиту длины "
-                        f"(finish_reason={raw_finish}, native_finish_reason={raw_native_finish})"
-                    )
-                    last_reason = "ограничение длины ответа (max_tokens/length)"
-                    last_outcome = "length_limit"
-                    last_quota_kind = None
-                    last_next_available_at = None
-                    last_retry_after_s = None
-                    last_indeterminate = False
-                    local_excluded.add(model)
-                    logger.warning("%s; пробуем следующую модель", last_error)
-                    continue
-
-                message = getattr(choice, "message", None)
-                text = getattr(message, "content", None)
-                if not isinstance(text, str) or not text.strip():
-                    preferred_model = None
-                    op.reject("empty_content", fallback_sink=self._telemetry)
-                    op.set_next_route_change_reason("empty_content")
-                    last_error = RuntimeError(f"Пустой ответ от модели {model}")
-                    last_reason = "пустой ответ модели"
-                    last_outcome = "empty_content"
-                    last_quota_kind = None
-                    last_next_available_at = None
-                    last_retry_after_s = None
-                    last_indeterminate = False
-                    logger.warning("%s; пробуем следующую модель", last_error)
-                    await self._cooldown.mark_rate_limited(
-                        model, _UPSTREAM_ERROR_COOLDOWN_S, kind="empty_content"
-                    )
-                    probe_settled = True
-                    continue
-
-                await self._cooldown.record_success(model)
-                probe_settled = True
+                        raw_finish = getattr(choice, "finish_reason", None)
+                        raw_native_finish = getattr(choice, "native_finish_reason", None)
+                        finish_lower = str(raw_finish or "").lower()
+                        native_upper = str(raw_native_finish or "").upper()
+                        if (
+                            finish_lower in ("error", "recitation")
+                            or native_upper == "RECITATION"
+                            or choice_error
+                        ):
+                            is_recitation = (
+                                finish_lower == "recitation" or native_upper == "RECITATION"
+                            )
+                            if not is_recitation and _is_overload_error_payload(overload_error):
+                                permit_outcome = "upstream_unavailable"
+                                op.reject("upstream_unavailable", fallback_sink=self._telemetry)
+                                last_error = RuntimeError(
+                                    f"ответ модели {model} оборван перегрузкой апстрима "
+                                    f"(error={overload_error})"
+                                )
+                                last_reason = "HTTP 503 (перегрузка апстрима)"
+                                last_outcome = "upstream_unavailable"
+                                last_quota_kind = "upstream_5xx"
+                                last_next_available_at = None
+                                last_retry_after_s = None
+                                last_indeterminate = False
+                                should_continue, expired, wait = await _handle_overload(
+                                    model, last_error, attempt_no
+                                )
+                                probe_settled = True
+                                if expired:
+                                    deadline_expired = True
+                                if should_continue:
+                                    pending_backoff_wait = wait
+                                    should_retry = True
+                                else:
+                                    should_break = True
+                            else:
+                                reject_reason = (
+                                    "recitation" if is_recitation else "truncated_response"
+                                )
+                                permit_outcome = reject_reason
+                                op.reject(reject_reason, fallback_sink=self._telemetry)
+                                op.set_next_route_change_reason(reject_reason)
+                                last_error = RuntimeError(
+                                    f"ответ модели {model} оборван апстримом "
+                                    f"(native_finish_reason={raw_native_finish}, "
+                                    f"error={choice_error})"
+                                )
+                                last_reason = "оборванные ответы апстрима"
+                                last_outcome = reject_reason
+                                last_quota_kind = None
+                                last_next_available_at = None
+                                last_retry_after_s = None
+                                last_indeterminate = False
+                                preferred_model = None
+                                if is_recitation:
+                                    # RECITATION — проблема конкретного входа, а не маршрута:
+                                    # исключаем модель только в текущей операции, не закрывая её.
+                                    local_excluded.add(model)
+                                    logger.warning(
+                                        "%s; пропускаем модель только для текущего запроса",
+                                        last_error,
+                                    )
+                                else:
+                                    logger.warning("%s; пробуем следующую модель", last_error)
+                                    await self._cooldown.mark_rate_limited(
+                                        model, _UPSTREAM_ERROR_COOLDOWN_S, kind=reject_reason
+                                    )
+                                    probe_settled = True
+                                should_retry = True
+                        elif finish_lower == "length" or native_upper in ("MAX_TOKENS", "LENGTH"):
+                            permit_outcome = "length_limit"
+                            preferred_model = None
+                            op.reject("length_limit", fallback_sink=self._telemetry)
+                            op.set_next_route_change_reason("length_limit")
+                            last_error = RuntimeError(
+                                f"ответ модели {model} обрезан по лимиту длины "
+                                f"(finish_reason={raw_finish}, "
+                                f"native_finish_reason={raw_native_finish})"
+                            )
+                            last_reason = "ограничение длины ответа (max_tokens/length)"
+                            last_outcome = "length_limit"
+                            last_quota_kind = None
+                            last_next_available_at = None
+                            last_retry_after_s = None
+                            last_indeterminate = False
+                            local_excluded.add(model)
+                            logger.warning("%s; пробуем следующую модель", last_error)
+                            should_retry = True
+                        else:
+                            message = getattr(choice, "message", None)
+                            text = getattr(message, "content", None)
+                            if not isinstance(text, str) or not text.strip():
+                                permit_outcome = "empty_content"
+                                preferred_model = None
+                                op.reject("empty_content", fallback_sink=self._telemetry)
+                                op.set_next_route_change_reason("empty_content")
+                                last_error = RuntimeError(f"Пустой ответ от модели {model}")
+                                last_reason = "пустой ответ модели"
+                                last_outcome = "empty_content"
+                                last_quota_kind = None
+                                last_next_available_at = None
+                                last_retry_after_s = None
+                                last_indeterminate = False
+                                logger.warning("%s; пробуем следующую модель", last_error)
+                                await self._cooldown.mark_rate_limited(
+                                    model, _UPSTREAM_ERROR_COOLDOWN_S, kind="empty_content"
+                                )
+                                probe_settled = True
+                                should_retry = True
+                            else:
+                                permit_outcome = "ok"
+                                await self._cooldown.record_success(model)
+                                probe_settled = True
             finally:
+                if acquired_permit is not None and self._pacer is not None:
+                    await self._pacer.release(acquired_permit, outcome=permit_outcome)
                 if not probe_settled:
                     self._cooldown.release_probe_nowait(model)
+            if should_break:
+                break
+            if should_retry:
+                if pending_backoff_wait is not None:
+                    await self._wait(pending_backoff_wait)
+                continue
             usage = getattr(resp, "usage", None)
             prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
             completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
