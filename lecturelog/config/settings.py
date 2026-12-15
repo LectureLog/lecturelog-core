@@ -13,6 +13,7 @@ from lecturelog.config.model_policy import (
     DEFAULT_VIDEO_QC_MODELS,
     sanitize_stage_models,
 )
+from lecturelog.config.quota_policy import QuotaPacingPolicy, build_pacing_policy_from_env
 
 _BASE = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 _YOUTUBE_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks4a", "socks5", "socks5h"})
@@ -120,6 +121,19 @@ class LlmConfig(BaseSettings):
     models_slide_match_legacy_pass2: str = Field("", alias="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2")
     models_slide_catalog: str = Field("", alias="LLM_MODELS_SLIDE_CATALOG")
     models_slide_verify: str = Field("", alias="LLM_MODELS_SLIDE_VERIFY")
+    # Общий темп запросов (A2): область лимита = (project_group, model_group).
+    # Числовые RPM берутся строго из настроек проекта AI Studio; пусто — явная диагностика
+    # без автоматического повышения нагрузки.
+    quota_project_group: str = Field("default", alias="LLM_QUOTA_PROJECT_GROUP")
+    quota_rpm_utilization: float = Field(0.8, alias="LLM_QUOTA_RPM_UTILIZATION", gt=0, le=1.0)
+    quota_global_max_inflight: int = Field(2, alias="LLM_QUOTA_GLOBAL_MAX_INFLIGHT", ge=1)
+    quota_scarce_max_inflight: int = Field(1, alias="LLM_QUOTA_SCARCE_MAX_INFLIGHT", ge=1)
+    quota_limits_json: str = Field("", alias="LLM_QUOTA_LIMITS_JSON")
+    quota_model_aliases_json: str = Field("", alias="LLM_QUOTA_MODEL_ALIASES_JSON")
+    quota_key_projects_json: str = Field("", alias="LLM_QUOTA_KEY_PROJECTS_JSON")
+    quota_scarce_models_raw: str = Field("", alias="LLM_QUOTA_SCARCE_MODELS")
+    quota_permit_ttl_s: float = Field(30.0, alias="LLM_QUOTA_PERMIT_TTL_S", gt=0)
+    quota_permit_heartbeat_s: float = Field(10.0, alias="LLM_QUOTA_PERMIT_HEARTBEAT_S", gt=0)
 
     @model_validator(mode="after")
     def validate_and_sanitize_models(self) -> LlmConfig:
@@ -173,6 +187,13 @@ class LlmConfig(BaseSettings):
         self.models_slide_match_legacy_pass2 = ",".join(legacy_pass2)
         self.models_slide_catalog = ",".join(catalog)
         self.models_slide_verify = ",".join(verify)
+        if self.quota_permit_heartbeat_s >= self.quota_permit_ttl_s:
+            raise ValueError(
+                "LLM_QUOTA_PERMIT_HEARTBEAT_S должен быть строго меньше LLM_QUOTA_PERMIT_TTL_S"
+            )
+        # Валидируем политику квот сразу при старте, чтобы опечатки в JSON/RPM
+        # ловились до запуска воркера.
+        _ = self.pacing_policy
         return self
 
     @property
@@ -206,6 +227,19 @@ class LlmConfig(BaseSettings):
     @property
     def slide_verify_models(self) -> list[str]:
         return _split_csv(self.models_slide_verify)
+
+    @property
+    def pacing_policy(self) -> QuotaPacingPolicy:
+        return build_pacing_policy_from_env(
+            default_project_group=self.quota_project_group,
+            rpm_utilization=self.quota_rpm_utilization,
+            global_max_inflight=self.quota_global_max_inflight,
+            scarce_max_inflight=self.quota_scarce_max_inflight,
+            limits_json=self.quota_limits_json,
+            model_aliases_json=self.quota_model_aliases_json,
+            key_projects_json=self.quota_key_projects_json,
+            scarce_models=_split_csv(self.quota_scarce_models_raw),
+        )
 
 
 class FramesConfig(BaseSettings):
