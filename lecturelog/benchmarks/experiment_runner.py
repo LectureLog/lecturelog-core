@@ -1504,6 +1504,7 @@ async def run_experiment(
             frames_cfg = FramesConfig(
                 LLM_MODELS_VIDEO_SLIDES=required_csv,
                 LLM_MODELS_FRAMES_CLASSIFY=required_csv,
+                LLM_LITE_VIDEO_SLIDES=False,
             )
             probe_llm_cfg = LlmConfig(
                 OPENROUTER_API_KEY=live_llm_cfg.openrouter_key,
@@ -1516,6 +1517,12 @@ async def run_experiment(
                 LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2=required_csv,
                 LLM_MODELS_SLIDE_CATALOG=required_csv,
                 LLM_MODELS_SLIDE_VERIFY=required_csv,
+                LLM_LITE_SUBSPLIT=False,
+                LLM_LITE_SLIDE_MATCH_LEGACY=False,
+                LLM_LITE_SLIDE_MATCH_LEGACY_PASS1=False,
+                LLM_LITE_SLIDE_MATCH_LEGACY_PASS2=False,
+                LLM_LITE_SLIDE_CATALOG=False,
+                LLM_LITE_SLIDE_VERIFY=False,
             )
             preflight_report = await run_byok_preflight(
                 probe_llm_cfg,

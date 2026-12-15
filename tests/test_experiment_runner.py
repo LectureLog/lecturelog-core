@@ -993,6 +993,41 @@ async def test_live_auto_preflight_scopes_probes_to_required_experiment_models(
     assert state.series_status == "completed"
     assert probed_models == ["google/gemini-3.5-flash-lite"]
 
+    # Проверяем, что env-переключатели LLM_LITE_*=true не подмешивают Lite в Flash-only эксперимент.
+    probed_models.clear()
+    monkeypatch.setenv("LLM_LITE_SUBSPLIT", "true")
+    monkeypatch.setenv("LLM_LITE_VIDEO_SLIDES", "true")
+    monkeypatch.setenv(
+        "LLM_QUOTA_LIMITS_JSON",
+        json.dumps({"default::gemini-3.6-flash": {"rpm": 30, "tpm": 500000, "rpd": 50}}),
+    )
+    flash_cfg = ExperimentConfig(
+        experiment_id="exp-live-scoped-flash-only",
+        stage="plan",
+        execution_mode="live",
+        allow_live=True,
+        output_dir=tmp_path / "live_scoped_flash_out",
+        lectures=[LectureInputSpec(lecture_id="dev-1", srt_path=srt)],
+        variants=[
+            VariantConfig(
+                name="control_flash_plan",
+                role="control",
+                split_models=["google/gemini-3.6-flash"],
+                subsplit_models=["google/gemini-3.6-flash"],
+            ),
+        ],
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_preflight_handler)) as pf_client:
+        flash_state = await run_experiment(
+            flash_cfg,
+            live_api_key="sk-or-v1-test-key",
+            preflight_http_client=pf_client,
+            quota_store=InMemoryQuotaStore(),
+            transport_factory=lambda _l, _v: build_default_mock_transport(),
+        )
+    assert flash_state.series_status == "completed"
+    assert probed_models == ["google/gemini-3.6-flash"]
+
 
 @pytest.mark.asyncio
 async def test_variant_config_supports_unified_plan_and_paired_render_with_safe_defaults(

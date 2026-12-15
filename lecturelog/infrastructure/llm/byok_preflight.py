@@ -14,9 +14,10 @@
 3. `--live-probe` (`live_probe=True`): после прохождения read-only проверок
    отправляет минимальный пробный запрос `/chat/completions` с
    `provider={"only": ["google-ai-studio"], "allow_fallbacks": False}` и проверяет
-   через `/generation?id=...`, что OpenRouter подтвердил `is_byok=true`,
-   провайдера `Google AI Studio` и нулевую стоимость OpenRouter (`cost == 0` /
-   `total_cost == 0`, если поле присутствует).
+   через `/generation?id=...` (с короткими повторами при eventual-consistency `404`
+   и строгим fallback на метаданные `provider`/`usage` ответа `/chat/completions`),
+   что OpenRouter подтвердил `is_byok=true`, провайдера `Google AI Studio` и нулевую
+   стоимость OpenRouter (`cost == 0` / `total_cost == 0`, если поле присутствует).
 
 Неподтверждённый маршрут (включая dry-run и read-only) не считается разрешением
 на живой прогон.
