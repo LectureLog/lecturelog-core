@@ -86,6 +86,14 @@ class LlmConfig(BaseSettings):
     # Потолок ответа (включая reasoning-токены). Обрезанный JSON рвал каталог
     # слайдов молча, поэтому по умолчанию берём предел самих моделей Gemini.
     max_tokens: int = Field(65536, alias="LLM_MAX_TOKENS")
+    # Единый бюджет HTTP-отправок на одну логическую операцию (по всем моделям вместе):
+    # обязательные стадии получают 3 попытки, опциональные (QC, каталог, верификация) — 2.
+    retry_budget_required: int = Field(3, alias="LLM_RETRY_BUDGET_REQUIRED", ge=1)
+    retry_budget_optional: int = Field(2, alias="LLM_RETRY_BUDGET_OPTIONAL", ge=1)
+    # Общий срок одной логической операции (включает ожидания и сами HTTP-запросы)
+    # и таймаут одного HTTP-запроса (ограничивается остатком срока операции).
+    operation_deadline_s: float = Field(300.0, alias="LLM_OPERATION_DEADLINE_S", gt=0)
+    request_timeout_s: float = Field(120.0, alias="LLM_REQUEST_TIMEOUT_S", gt=0)
     concurrency_subsplit: int = Field(2, alias="LLM_CONCURRENCY_SUBSPLIT")
     concurrency_render: int = Field(5, alias="LLM_CONCURRENCY_RENDER")
     # reasoning effort по стадиям: контентные стадии — medium; на low модель

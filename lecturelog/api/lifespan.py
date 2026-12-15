@@ -70,12 +70,18 @@ async def lifespan(app: FastAPI):
         base_url=cfg.llm.base_url,
         api_key=cfg.llm.openrouter_key,
         http_client=openrouter_http_client,
+        # Отключаем скрытые повторы SDK: все попытки идут через единый бюджет LlmClient.
+        max_retries=0,
     )
     cooldown = ModelCooldown()
     llm = LlmClient(
         openai_client,
         cooldown,
         max_tokens=cfg.llm.max_tokens,
+        max_attempts_required=cfg.llm.retry_budget_required,
+        max_attempts_optional=cfg.llm.retry_budget_optional,
+        operation_deadline_s=cfg.llm.operation_deadline_s,
+        request_timeout_s=cfg.llm.request_timeout_s,
         telemetry=llm_telemetry,
     )
 

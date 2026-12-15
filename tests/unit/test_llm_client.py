@@ -662,9 +662,7 @@ class FakeClock:
 
 @pytest.mark.asyncio
 async def test_provider_unavailable_waits_for_soonest_model_within_budget(monkeypatch):
-    """Перегрузка Gemini на проде длится минуты: пять быстрых попыток за ~30 с её
-    не переживали. Когда остывают все модели, ждём ближайшую, а не бьём в горячую,
-    и число попыток на 5xx ограничено бюджетом времени, а не retries."""
+    """Когда остывают все модели, ждём ближайшую в пределах единого бюджета и срока."""
     clock = FakeClock()
     monkeypatch.setattr(mod.asyncio, "sleep", clock.sleep)
     monkeypatch.setattr(mod, "_UPSTREAM_ERROR_COOLDOWN_S", 60.0)
@@ -673,7 +671,7 @@ async def test_provider_unavailable_waits_for_soonest_model_within_budget(monkey
 
     assert (
         await client.call(
-            "q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"], retries=2
+            "q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"], retries=4
         )
         == "ok"
     )
@@ -698,16 +696,47 @@ async def test_provider_unavailable_longer_than_budget_fails_with_models(monkeyp
 
     with pytest.raises(RuntimeError) as exc_info:
         await client.call(
-            "q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"], retries=2
+            "q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"], retries=10
         )
 
     message = str(exc_info.value)
     assert "HTTP 503 апстрима" in message
     assert "google/gemini-3.6-flash" in message and "google/gemini-3.5-flash" in message
     assert classify_error(exc_info.value) is ErrorCode.RATE_LIMIT
-    # пауза не вылезает за бюджет
+    # пауза не вылезает за бюджет срока и число попыток ограничено сроком
     assert clock.now <= 200.0
-    assert fake.chat.completions.calls > 2
+    assert fake.chat.completions.calls <= 10
+
+
+@pytest.mark.asyncio
+async def test_provider_unavailable_respects_attempt_budget_without_bypass(monkeypatch):
+    """503 не обходит единый бюджет попыток: 3 для обязательной, 2 для опциональной."""
+    clock = FakeClock()
+    monkeypatch.setattr(mod.asyncio, "sleep", clock.sleep)
+    fake_req = FakeAsyncOpenAI([_upstream_unavailable_error() for _ in range(10)])
+    client_req = LlmClient(fake_req, ModelCooldown(time_func=clock), clock=clock)
+
+    with pytest.raises(RuntimeError):
+        await client_req.call(
+            "q",
+            models=[
+                "google/gemini-3.6-flash",
+                "google/gemini-3.5-flash",
+                "google/gemini-3.8-flash",
+            ],
+        )
+    assert fake_req.chat.completions.calls == 3
+
+    fake_opt = FakeAsyncOpenAI([_upstream_unavailable_error() for _ in range(10)])
+    client_opt = LlmClient(fake_opt, ModelCooldown(time_func=clock), clock=clock)
+
+    with pytest.raises(RuntimeError):
+        await client_opt.call(
+            "q",
+            models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"],
+            optional=True,
+        )
+    assert fake_opt.chat.completions.calls == 2
 
 
 @pytest.mark.asyncio

@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 UsageCallback = Callable[[dict], Any]
 
 _DEFAULT_MAX_TOKENS = 65536
+_DEFAULT_MAX_ATTEMPTS_REQUIRED = 3
+_DEFAULT_MAX_ATTEMPTS_OPTIONAL = 2
+_DEFAULT_REQUEST_TIMEOUT_S = 120.0
 # Бэк-офф между ретраями сетевых ошибок (ConnectTimeout и т.п.): разовый флап
 # сети не должен ронять всю задачу — повтор почти всегда проходит.
 _NETWORK_BACKOFF_S = 2.0
@@ -44,9 +47,7 @@ _BYOK_AUTH_COOLDOWN_S = 300.0
 # следующая попытка должна уйти на другую модель, но выводить эту из ротации
 # надолго незачем — отказ транзиентный.
 _UPSTREAM_ERROR_COOLDOWN_S = 60.0
-# Сколько один вызов готов пережидать 5xx апстрима. Перегрузка Gemini на проде
-# длилась минутами, а пять попыток с бэк-оффом укладывались в ~30 с. Пока бюджет
-# не исчерпан, попытки на 5xx не расходуют retries.
+# Общий настраиваемый срок одной операции по умолчанию (ожидания + HTTP-запросы).
 _UPSTREAM_BUDGET_S = 300.0
 
 
@@ -185,7 +186,7 @@ def _build_messages(prompt: str, images: list[bytes] | None) -> list[dict]:
 
 
 class LlmClient:
-    """Тонкая обёртка над AsyncOpenAI (OpenRouter) с cooldown-ретраями на 429."""
+    """Тонкая обёртка над AsyncOpenAI (OpenRouter) с единым бюджетом попыток и сроком."""
 
     def __init__(
         self,
@@ -194,13 +195,24 @@ class LlmClient:
         *,
         max_tokens: int = _DEFAULT_MAX_TOKENS,
         upstream_budget_s: float = _UPSTREAM_BUDGET_S,
+        max_attempts_required: int = _DEFAULT_MAX_ATTEMPTS_REQUIRED,
+        max_attempts_optional: int = _DEFAULT_MAX_ATTEMPTS_OPTIONAL,
+        operation_deadline_s: float | None = None,
+        request_timeout_s: float = _DEFAULT_REQUEST_TIMEOUT_S,
         clock: Callable[[], float] | None = None,
         telemetry: RouterTelemetrySink | None = None,
     ) -> None:
         self._client = async_openai_client
         self._cooldown = cooldown
         self._max_tokens = max_tokens
-        self._upstream_budget_s = upstream_budget_s
+        self._max_attempts_required = max(1, int(max_attempts_required))
+        self._max_attempts_optional = max(1, int(max_attempts_optional))
+        self._operation_deadline_s = (
+            float(operation_deadline_s)
+            if operation_deadline_s is not None
+            else float(upstream_budget_s)
+        )
+        self._request_timeout_s = float(request_timeout_s)
         self._clock = clock or time.monotonic
         self._telemetry = telemetry
 
@@ -217,7 +229,9 @@ class LlmClient:
         effort: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
-        retries: int = 5,
+        retries: int | None = None,
+        optional: bool | None = None,
+        deadline_s: float | None = None,
         stage: str | None = None,
         work_unit: str | None = None,
     ) -> str:
@@ -231,6 +245,7 @@ class LlmClient:
                 work_unit=work_unit or "direct",
                 sink=self._telemetry,
                 clock=self._clock,
+                optional=bool(optional),
             )
 
         with op_cm as op:
@@ -247,6 +262,8 @@ class LlmClient:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 retries=retries,
+                optional=optional,
+                deadline_s=deadline_s,
             )
 
     async def _call_with_operation(
@@ -263,11 +280,28 @@ class LlmClient:
         effort: str | None,
         temperature: float | None,
         max_tokens: int | None,
-        retries: int,
+        retries: int | None,
+        optional: bool | None,
+        deadline_s: float | None,
     ) -> str:
         # Защитная проверка на границе клиента: ни одна Hydrogen/неразрешённая
         # модель не должна уйти в HTTP-запрос, даже если список собрали в обход Settings.
         safe_models = sanitize_stage_models(models, stage="LlmClient.call")
+        is_optional = op.optional if optional is None else optional
+        resolved_max_attempts = (
+            retries
+            if retries is not None
+            else (self._max_attempts_optional if is_optional else self._max_attempts_required)
+        )
+        resolved_deadline_s = (
+            self._operation_deadline_s if deadline_s is None else float(deadline_s)
+        )
+        op.ensure_budget(
+            max_attempts=resolved_max_attempts,
+            deadline_s=resolved_deadline_s,
+            clock=self._clock,
+        )
+
         messages = _build_messages(prompt, images)
         extra_body: dict[str, Any] = {"provider": dict(BYOK_PROVIDER)}
         if effort is not None:
@@ -278,25 +312,41 @@ class LlmClient:
         # выбирает error_code задачи — поэтому она всегда от последней ошибки.
         last_reason = "ни одной попытки"
         tried: list[str] = []
-        upstream_deadline: float | None = None
-        upstream_retry = False
-        attempt = 0
+        deadline_expired = False
+
         while True:
-            if upstream_retry:
-                if self._clock() >= upstream_deadline:
-                    break
-            elif attempt >= retries:
+            if op.remaining_attempts is not None and op.remaining_attempts <= 0:
                 break
-            upstream_retry = False
-            attempt += 1
+            remaining_s = op.remaining_seconds(self._clock())
+            if remaining_s is not None and remaining_s <= 0:
+                deadline_expired = True
+                if last_error is None:
+                    last_reason = "истёк срок операции"
+                break
+
             model = await self._cooldown.acquire(safe_models)
+            # Повторная проверка срока после acquire: ожидание или отмена до
+            # отправки не расходуют попытку.
+            remaining_s = op.remaining_seconds(self._clock())
+            if remaining_s is not None and remaining_s <= 0:
+                deadline_expired = True
+                if last_error is None:
+                    last_reason = "истёк срок операции"
+                break
+
             if model not in tried:
                 tried.append(model)
+            attempt_timeout = (
+                min(self._request_timeout_s, remaining_s)
+                if remaining_s is not None
+                else self._request_timeout_s
+            )
             kwargs: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
                 "max_tokens": max_tokens or self._max_tokens,
                 "extra_body": extra_body,
+                "timeout": attempt_timeout,
             }
             if response_schema is not None:
                 # strict-режим: провайдер обязан вернуть все поля схемы, тогда как
@@ -313,7 +363,9 @@ class LlmClient:
                 kwargs["response_format"] = {"type": "json_object"}
             if temperature is not None:
                 kwargs["temperature"] = temperature
-            op.begin_attempt(attempt, model)
+
+            attempt_no = op.consume_attempt()
+            op.begin_attempt(attempt_no, model)
             attempt_started = self._clock()
             try:
                 resp = await self._client.chat.completions.create(**kwargs)
@@ -357,38 +409,52 @@ class LlmClient:
                 )
                 await self._cooldown.mark_rate_limited(model, _BYOK_AUTH_COOLDOWN_S)
                 continue
-            except openai.InternalServerError as error:
+            except openai.PermissionDeniedError as error:
                 if not op.transport_recorded_current:
                     op.record_http_attempt(
                         model=model,
-                        http_status=getattr(error, "status_code", 503),
-                        outcome="upstream_error",
+                        http_status=getattr(error, "status_code", 403),
+                        outcome="auth_error",
                         duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
                         fallback_sink=self._telemetry,
                     )
-                op.set_next_route_change_reason("upstream_5xx")
-                # 5xx апстрима («high demand», UNAVAILABLE) транзиентен и не связан
-                # с запросом: пока есть другие модели, задача падать не должна.
+                raise
+            except openai.InternalServerError as error:
+                status_code = getattr(error, "status_code", 503)
+                is_gateway_timeout = status_code == 504
+                if not op.transport_recorded_current:
+                    op.record_http_attempt(
+                        model=model,
+                        http_status=status_code,
+                        outcome="upstream_error",
+                        duration_ms=round((self._clock() - attempt_started) * 1000.0, 3),
+                        indeterminate=is_gateway_timeout,
+                        fallback_sink=self._telemetry,
+                    )
+                op.set_next_route_change_reason(
+                    "gateway_timeout_504" if is_gateway_timeout else "upstream_5xx"
+                )
                 last_error = error
-                last_reason = f"HTTP {getattr(error, 'status_code', '5xx')} апстрима"
-                if upstream_deadline is None:
-                    upstream_deadline = self._clock() + self._upstream_budget_s
-                upstream_retry = True
+                last_reason = f"HTTP {status_code} апстрима"
                 await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
-                # Апстрим сам просит подождать. Если остывают все модели, ждём ту,
-                # что освободится раньше, а не бьём в горячую; иначе — короткий
-                # нарастающий бэк-офф перед следующей моделью. Пауза не выходит
-                # за бюджет.
+                if op.remaining_attempts is not None and op.remaining_attempts <= 0:
+                    break
+                remaining_after = op.remaining_seconds(self._clock())
+                if remaining_after is not None and remaining_after <= 0:
+                    deadline_expired = True
+                    break
                 wait = await self._cooldown.seconds_until_free(safe_models)
                 if wait <= 0:
-                    wait = _NETWORK_BACKOFF_S * attempt
-                wait = max(0.0, min(wait, upstream_deadline - self._clock()))
+                    wait = _NETWORK_BACKOFF_S * attempt_no
+                if remaining_after is not None and wait >= remaining_after:
+                    deadline_expired = True
+                    break
                 logger.warning(
-                    "Апстрим недоступен (%s), попытка %d, ждём %.0f с (бюджет до %.0f с): %s",
+                    "Апстрим недоступен (%s), попытка %d/%d, ждём %.0f с: %s",
                     model,
-                    attempt,
+                    attempt_no,
+                    op.max_attempts or attempt_no,
                     wait,
-                    upstream_deadline - self._clock(),
                     error,
                 )
                 await asyncio.sleep(wait)
@@ -406,17 +472,27 @@ class LlmClient:
                     )
                 op.set_next_route_change_reason("timeout" if is_timeout else "network_error")
                 # Сетевой флап (не 429): модель не виновата, cooldown не трогаем —
-                # ждём с нарастающим бэк-оффом и пробуем снова.
+                # ждём с нарастающим бэк-оффом в пределах срока и бюджета.
                 last_error = error
-                last_reason = "сетевые ошибки"
+                last_reason = "таймаут запроса" if is_timeout else "сетевые ошибки"
+                if op.remaining_attempts is not None and op.remaining_attempts <= 0:
+                    break
+                remaining_after = op.remaining_seconds(self._clock())
+                if remaining_after is not None and remaining_after <= 0:
+                    deadline_expired = True
+                    break
+                wait = _NETWORK_BACKOFF_S * attempt_no
+                if remaining_after is not None and wait >= remaining_after:
+                    deadline_expired = True
+                    break
                 logger.warning(
                     "Сетевая ошибка OpenRouter (%s), попытка %d/%d: %s",
                     model,
-                    attempt,
-                    retries,
+                    attempt_no,
+                    op.max_attempts or attempt_no,
                     error,
                 )
-                await asyncio.sleep(_NETWORK_BACKOFF_S * attempt)
+                await asyncio.sleep(wait)
                 continue
 
             if not op.transport_recorded_current:
@@ -435,6 +511,7 @@ class LlmClient:
             # роняло всю задачу с TypeError.
             choices = getattr(resp, "choices", None)
             if not choices:
+                op.reject("empty_choices", fallback_sink=self._telemetry)
                 op.set_next_route_change_reason("empty_choices")
                 resp_error = getattr(resp, "error", None)
                 last_error = RuntimeError(
@@ -447,29 +524,53 @@ class LlmClient:
 
             choice = choices[0]
             # Апстрим может оборвать генерацию посреди потока: HTTP-ошибки нет,
-            # приходит 200 с частичным контентом, нулевым usage и признаком отказа.
-            # Так выглядят RECITATION-фильтр Gemini и 503 provider_overloaded.
-            # Без этой проверки обрывок уходил наверх как валидный ответ и ронял
-            # разбор схемы, что выглядело как «модель не соблюдает схему».
+            # приходит 200 с частичным контентом и признаком отказа (RECITATION,
+            # 503 provider_overloaded, ограничение длины max_tokens/length).
             choice_error = getattr(choice, "error", None)
-            if getattr(choice, "finish_reason", None) == "error" or choice_error:
-                op.set_next_route_change_reason("truncated_response")
-                native = getattr(choice, "native_finish_reason", None)
+            raw_finish = getattr(choice, "finish_reason", None)
+            raw_native_finish = getattr(choice, "native_finish_reason", None)
+            finish_lower = str(raw_finish or "").lower()
+            native_upper = str(raw_native_finish or "").upper()
+            if (
+                finish_lower in ("error", "recitation")
+                or native_upper == "RECITATION"
+                or choice_error
+            ):
+                is_recitation = finish_lower == "recitation" or native_upper == "RECITATION"
+                reject_reason = "recitation" if is_recitation else "truncated_response"
+                op.reject(reject_reason, fallback_sink=self._telemetry)
+                op.set_next_route_change_reason(reject_reason)
                 last_error = RuntimeError(
                     f"ответ модели {model} оборван апстримом "
-                    f"(native_finish_reason={native}, error={choice_error})"
+                    f"(native_finish_reason={raw_native_finish}, error={choice_error})"
                 )
                 last_reason = "оборванные ответы апстрима"
                 logger.warning("%s; пробуем следующую модель", last_error)
-                # Повтор той же модели бесполезен: RECITATION детерминирован для
-                # данного промпта, а перегрузка провайдера не проходит мгновенно.
                 await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
                 continue
 
-            text = getattr(choice.message, "content", None)
-            if not text:
+            if finish_lower == "length" or native_upper in ("MAX_TOKENS", "LENGTH"):
+                op.reject("length_limit", fallback_sink=self._telemetry)
+                op.set_next_route_change_reason("length_limit")
+                last_error = RuntimeError(
+                    f"ответ модели {model} обрезан по лимиту длины "
+                    f"(finish_reason={raw_finish}, native_finish_reason={raw_native_finish})"
+                )
+                last_reason = "ограничение длины ответа (max_tokens/length)"
+                logger.warning("%s; пробуем следующую модель", last_error)
+                await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
+                continue
+
+            message = getattr(choice, "message", None)
+            text = getattr(message, "content", None)
+            if not isinstance(text, str) or not text.strip():
                 op.reject("empty_content", fallback_sink=self._telemetry)
-                raise RuntimeError(f"Пустой ответ от модели {model}")
+                op.set_next_route_change_reason("empty_content")
+                last_error = RuntimeError(f"Пустой ответ от модели {model}")
+                last_reason = "пустой ответ модели"
+                logger.warning("%s; пробуем следующую модель", last_error)
+                await self._cooldown.mark_rate_limited(model, _UPSTREAM_ERROR_COOLDOWN_S)
+                continue
 
             usage = getattr(resp, "usage", None)
             prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -487,7 +588,11 @@ class LlmClient:
             )
             return text
 
+        if deadline_expired and last_error is None:
+            raise RuntimeError(
+                f"Истёк срок операции LLM до отправки (использовано попыток: {op.attempts_used})"
+            )
         raise RuntimeError(
-            f"OpenRouter не дал ответ за {attempt} попыток ({last_reason}), "
+            f"OpenRouter не дал ответ за {op.attempts_used} попыток ({last_reason}), "
             f"модели: {', '.join(tried)}: {last_error}"
         )

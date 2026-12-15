@@ -433,7 +433,7 @@ async def test_e2e_partial_usage_persisted_on_render_failure(tmp_path):
                 prompt_tokens=80,
                 completion_tokens=15,
             )
-        # Render исчерпывает все 5 попыток 429
+        # Render исчерпывает единый бюджет обязательной операции (3 попытки 429)
         return _rate_limit_429_response()
 
     app, worker, repo, _storage, telemetry, sdk_client = _build_e2e_app(
@@ -469,7 +469,7 @@ async def test_e2e_partial_usage_persisted_on_render_failure(tmp_path):
     assert summary.responses_with_usage == 2
     assert summary.accepted_results == 2
     assert summary.router_http_attempts == call_no
-    assert summary.by_stage["render"].router_http_attempts == 5
+    assert summary.by_stage["render"].router_http_attempts == 3
     assert summary.by_stage["render"].responses_with_usage == 0
 
 

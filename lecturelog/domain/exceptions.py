@@ -60,6 +60,15 @@ class DurableInputPersistError(DomainError):
         self.detail = detail
 
 
+class LlmOutputError(DomainError):
+    """Невалидный или оборванный ответ LLM (схема, JSON, пустой ответ, обрыв генерации)."""
+
+    def __init__(self, detail: str, *, reason: str = "invalid_output"):
+        super().__init__(detail)
+        self.detail = detail
+        self.reason = reason
+
+
 class MediaIngestReason(StrEnum):
     NOT_FOUND = "not_found"
     AUTH_REQUIRED = "auth_required"

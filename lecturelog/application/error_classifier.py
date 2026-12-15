@@ -4,9 +4,15 @@ import json
 import re
 
 import httpx
+import openai
 
 from lecturelog.domain.enums import ErrorCode
-from lecturelog.domain.exceptions import InvalidSlidesDocument, MediaIngestError, MediaIngestReason
+from lecturelog.domain.exceptions import (
+    InvalidSlidesDocument,
+    LlmOutputError,
+    MediaIngestError,
+    MediaIngestReason,
+)
 
 # Подстроки-сигналы лимита. LlmClient (infrastructure/llm/llm_client.py) при
 # исчерпании ретраев оборачивает исходную ошибку провайдера в RuntimeError с
@@ -49,9 +55,18 @@ def classify_error(exc: BaseException) -> ErrorCode:
         }:
             return ErrorCode.BAD_INPUT
         return ErrorCode.INTERNAL
-    # 2) Обрыв JSON в ответе LLM — подкласс ValueError, но вход пользователя
-    # тут ни при чём.
-    if isinstance(exc, json.JSONDecodeError):
+    # 2) Ошибки генерации/схемы/ключа/транспорта LLM не связаны со входом пользователя.
+    if isinstance(
+        exc,
+        (
+            json.JSONDecodeError,
+            LlmOutputError,
+            openai.AuthenticationError,
+            openai.PermissionDeniedError,
+            openai.APITimeoutError,
+            openai.APIConnectionError,
+        ),
+    ):
         return ErrorCode.INTERNAL
     # 3) Типовые сигналы битого/нераспознанного входа.
     if isinstance(exc, (FileNotFoundError, ValueError, InvalidSlidesDocument)):

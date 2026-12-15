@@ -15,6 +15,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from lecturelog.domain.exceptions import LlmOutputError
 from lecturelog.domain.ports import SlideImage
 from lecturelog.infrastructure.frames.types import FramesTuning, Regime
 from lecturelog.infrastructure.llm.telemetry import llm_operation
@@ -93,7 +94,7 @@ async def classify_regimes(
         batch = regimes[start : start + tuning.vlm_batch]
         images = [_encode_jpeg(f) for f in rep_frames[start : start + tuning.vlm_batch]]
         work_unit = f"batch:{start}:{start + len(batch) - 1}"
-        with llm_operation(stage="frames_classify", work_unit=work_unit) as op:
+        with llm_operation(stage="frames_classify", work_unit=work_unit, optional=True) as op:
             raw = await llm.call(
                 prompt=prompt,
                 models=models,
@@ -105,7 +106,10 @@ async def classify_regimes(
             verdicts = _parse_verdicts(raw)
             if not isinstance(verdicts, list):
                 op.reject("schema_error")
-                raise ValueError("ответ классификации режимов должен содержать список вердиктов")
+                raise LlmOutputError(
+                    "ответ классификации режимов должен содержать список вердиктов",
+                    reason="schema_error",
+                )
             op.accept()
         by_idx = {int(v.get("idx", 0)): v for v in verdicts if isinstance(v, dict)}
         for offset in range(len(batch)):
@@ -156,7 +160,7 @@ async def qc_frames(
         images = [_encode_jpeg(cv2.imread(str(item.path))) for item in batch]
         try:
             work_unit = f"batch:{start}:{start + len(batch) - 1}"
-            with llm_operation(stage="frames_qc", work_unit=work_unit) as op:
+            with llm_operation(stage="frames_qc", work_unit=work_unit, optional=True) as op:
                 raw = await llm.call(
                     prompt=f"{base_prompt}\n\nКадры:\n{legend}",
                     models=models,

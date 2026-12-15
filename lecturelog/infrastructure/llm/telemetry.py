@@ -30,6 +30,8 @@ from uuid import uuid4
 import httpx
 import openai
 
+from lecturelog.domain.exceptions import LlmOutputError
+
 EventType = Literal[
     "operation_started",
     "router_http_attempt",
@@ -365,15 +367,21 @@ class ActiveOperation:
         clock: Callable[[], float] | None = None,
         wall_clock: Callable[[], float] | None = None,
         operation_id: str | None = None,
+        optional: bool = False,
     ) -> None:
         self.operation_id = operation_id or uuid4().hex[:16]
         self.task_id = task_id if task_id is not None else _current_task_id.get()
         self.stage = _safe_token(stage)
         self.work_unit = _safe_token(work_unit)
+        self.optional = optional
         self._sink = sink
         self._clock = clock or time.monotonic
         self._wall_clock = wall_clock or time.time
         self.started_monotonic = self._clock()
+        self.max_attempts: int | None = None
+        self.attempts_used: int = 0
+        self.deadline_monotonic: float | None = None
+        self.schema_repairs_used: int = 0
         self.attempt: int = 0
         self.http_attempt: int = 0
         self.attempt_http_sends: int = 0
@@ -386,6 +394,54 @@ class ActiveOperation:
         self.rejected: bool = False
         self._rejected_current: bool = False
         self.last_outcome: str = "in_progress"
+
+    def ensure_budget(
+        self,
+        *,
+        max_attempts: int,
+        deadline_s: float,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        """Зафиксировать бюджет попыток и срок операции ровно один раз.
+
+        Смена модели, ошибка внутри HTTP 200 и schema repair в рамках той же
+        операции не обнуляют счётчик попыток и не продлевают срок.
+        """
+        if clock is not None:
+            self._clock = clock
+        if self.max_attempts is None:
+            self.max_attempts = max(1, int(max_attempts))
+        if self.deadline_monotonic is None:
+            self.deadline_monotonic = self._clock() + float(deadline_s)
+
+    @property
+    def remaining_attempts(self) -> int | None:
+        if self.max_attempts is None:
+            return None
+        return max(0, self.max_attempts - self.attempts_used)
+
+    def remaining_seconds(self, now: float | None = None) -> float | None:
+        if self.deadline_monotonic is None:
+            return None
+        current = self._clock() if now is None else now
+        return self.deadline_monotonic - current
+
+    def consume_attempt(self) -> int:
+        """Списать одну попытку непосредственно перед реальной отправкой."""
+        self.attempts_used += 1
+        return self.attempts_used
+
+    def can_repair_schema(self) -> bool:
+        """Единственное исправление схемы разрешено при остатке бюджета и срока."""
+        if self.schema_repairs_used >= 1:
+            return False
+        if self.remaining_attempts is not None and self.remaining_attempts <= 0:
+            return False
+        remaining = self.remaining_seconds()
+        return not (remaining is not None and remaining <= 0)
+
+    def consume_schema_repair(self) -> None:
+        self.schema_repairs_used += 1
 
     def resolve_sink(
         self, fallback: RouterTelemetrySink | None = None
@@ -586,6 +642,7 @@ def llm_operation(
     sink: RouterTelemetrySink | None = None,
     clock: Callable[[], float] | None = None,
     wall_clock: Callable[[], float] | None = None,
+    optional: bool = False,
 ) -> Iterator[ActiveOperation]:
     """Контекст одной логической LLM-операции (собирает попытки, usage и исход)."""
     op = ActiveOperation(
@@ -594,6 +651,7 @@ def llm_operation(
         sink=sink,
         clock=clock,
         wall_clock=wall_clock,
+        optional=optional,
     )
     token = _current_operation.set(op)
     op.emit(
@@ -615,7 +673,9 @@ def llm_operation(
         if not op.accepted and not op._rejected_current:
             if isinstance(exc, json.JSONDecodeError):
                 op.reject("invalid_json")
-            elif op.has_response_with_usage and isinstance(exc, (ValueError, KeyError, TypeError)):
+            elif op.has_response_with_usage and isinstance(
+                exc, (ValueError, KeyError, TypeError, LlmOutputError)
+            ):
                 op.reject("schema_error")
         raise
     finally:

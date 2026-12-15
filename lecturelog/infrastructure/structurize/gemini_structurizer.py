@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from lecturelog.domain.exceptions import LlmOutputError
 from lecturelog.domain.models import Section, Topic
 from lecturelog.domain.ports import ProgressCallback, Structurizer, UsageCallback
 from lecturelog.domain.slides import (
@@ -254,7 +255,10 @@ class GeminiStructurizer(Structurizer):
                     sections = _parse_json(raw)
                     if not isinstance(sections, list) or not sections:
                         op.reject("schema_error")
-                        raise ValueError("Ответ subsplit должен быть непустым JSON-массивом")
+                        raise LlmOutputError(
+                            "Ответ subsplit должен быть непустым JSON-массивом",
+                            reason="schema_error",
+                        )
                     op.accept()
             return (topic_index, sections)
         except Exception as error:
@@ -294,7 +298,7 @@ class GeminiStructurizer(Structurizer):
         try:
             async with semaphore:
                 with llm_operation(
-                    stage="slide_match_sections", work_unit=f"topic:{topic_index}"
+                    stage="slide_match_sections", work_unit=f"topic:{topic_index}", optional=True
                 ) as op:
                     raw = await self._gemini.call(
                         prompt=prompt,
@@ -425,7 +429,10 @@ class GeminiStructurizer(Structurizer):
             topics_data = _parse_json(split_raw)
             if not isinstance(topics_data, list):
                 op.reject("schema_error")
-                raise ValueError("Ответ split_topics должен быть JSON-массивом")
+                raise LlmOutputError(
+                    "Ответ split_topics должен быть JSON-массивом",
+                    reason="schema_error",
+                )
             op.accept()
         # Конец темы нужен уже для нарезки фрагмента под subsplit.
         _repair_section_timeline([topics_data], srt_content)

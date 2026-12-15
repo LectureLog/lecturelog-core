@@ -244,9 +244,10 @@ class DocumentAlignmentService:
                 prompt += "\nslide_num в порядке изображений: " + json.dumps(expected)
                 images = [asset.path.read_bytes() for asset in batch]
                 work_unit = "slides:" + ",".join(str(n) for n in expected)
-                # Один повтор с текстом ошибки: срыв схемы иначе молча терял весь batch.
-                with llm_operation(stage="slide_catalog", work_unit=work_unit) as op:
-                    for attempt in range(2):
+                # Один повтор с текстом ошибки допустим только после полученного
+                # невалидного ответа и только при остатке общего бюджета операции.
+                with llm_operation(stage="slide_catalog", work_unit=work_unit, optional=True) as op:
+                    while True:
                         try:
                             raw = await self._llm.call(
                                 prompt=prompt,
@@ -259,19 +260,23 @@ class DocumentAlignmentService:
                                 temperature=0,
                                 on_usage=on_usage,
                             )
+                        except Exception as error:  # individual native-text fallback is safe
+                            logger.warning("LLM slide catalog failed, native fallback: %s", error)
+                            break
+                        try:
                             parsed = parse_catalog_response(raw, expected)
                             verified.update(entry.slide_num for entry in parsed)
                             op.accept()
                             break
-                        except Exception as error:  # individual native-text fallback is safe
-                            if op.has_response_for_current_attempt:
-                                reason = (
-                                    "invalid_json"
-                                    if isinstance(error, json.JSONDecodeError)
-                                    else "schema_error"
-                                )
-                                op.reject(reason)
-                            if attempt == 0:
+                        except (json.JSONDecodeError, ValueError, KeyError, TypeError) as error:
+                            reason = (
+                                "invalid_json"
+                                if isinstance(error, json.JSONDecodeError)
+                                else "schema_error"
+                            )
+                            op.reject(reason)
+                            if op.can_repair_schema():
+                                op.consume_schema_repair()
                                 logger.warning(
                                     "LLM slide catalog schema failed, repairing: %s", error
                                 )
@@ -282,7 +287,9 @@ class DocumentAlignmentService:
                                     f"{error}"
                                 )
                                 continue
-                            logger.warning("LLM slide catalog failed, native fallback: %s", error)
+                            logger.warning(
+                                "LLM slide catalog schema failed, native fallback: %s", error
+                            )
                             break
             for asset, entry in zip(batch, parsed or [None] * len(batch), strict=True):
                 fallback = native_text_fallback(asset, boilerplate=boilerplate)
@@ -327,7 +334,7 @@ class DocumentAlignmentService:
         prompt += "\n" + json.dumps(payload, ensure_ascii=False)
         try:
             with llm_operation(
-                stage="slide_semantic_verify", work_unit=f"slide:{entry.slide_num}"
+                stage="slide_semantic_verify", work_unit=f"slide:{entry.slide_num}", optional=True
             ) as op:
                 raw = await self._llm.call(
                     prompt=prompt,
@@ -350,7 +357,9 @@ class DocumentAlignmentService:
                 if first_verdict.semantic_tier != "strong":
                     return self._global_recovery(entry, sections, blocks)
                 with llm_operation(
-                    stage="slide_semantic_recheck", work_unit=f"slide:{entry.slide_num}"
+                    stage="slide_semantic_recheck",
+                    work_unit=f"slide:{entry.slide_num}",
+                    optional=True,
                 ) as recheck_op:
                     second_raw = await self._llm.call(
                         prompt=prompt + "\nНезависимо перепроверь strong verdict.",
