@@ -37,6 +37,14 @@ class PreviousErrorSignal:
     kind: QuotaKind
     ttl_seconds: float
     violations: tuple[QuotaViolation, ...] = ()
+    is_zero_limit: bool = False
+
+
+def _is_zero_limit_rpd(violations: tuple[QuotaViolation, ...]) -> bool:
+    rpd_viols = [v for v in violations if v.kind == "rpd"]
+    return bool(rpd_viols) and all(
+        v.quota_value is not None and v.quota_value.strip() == "0" for v in rpd_viols
+    )
 
 
 @dataclass(frozen=True)
@@ -321,13 +329,11 @@ def parse_rate_limit_error(
                     kind=prev_kind,
                     ttl_seconds=prev_ttl,
                     violations=prev_viols,
+                    is_zero_limit=_is_zero_limit_rpd(prev_viols),
                 )
             )
 
-    rpd_viols = [v for v in violations if v.kind == "rpd"]
-    is_zero_limit = bool(rpd_viols) and all(
-        v.quota_value is not None and v.quota_value.strip() == "0" for v in rpd_viols
-    )
+    is_zero_limit = _is_zero_limit_rpd(violations)
 
     return ParsedRateLimit(
         kind=kind,

@@ -756,9 +756,11 @@ async def test_rpd_partial_sections_defers_frees_worker_restarts_and_resumes_tex
         finally:
             await worker_r1.stop()
             await worker_r2.stop()
+            await llm2.aclose()
             await pacer2.aclose()
             await client.aclose()
     finally:
+        await llm1.aclose()
         await pacer1.aclose()
         await webhook_srv.aclose()
 
@@ -842,6 +844,7 @@ async def test_video_and_deck_modes_resume_after_rpd_and_work_dir_wipe_without_r
         assert (await repo.get(video_task_id)).status == TaskStatus.WAITING_QUOTA
     finally:
         await worker_v1.stop()
+        await llm_v1.aclose()
         await pacer_v1.aclose()
 
     # Wipe work_dir and restart for video resume!
@@ -905,6 +908,7 @@ async def test_video_and_deck_modes_resume_after_rpd_and_work_dir_wipe_without_r
         assert ("render", "section:1") in [(st, wu) for st, wu, _ in llm_v2.calls]
     finally:
         await worker_v2.stop()
+        await llm_v2.aclose()
         await pacer_v2.aclose()
 
     # --- 2) Deck (document) mode ---
@@ -961,6 +965,7 @@ async def test_video_and_deck_modes_resume_after_rpd_and_work_dir_wipe_without_r
         assert (await repo.get(deck_task_id)).status == TaskStatus.WAITING_QUOTA
     finally:
         await worker_d1.stop()
+        await llm_d1.aclose()
         await pacer_d1.aclose()
 
     shutil.rmtree(work_dir)
@@ -1004,6 +1009,7 @@ async def test_video_and_deck_modes_resume_after_rpd_and_work_dir_wipe_without_r
         assert ("render", "section:1") in [(st, wu) for st, wu, _ in llm_d2.calls]
     finally:
         await worker_d2.stop()
+        await llm_d2.aclose()
         await pacer_d2.aclose()
         await webhook_srv.aclose()
 
@@ -1297,6 +1303,7 @@ async def test_delete_during_waiting_quota_and_rollback_with_queued_waiting_task
         await client.aclose()
     finally:
         await worker1.stop()
+        await llm1.aclose()
         await pacer1.aclose()
 
     # Step B: Rollback mode (TASK_QUOTA_DEFER_ENABLED=False) after reset!
@@ -1366,5 +1373,6 @@ async def test_delete_during_waiting_quota_and_rollback_with_queued_waiting_task
         assert failed_new.defer_count == 0
     finally:
         await worker2.stop()
+        await llm2.aclose()
         await pacer2.aclose()
         await webhook_srv.aclose()

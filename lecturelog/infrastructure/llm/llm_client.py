@@ -971,14 +971,7 @@ class LlmClient:
                         prev_rpd = [
                             p
                             for p in parsed.previous_errors
-                            if p.kind == "rpd"
-                            and not (
-                                (rpd_viols := [v for v in p.violations if v.kind == "rpd"])
-                                and all(
-                                    v.quota_value is not None and v.quota_value.strip() == "0"
-                                    for v in rpd_viols
-                                )
-                            )
+                            if p.kind == "rpd" and not p.is_zero_limit
                         ]
                         if prev_rpd and parsed.kind != "rpd":
                             max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
@@ -1063,7 +1056,11 @@ class LlmClient:
                         seconds_to_midnight=self._cooldown.seconds_to_midnight(),
                         now=self._cooldown.now(),
                     )
-                    prev_rpd = [p for p in parsed_auth.previous_errors if p.kind == "rpd"]
+                    prev_rpd = [
+                        p
+                        for p in parsed_auth.previous_errors
+                        if p.kind == "rpd" and not p.is_zero_limit
+                    ]
                     if prev_rpd:
                         max_rpd_ttl = max(p.ttl_seconds for p in prev_rpd)
                         effective_ttl = await self._cooldown.mark_rate_limited(
@@ -1485,10 +1482,19 @@ class LlmClient:
         # Если цикл завершился до следующей итерации acquire (например, исчерпаны попытки
         # на последней незаблокированной модели), добираем актуальное состояние остальных
         # маршрутов из cooldown/pacer, чтобы не потерять rpd_deferrable или all_zero_limit.
-        if blocked_info is None and last_outcome != "auth_error" and safe_models:
+        if (
+            blocked_info is None
+            and last_outcome != "auth_error"
+            and safe_models
+            and (rpd_blocked_models or zero_limit_models)
+        ):
             now_dt = datetime.fromtimestamp(self._cooldown.now(), tz=UTC)
             for candidate in safe_models:
-                if candidate in rpd_blocked_models or candidate in zero_limit_models:
+                if (
+                    candidate in rpd_blocked_models
+                    or candidate in zero_limit_models
+                    or candidate in tried
+                ):
                     continue
                 cand_scope_key = (
                     self._pacer.policy.resolve_scope(
@@ -1542,8 +1548,7 @@ class LlmClient:
                         elif (
                             cand_rpd is not None
                             and cand_rpd > 0
-                            and (snap.daily_requests_used + snap.daily_requests_reserved)
-                            >= cand_rpd
+                            and snap.daily_requests_used >= cand_rpd
                         ):
                             rpd_blocked_models[candidate] = (
                                 cand_scope.key,

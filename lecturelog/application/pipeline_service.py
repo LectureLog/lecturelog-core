@@ -152,15 +152,16 @@ async def _await_uninterruptible(awaitable: Awaitable[Any]) -> Any:
     """Дождаться завершения короткой операции очистки без прерывания отложенной отменой."""
     task = asyncio.ensure_future(awaitable)
     cancelled = False
-    while True:
+    while not task.done():
         try:
-            result = await asyncio.shield(task)
-            break
+            await asyncio.shield(task)
         except asyncio.CancelledError:
             cancelled = True
-    if cancelled:
-        raise asyncio.CancelledError
-    return result
+    try:
+        return await task
+    finally:
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 def _resolve_next_retry_at(err: LlmCallError, now: datetime) -> datetime:

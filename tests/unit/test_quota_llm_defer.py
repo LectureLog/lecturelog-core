@@ -19,7 +19,11 @@ from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
 from lecturelog.infrastructure.llm.quota_pacer import GlobalQuotaPacer, QuotaAcquireBlocked
 from lecturelog.infrastructure.llm.quota_store import InMemoryQuotaStore
 from lecturelog.infrastructure.llm.rate_limit import parse_rate_limit_error
-from lecturelog.infrastructure.llm.telemetry import build_openrouter_http_client, llm_operation
+from lecturelog.infrastructure.llm.telemetry import (
+    bind_task_telemetry,
+    build_openrouter_http_client,
+    llm_operation,
+)
 
 
 class _MutableClock:
@@ -560,3 +564,42 @@ def test_extract_deferrable_rpd_error_rejects_mixed_non_rpd_exception_group():
 
     pure_rpd_group = ExceptionGroup("rpd", [rpd_err])
     assert _extract_deferrable_rpd_error(pure_rpd_group) is rpd_err
+
+
+@pytest.mark.asyncio
+async def test_llm_client_non_rpd_503_with_full_own_rpd_reservation_is_not_deferrable():
+    """При полном собственном RPD-резерве (used + reserved == rpd) 503 не маскируется под RPD."""
+    clock = _MutableClock()
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": {"message": "Service temporarily unavailable"}})
+
+    policy = QuotaPacingPolicy(
+        limits={
+            QuotaScope("default", "google/gemini-2.5-flash"): QuotaGroupLimit(
+                rpm=None, tpm=250_000, rpd=3, max_inflight=2
+            )
+        }
+    )
+    cd = ModelCooldown(time_func=clock.epoch)
+    pacer = GlobalQuotaPacer(
+        store=InMemoryQuotaStore(clock=clock), policy=policy, cooldown=cd, clock=clock.epoch
+    )
+    llm, sdk = _build_client(handler, pacer=pacer, clock=clock, max_attempts=2)
+    try:
+        await llm.reserve_task_budget(
+            task_id="task-full-rpd",
+            models=["google/gemini-2.5-flash"],
+            required_requests=3,
+        )
+        with (
+            bind_task_telemetry("task-full-rpd"),
+            llm_operation(stage="render", work_unit="section:0", optional=False),
+            pytest.raises(LlmCallError) as exc_info,
+        ):
+            await llm.call("prompt", models=["google/gemini-2.5-flash"])
+        assert exc_info.value.rpd_deferrable is False
+        assert exc_info.value.outcome != "quota_blocked"
+    finally:
+        await sdk.close()
+        await pacer.aclose()
