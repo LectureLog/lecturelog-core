@@ -1500,8 +1500,11 @@ async def run_experiment(
             live_llm_cfg = (
                 LlmConfig(OPENROUTER_API_KEY=live_api_key) if live_api_key else LlmConfig()
             )
-            frames_cfg = FramesConfig()
             required_csv = ",".join(sorted(_required_models_for_experiment(cfg)))
+            frames_cfg = FramesConfig(
+                LLM_MODELS_VIDEO_SLIDES=required_csv,
+                LLM_MODELS_FRAMES_CLASSIFY=required_csv,
+            )
             probe_llm_cfg = LlmConfig(
                 OPENROUTER_API_KEY=live_llm_cfg.openrouter_key,
                 OPENROUTER_BASE_URL=live_base_url if live_api_key else live_llm_cfg.base_url,
@@ -1509,6 +1512,10 @@ async def run_experiment(
                 LLM_MODELS_SUBSPLIT=required_csv,
                 LLM_MODELS_RENDER=required_csv,
                 LLM_MODELS_SLIDE_MATCH=required_csv,
+                LLM_MODELS_SLIDE_MATCH_LEGACY_PASS1=required_csv,
+                LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2=required_csv,
+                LLM_MODELS_SLIDE_CATALOG=required_csv,
+                LLM_MODELS_SLIDE_VERIFY=required_csv,
             )
             preflight_report = await run_byok_preflight(
                 probe_llm_cfg,

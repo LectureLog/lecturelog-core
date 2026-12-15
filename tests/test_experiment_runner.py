@@ -904,6 +904,97 @@ async def test_live_mode_probes_experiment_models_and_uses_env_pacing_policy(
 
 
 @pytest.mark.asyncio
+async def test_live_auto_preflight_scopes_probes_to_required_experiment_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import httpx
+
+    from lecturelog.benchmarks.experiment_runner import build_default_mock_transport
+
+    srt = tmp_path / "lecture.srt"
+    srt.write_text(_SAMPLE_SRT, encoding="utf-8")
+    monkeypatch.setenv("LLM_MODELS_FRAMES_CLASSIFY", "google/gemini-3.6-flash")
+    monkeypatch.setenv("LLM_MODELS_SLIDE_CATALOG", "google/gemini-3.6-flash")
+    monkeypatch.setenv(
+        "LLM_QUOTA_LIMITS_JSON",
+        json.dumps({"default::gemini-3.5-flash-lite": {"rpm": 30, "tpm": 500000, "rpd": 50}}),
+    )
+
+    probed_models: list[str] = []
+
+    def _preflight_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/key"):
+            return httpx.Response(200, json={"data": {"is_free_tier": False}})
+        if "/endpoints" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "endpoints": [
+                            {
+                                "tag": "google-ai-studio",
+                                "status": 0,
+                                "structured_outputs": True,
+                                "provider_name": "Google AI Studio",
+                            }
+                        ]
+                    }
+                },
+            )
+        if path.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            probed_models.append(body["model"])
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"gen-scoped-{len(probed_models)}",
+                    "choices": [{"message": {"content": "OK"}}],
+                },
+            )
+        if path.endswith("/generation"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "is_byok": True,
+                        "provider_name": "Google AI Studio",
+                        "cost": 0.0,
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = ExperimentConfig(
+        experiment_id="exp-live-scoped-probe",
+        stage="plan",
+        execution_mode="live",
+        allow_live=True,
+        output_dir=tmp_path / "live_scoped_out",
+        lectures=[LectureInputSpec(lecture_id="dev-1", srt_path=srt)],
+        variants=[
+            VariantConfig(
+                name="exp_lite_plan",
+                role="experiment",
+                split_models=["google/gemini-3.5-flash-lite"],
+                subsplit_models=["google/gemini-3.5-flash-lite"],
+            ),
+        ],
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_preflight_handler)) as pf_client:
+        state = await run_experiment(
+            cfg,
+            live_api_key="sk-or-v1-test-key",
+            preflight_http_client=pf_client,
+            quota_store=InMemoryQuotaStore(),
+            transport_factory=lambda _l, _v: build_default_mock_transport(),
+        )
+    assert state.series_status == "completed"
+    assert probed_models == ["google/gemini-3.5-flash-lite"]
+
+
+@pytest.mark.asyncio
 async def test_variant_config_supports_unified_plan_and_paired_render_with_safe_defaults(
     tmp_path: Path,
 ):

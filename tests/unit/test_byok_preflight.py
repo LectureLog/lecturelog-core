@@ -318,6 +318,169 @@ async def test_preflight_live_probe_fails_when_generation_reports_nonzero_cost(m
 
 
 @pytest.mark.asyncio
+async def test_preflight_live_probe_retries_generation_404_and_succeeds_on_200(monkeypatch):
+    llm_cfg, frames_cfg = _configs(monkeypatch)
+    generation_attempts: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/key"):
+            return _key_response()
+        if request.url.path.endswith("/endpoints"):
+            return _endpoints_response()
+        if request.url.path.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"gen-{body['model']}",
+                    "choices": [{"message": {"content": "OK"}}],
+                },
+            )
+        if request.url.path.endswith("/generation"):
+            gen_id = request.url.params["id"]
+            generation_attempts[gen_id] = generation_attempts.get(gen_id, 0) + 1
+            if generation_attempts[gen_id] == 1:
+                return httpx.Response(
+                    404,
+                    json={"error": {"message": f"Generation {gen_id} not found"}},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": gen_id,
+                        "is_byok": True,
+                        "provider_name": "Google AI Studio",
+                        "cost": 0,
+                    }
+                },
+            )
+        raise AssertionError(f"Неожиданный путь: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        report = await run_byok_preflight(
+            llm_cfg,
+            frames_cfg,
+            live_probe=True,
+            http_client=client,
+            generation_retry_delays=(0.0, 0.0),
+        )
+
+    assert report.route_confirmed is True
+    assert report.ready_for_live_run is True
+    assert report.errors == ()
+    assert generation_attempts == {
+        "gen-google/gemini-3.6-flash": 2,
+        "gen-google/gemini-3.5-flash-lite": 2,
+    }
+
+
+@pytest.mark.asyncio
+async def test_preflight_live_probe_falls_back_to_completions_body_when_generation_404_persists(
+    monkeypatch,
+):
+    llm_cfg, frames_cfg = _configs(monkeypatch)
+    generation_attempts: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/key"):
+            return _key_response()
+        if request.url.path.endswith("/endpoints"):
+            return _endpoints_response()
+        if request.url.path.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"gen-{body['model']}",
+                    "provider": "Google AI Studio",
+                    "usage": {"is_byok": True, "cost": 0},
+                    "choices": [{"message": {"content": "OK"}}],
+                },
+            )
+        if request.url.path.endswith("/generation"):
+            gen_id = request.url.params["id"]
+            generation_attempts[gen_id] = generation_attempts.get(gen_id, 0) + 1
+            return httpx.Response(
+                404,
+                json={"error": {"message": f"Generation {gen_id} not found"}},
+            )
+        raise AssertionError(f"Неожиданный путь: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        report = await run_byok_preflight(
+            llm_cfg,
+            frames_cfg,
+            live_probe=True,
+            http_client=client,
+            generation_retry_delays=(0.0, 0.0),
+        )
+
+    assert report.route_confirmed is True
+    assert report.ready_for_live_run is True
+    assert report.errors == ()
+    assert generation_attempts == {
+        "gen-google/gemini-3.6-flash": 3,
+        "gen-google/gemini-3.5-flash-lite": 3,
+    }
+    assert all(
+        check.ok
+        and check.is_byok is True
+        and check.provider_name == "Google AI Studio"
+        and check.cost == 0.0
+        for check in report.checks
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "completions_extra",
+    [
+        {"provider": "Google AI Studio", "usage": {"is_byok": False, "cost": 0}},
+        {"provider": "Google AI Studio", "usage": {"is_byok": True, "cost": 0.001}},
+        {"provider": "Google Vertex", "usage": {"is_byok": True, "cost": 0}},
+        {},
+    ],
+)
+async def test_preflight_live_probe_fails_closed_on_generation_404_with_bad_completions_metadata(
+    monkeypatch,
+    completions_extra,
+):
+    llm_cfg, frames_cfg = _configs(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/key"):
+            return _key_response()
+        if request.url.path.endswith("/endpoints"):
+            return _endpoints_response()
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "gen-fallback-fail",
+                    "choices": [{"message": {"content": "OK"}}],
+                    **completions_extra,
+                },
+            )
+        if request.url.path.endswith("/generation"):
+            return httpx.Response(404, json={"error": {"message": "Generation not found"}})
+        raise AssertionError(f"Неожиданный путь: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        report = await run_byok_preflight(
+            llm_cfg,
+            frames_cfg,
+            live_probe=True,
+            http_client=client,
+            generation_retry_delays=(),
+        )
+
+    assert report.route_confirmed is False
+    assert report.ready_for_live_run is False
+    assert report.errors
+
+
+@pytest.mark.asyncio
 async def test_preflight_fails_on_401_without_leaking_key(monkeypatch):
     llm_cfg, frames_cfg = _configs(monkeypatch)
 

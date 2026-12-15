@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -398,6 +399,7 @@ async def _probe_model(
     api_key: str,
     model: str,
     endpoint_check: ModelPreflightResult,
+    generation_retry_delays: tuple[float, ...] = (0.5, 1.0),
 ) -> ModelPreflightResult:
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -454,16 +456,107 @@ async def _probe_model(
     if not isinstance(generation_id, str) or not generation_id.strip():
         return _fail("в ответе отсутствует generation id — невозможно подтвердить BYOK")
 
-    generation_url = f"{base_url.rstrip('/')}/generation"
-    try:
-        gen_resp = await client.get(
-            generation_url,
-            headers={"Authorization": f"Bearer {api_key}"},
-            params={"id": generation_id},
+    def _validate_byok_fields(
+        *,
+        is_byok: Any,
+        provider_name: Any,
+        cost_source: dict[str, Any],
+        source_label: str,
+        generation_id: str,
+    ) -> ModelPreflightResult:
+        provider_str = provider_name if isinstance(provider_name, str) else None
+        provider_normalized = provider_str.strip().lower() if provider_str is not None else ""
+        cost_val, has_positive_cost = _extract_generation_cost(cost_source)
+
+        if is_byok is not True:
+            return _fail(
+                (
+                    f"маршрут не подтвердил is_byok=true ({source_label}) — включите Never use "
+                    "shared capacity (отключите fallback на кредиты OpenRouter) в настройках BYOK"
+                ),
+                is_byok=is_byok if isinstance(is_byok, bool) else None,
+                provider_name=provider_str,
+                generation_id=generation_id,
+                cost=cost_val,
+            )
+
+        if provider_normalized not in _ALLOWED_PROVIDER_NAMES:
+            return _fail(
+                f"неожиданный провайдер {provider_name!r} ({source_label}); "
+                "ожидался Google AI Studio",
+                is_byok=True,
+                provider_name=provider_str,
+                generation_id=generation_id,
+                cost=cost_val,
+            )
+
+        if has_positive_cost:
+            return _fail(
+                (
+                    f"маршрут списал стоимость OpenRouter (cost={cost_val}) вместо нулевого BYOK "
+                    f"({source_label}) — проверьте настройку Never use shared capacity в OpenRouter"
+                ),
+                is_byok=True,
+                provider_name=provider_str,
+                generation_id=generation_id,
+                cost=cost_val,
+            )
+
+        return ModelPreflightResult(
+            model=model,
+            ok=True,
+            endpoint_ok=endpoint_check.endpoint_ok,
+            endpoint_tag=endpoint_check.endpoint_tag,
+            endpoint_status=endpoint_check.endpoint_status,
+            structured_outputs=endpoint_check.structured_outputs,
+            is_byok=True,
+            provider_name=provider_str,
+            generation_id=generation_id,
+            cost=cost_val,
         )
-    except httpx.HTTPError as error:
-        return _fail(
-            f"не удалось запросить /generation для подтверждения BYOK: {error}",
+
+    generation_url = f"{base_url.rstrip('/')}/generation"
+    gen_resp: httpx.Response | None = None
+    for attempt in range(len(generation_retry_delays) + 1):
+        if attempt > 0:
+            delay = generation_retry_delays[attempt - 1]
+            if delay > 0:
+                await asyncio.sleep(delay)
+        try:
+            gen_resp = await client.get(
+                generation_url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                params={"id": generation_id},
+            )
+        except httpx.HTTPError as error:
+            return _fail(
+                f"не удалось запросить /generation для подтверждения BYOK: {error}",
+                generation_id=generation_id,
+            )
+        if gen_resp.status_code != 404:
+            break
+
+    assert gen_resp is not None
+    if gen_resp.status_code == 404:
+        usage = body.get("usage")
+        provider_name = body.get("provider")
+        if (
+            not isinstance(usage, dict)
+            or not isinstance(provider_name, str)
+            or not provider_name.strip()
+        ):
+            return _fail(
+                "не удалось подтвердить BYOK через /generation "
+                f"({_extract_error_message(gen_resp)}) "
+                "и в ответе /chat/completions отсутствуют usage/provider",
+                provider_name=provider_name if isinstance(provider_name, str) else None,
+                generation_id=generation_id,
+            )
+        return _validate_byok_fields(
+            is_byok=usage.get("is_byok"),
+            provider_name=provider_name,
+            cost_source=usage,
+            source_label="/chat/completions",
             generation_id=generation_id,
         )
 
@@ -482,55 +575,12 @@ async def _probe_model(
     if not isinstance(data, dict):
         return _fail("неожиданный формат метаданных /generation", generation_id=generation_id)
 
-    is_byok = data.get("is_byok")
-    provider_name = data.get("provider_name")
-    provider_normalized = provider_name.strip().lower() if isinstance(provider_name, str) else ""
-    cost_val, has_positive_cost = _extract_generation_cost(data)
-
-    if is_byok is not True:
-        return _fail(
-            (
-                "маршрут не подтвердил is_byok=true — включите Never use shared capacity "
-                "(отключите fallback на кредиты OpenRouter) в настройках BYOK"
-            ),
-            is_byok=is_byok if isinstance(is_byok, bool) else None,
-            provider_name=provider_name if isinstance(provider_name, str) else None,
-            generation_id=generation_id,
-            cost=cost_val,
-        )
-
-    if provider_normalized not in _ALLOWED_PROVIDER_NAMES:
-        return _fail(
-            f"неожиданный провайдер {provider_name!r}; ожидался Google AI Studio",
-            is_byok=True,
-            provider_name=provider_name if isinstance(provider_name, str) else None,
-            generation_id=generation_id,
-            cost=cost_val,
-        )
-
-    if has_positive_cost:
-        return _fail(
-            (
-                f"маршрут списал стоимость OpenRouter (cost={cost_val}) вместо нулевого BYOK — "
-                "проверьте настройку Never use shared capacity в OpenRouter"
-            ),
-            is_byok=True,
-            provider_name=provider_name,
-            generation_id=generation_id,
-            cost=cost_val,
-        )
-
-    return ModelPreflightResult(
-        model=model,
-        ok=True,
-        endpoint_ok=endpoint_check.endpoint_ok,
-        endpoint_tag=endpoint_check.endpoint_tag,
-        endpoint_status=endpoint_check.endpoint_status,
-        structured_outputs=endpoint_check.structured_outputs,
-        is_byok=True,
-        provider_name=provider_name,
+    return _validate_byok_fields(
+        is_byok=data.get("is_byok"),
+        provider_name=data.get("provider_name"),
+        cost_source=data,
+        source_label="/generation",
         generation_id=generation_id,
-        cost=cost_val,
     )
 
 
@@ -542,6 +592,7 @@ async def run_byok_preflight(
     live_probe: bool = False,
     http_client: httpx.AsyncClient | None = None,
     timeout_s: float = 30.0,
+    generation_retry_delays: tuple[float, ...] = (0.5, 1.0),
 ) -> PreflightReport:
     """Выполнить preflight: конфиг, read-only каталог OpenRouter и опционально live-пробу BYOK."""
     stage_models = collect_stage_models(llm_cfg, frames_cfg)
@@ -635,6 +686,7 @@ async def run_byok_preflight(
                 api_key=llm_cfg.openrouter_key,
                 model=endpoint_check.model,
                 endpoint_check=endpoint_check,
+                generation_retry_delays=generation_retry_delays,
             )
             for endpoint_check in endpoint_checks
         ]
