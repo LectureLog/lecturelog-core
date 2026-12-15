@@ -280,6 +280,8 @@ class PostgresTaskRepository(TaskRepository):
                     TaskRow.status == TaskStatus.PROCESSING.value,
                     TaskRow.owner_id == owner_id,
                     TaskRow.lease_token == lease_token,
+                    TaskRow.lease_expires_at.is_not(None),
+                    TaskRow.lease_expires_at > current,
                 )
                 .values(lease_expires_at=expires_at, updated_at=current)
             )
@@ -342,6 +344,8 @@ class PostgresTaskRepository(TaskRepository):
             values["defer_reason"] = None
             values["deferred_quota_scope"] = None
             values["next_retry_at"] = None
+        if task.status == TaskStatus.FAILED:
+            values["result_path"] = None
 
         async with self._session_factory() as session:
             result = await session.execute(
@@ -352,6 +356,8 @@ class PostgresTaskRepository(TaskRepository):
                     TaskRow.status.not_in(_TERMINAL_VALUES),
                     TaskRow.owner_id == owner_id,
                     TaskRow.lease_token == lease_token,
+                    TaskRow.lease_expires_at.is_not(None),
+                    TaskRow.lease_expires_at > current,
                 )
                 .values(**values)
             )
@@ -387,6 +393,8 @@ class PostgresTaskRepository(TaskRepository):
                 [
                     TaskRow.owner_id == owner_id,
                     TaskRow.lease_token == lease_token,
+                    TaskRow.lease_expires_at.is_not(None),
+                    TaskRow.lease_expires_at > current,
                 ]
             )
         values: dict[str, object] = {
@@ -477,14 +485,15 @@ class PostgresTaskRepository(TaskRepository):
             return row_to_task(row) if row is not None else None
 
     async def mark_stale_as_interrupted(self, *, now: datetime | None = None) -> int:
-        # Прежняя семантика INTERRUPTED сохраняется только для старых задач без input_manifest
-        # и без действующей аренды; восстановимые задачи и активные владельцы не прерываются.
+        # Прежняя семантика INTERRUPTED сохраняется для старых задач (PENDING/PROCESSING)
+        # без input_manifest и без действующей аренды; восстановимые задачи и активные
+        # владельцы не прерываются.
         current = _as_utc(now) or _utcnow()
         async with self._session_factory() as session:
             result = await session.execute(
                 sa_update(TaskRow)
                 .where(
-                    TaskRow.status == TaskStatus.PROCESSING.value,
+                    TaskRow.status.in_((TaskStatus.PENDING.value, TaskStatus.PROCESSING.value)),
                     _MANIFEST_MISSING,
                     TaskRow.deleted_at.is_(None),
                     _lease_free_clause(current),
@@ -553,12 +562,14 @@ class PostgresTaskRepository(TaskRepository):
             TaskRow.task_id == checkpoint.task_id,
             TaskRow.deleted_at.is_(None),
         ]
-        if owner_id is not None and lease_token is not None:
+        if owner_id is not None or lease_token is not None:
             where_clauses.extend(
                 [
                     TaskRow.status.not_in(_TERMINAL_VALUES),
                     TaskRow.owner_id == owner_id,
                     TaskRow.lease_token == lease_token,
+                    TaskRow.lease_expires_at.is_not(None),
+                    TaskRow.lease_expires_at > current,
                 ]
             )
 

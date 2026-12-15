@@ -286,7 +286,7 @@ async def test_defer_for_quota_fenced_and_second_deferral_preserves_deadline(rep
     claimed = await repo.try_claim(
         "q1",
         "worker-1",
-        timedelta(seconds=60),
+        timedelta(hours=3),
         now=t0,
         default_deadline=timedelta(hours=48),
     )
@@ -364,7 +364,7 @@ async def test_defer_for_quota_fenced_and_second_deferral_preserves_deadline(rep
     assert await repo.try_claim("q1", "worker-2", timedelta(seconds=60), now=next_retry_1) is None
 
     # At next_retry_at -> claimed once.
-    resumed = await repo.claim_next_recoverable("worker-2", timedelta(seconds=60), now=next_retry_1)
+    resumed = await repo.claim_next_recoverable("worker-2", timedelta(minutes=10), now=next_retry_1)
     assert resumed is not None
     assert resumed.task_id == "q1"
     assert resumed.status == TaskStatus.PROCESSING
@@ -512,3 +512,162 @@ async def test_update_and_update_fenced_clear_defer_fields_on_done_and_stale_ign
     # Audit counters preserved.
     assert done_fenced.defer_count == 1
     assert done_fenced.first_deferred_at == t0 - timedelta(hours=1)
+
+
+@pytest.mark.asyncio
+async def test_fenced_writes_reject_exact_expiry_boundary_and_stale_tokens(repo):
+    from lecturelog.domain.checkpoints import TaskCheckpoint
+
+    t0 = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+    sample_cp = TaskCheckpoint(
+        task_id="fence-edge",
+        stage="transcribe",
+        unit_key="srt",
+        fingerprint="fp-1",
+        artifact_key="tasks/fence-edge/checkpoints/transcribe/transcript.srt",
+        artifact_sha256="a" * 64,
+        artifact_size_bytes=10,
+    )
+    lease_ttl = timedelta(seconds=60)
+    exact_expiry = t0 + lease_ttl
+    past_expiry = exact_expiry + timedelta(seconds=1)
+
+    task = Task(task_id="fence-edge", source_kind="audio", input_manifest=_sample_manifest())
+    await repo.create(task)
+    claimed = await repo.try_claim("fence-edge", "worker-1", lease_ttl, now=t0)
+    assert claimed is not None
+    assert claimed.lease_expires_at == exact_expiry
+
+    # За 1 секунду до истечения — аренда активна.
+    assert (
+        await repo.is_lease_active(
+            "fence-edge",
+            owner_id="worker-1",
+            lease_token=1,
+            now=exact_expiry - timedelta(seconds=1),
+        )
+        is True
+    )
+
+    # На точной границе lease_expires_at == now и после ВСЕ fenced-методы отклоняют запись.
+    for expired_now in (exact_expiry, past_expiry):
+        assert (
+            await repo.is_lease_active(
+                "fence-edge", owner_id="worker-1", lease_token=1, now=expired_now
+            )
+            is False
+        )
+        assert (
+            await repo.renew_lease(
+                "fence-edge",
+                owner_id="worker-1",
+                lease_token=1,
+                lease_duration=lease_ttl,
+                now=expired_now,
+            )
+            is None
+        )
+        claimed.progress_pct = 55
+        assert (
+            await repo.update_fenced(claimed, owner_id="worker-1", lease_token=1, now=expired_now)
+            is False
+        )
+        assert (
+            await repo.save_checkpoint_fenced(
+                sample_cp,
+                owner_id="worker-1",
+                lease_token=1,
+                now=expired_now,
+            )
+            is False
+        )
+        assert (
+            await repo.defer_for_quota_fenced(
+                claimed,
+                owner_id="worker-1",
+                lease_token=1,
+                reason="rpd_exhausted",
+                quota_scope="default:gemini-2.5-pro",
+                next_retry_at=expired_now + timedelta(hours=1),
+                wait_deadline_duration=timedelta(hours=48),
+                now=expired_now,
+            )
+            is None
+        )
+
+    # После перехвата новым владельцем старый токен отклоняется даже с «ранним» now.
+    reclaimed = await repo.try_claim("fence-edge", "worker-2", lease_ttl, now=exact_expiry)
+    assert reclaimed is not None
+    assert reclaimed.lease_token == 2
+    assert await repo.update_fenced(claimed, owner_id="worker-1", lease_token=1, now=t0) is False
+    assert (
+        await repo.save_checkpoint_fenced(
+            sample_cp,
+            owner_id="worker-1",
+            lease_token=1,
+            now=t0,
+        )
+        is False
+    )
+    assert (
+        await repo.renew_lease(
+            "fence-edge", owner_id="worker-1", lease_token=1, lease_duration=lease_ttl, now=t0
+        )
+        is None
+    )
+
+    # Новый владелец успешно пишет; перевод в FAILED принудительно обнуляет result_path.
+    reclaimed.status = TaskStatus.FAILED
+    reclaimed.result_path = "results/fence-edge/stale/"
+    reclaimed.error = "boom"
+    assert (
+        await repo.update_fenced(
+            reclaimed, owner_id="worker-2", lease_token=2, now=exact_expiry + timedelta(seconds=5)
+        )
+        is True
+    )
+    failed = await repo.get("fence-edge")
+    assert failed is not None
+    assert failed.status == TaskStatus.FAILED
+    assert failed.result_path is None
+
+
+@pytest.mark.asyncio
+async def test_mark_stale_as_interrupted_covers_legacy_pending_and_processing(repo):
+    t0 = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+
+    # Legacy задачи без input_manifest (PENDING/PROCESSING без активной аренды) -> INTERRUPTED.
+    await repo.create(Task(task_id="legacy-pend", source_kind="audio", status=TaskStatus.PENDING))
+    await repo.create(
+        Task(task_id="legacy-proc", source_kind="audio", status=TaskStatus.PROCESSING)
+    )
+    # Активная аренда без input_manifest -> НЕ трогаем.
+    await repo.create(Task(task_id="legacy-active", source_kind="audio", status=TaskStatus.PENDING))
+    assert (
+        await repo.try_claim("legacy-active", "worker-1", timedelta(seconds=60), now=t0) is not None
+    )
+    # Durable задачи с input_manifest (PENDING и PROCESSING) -> НЕ трогаем.
+    await repo.create(
+        Task(
+            task_id="durable-pend",
+            source_kind="audio",
+            status=TaskStatus.PENDING,
+            input_manifest=_sample_manifest(),
+        )
+    )
+    await repo.create(
+        Task(
+            task_id="durable-proc",
+            source_kind="audio",
+            status=TaskStatus.PROCESSING,
+            input_manifest=_sample_manifest(),
+        )
+    )
+
+    count = await repo.mark_stale_as_interrupted(now=t0 + timedelta(seconds=10))
+    assert count == 2
+    assert (await repo.get("legacy-pend")).status == TaskStatus.INTERRUPTED
+    assert (await repo.get("legacy-proc")).status == TaskStatus.INTERRUPTED
+    assert (await repo.get("legacy-active")).status == TaskStatus.PROCESSING
+    assert (await repo.get("durable-pend")).status == TaskStatus.PENDING
+    assert (await repo.get("durable-proc")).status == TaskStatus.PROCESSING

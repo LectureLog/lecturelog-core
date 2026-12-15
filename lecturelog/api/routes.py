@@ -48,7 +48,10 @@ from lecturelog.domain.exceptions import (
     ResultNotReady,
     TranscribeFailed,
 )
-from lecturelog.infrastructure.export.structure import transcript_result_key
+from lecturelog.infrastructure.export.structure import (
+    is_valid_task_result_prefix,
+    transcript_result_key,
+)
 from lecturelog.infrastructure.export.zip_utils import zip_dir
 from lecturelog.infrastructure.media.url_utils import is_url
 from lecturelog.infrastructure.srt import srt_to_plain_text
@@ -76,18 +79,22 @@ def _safe_filename(filename: str) -> str:
 
 
 async def _assemble_result_zip(storage, prefix: str, dest_dir: Path) -> Path:
-    """Собрать zip результата НА ЛЕТУ из объектов под префиксом results/<id>/.
+    """Собрать zip результата НА ЛЕТУ из объектов output/ под префиксом результата.
 
-    Листит ключи, скачивает их в dest_dir/output (arcname без префикса -> output/...),
-    зипует. Пустой листинг -> ResultNotReady (объекты ещё не залиты). dest_dir уникален
-    на запрос (вызывающий чистит его целиком). Возвращает путь к собранному zip.
+    Листит ключи строго под <prefix>/output/ (исключая чужие attempts/ при legacy-префиксе),
+    скачивает их в dest_dir/src/output/... и зипует. Пустой листинг -> ResultNotReady.
     """
-    keys = await storage.list_keys(prefix)
+    prefix_norm = prefix.rstrip("/") + "/"
+    output_prefix = f"{prefix_norm}output/"
+    keys = await storage.list_keys(output_prefix)
     if not keys:
         raise ResultNotReady(prefix)
     src_root = dest_dir / "src"
     for key in keys:
-        rel = key[len(prefix) :]  # results/<id>/output/... -> output/...
+        rel = key[len(prefix_norm) :]  # <prefix>/output/... -> output/...
+        rel_path = PurePosixPath(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            continue
         await storage.download_file(key, src_root / rel)
     zip_path = dest_dir / "result.zip"
     zip_dir(src_root / "output", zip_path, base=src_root)
@@ -101,7 +108,11 @@ async def _assemble_result_zip(storage, prefix: str, dest_dir: Path) -> Path:
     description="Принимает ровно один источник: audio | video | video_url | s3_key.",
     tags=["tasks"],
     responses={
-        400: {"model": ErrorResponse, "description": "Некорректный или неоднозначный источник"}
+        400: {"model": ErrorResponse, "description": "Некорректный или неоднозначный источник"},
+        503: {
+            "model": ErrorResponse,
+            "description": "Не удалось сохранить входные данные в хранилище или БД",
+        },
     },
 )
 async def create_task(
@@ -356,12 +367,25 @@ async def get_task_transcript(
 
     if not result.ready and task.status == TaskStatus.DONE:
         # Успешная задача уже очищена worker-ом: SRT хранится в MinIO вместе с
-        # результатом. Для старых задач с ещё живым scratch сработал путь выше.
+        # результатом (в попытке победителя или в legacy-префиксе results/<id>/).
+        candidate_keys: list[str] = []
+        if is_valid_task_result_prefix(task_id, task.result_path):
+            candidate_keys.append(transcript_result_key(task_id, result_prefix=task.result_path))
+        legacy_key = transcript_result_key(task_id)
+        if legacy_key not in candidate_keys:
+            candidate_keys.append(legacy_key)
+
         tmp_dir = work_dir / "results_tmp" / task_id / uuid4().hex
         srt_path = tmp_dir / "transcript.srt"
-        try:
-            await storage.download_file(transcript_result_key(task_id), srt_path)
-        except Exception:
+        downloaded = False
+        for key in candidate_keys:
+            try:
+                await storage.download_file(key, srt_path)
+            except Exception:
+                continue
+            downloaded = True
+            break
+        if not downloaded:
             shutil.rmtree(tmp_dir, ignore_errors=True)
         else:
             if format == "srt":
@@ -379,16 +403,10 @@ async def get_task_transcript(
                 headers={"Content-Disposition": 'attachment; filename="transcript.txt"'},
             )
 
-    if not result.ready and task.status == TaskStatus.FAILED:
-        # Упавшая задача транскрипт не получит: не маскируем под in_progress.
-        return JSONResponse(
-            status_code=410,
-            content={"error": "transcript_unavailable", "detail": task.error},
-        )
-
     if not result.ready and task.checkpoints:
         # Фоллбэк при потере локального work_dir (рестарт/перезапуск воркера):
-        # читаем проверенный транскрипт из чекпоинта текущей задачи.
+        # читаем проверенный транскрипт из чекпоинта текущей задачи (включая FAILED
+        # после STT до истечения TTL, пока чекпоинт ещё существует и верифицирован).
         task_checkpoints = parse_task_checkpoints(task.checkpoints)
         transcript_ref = task_checkpoints.transcript
         if transcript_ref is not None and is_valid_checkpoint_key(
@@ -423,6 +441,13 @@ async def get_task_transcript(
                     media_type="text/plain; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="transcript.txt"'},
                 )
+
+    if not result.ready and task.status == TaskStatus.FAILED:
+        # Упавшая задача без доступного верифицированного транскрипта: не маскируем под 202.
+        return JSONResponse(
+            status_code=410,
+            content={"error": "transcript_unavailable", "detail": task.error},
+        )
 
     if not result.ready:
         return JSONResponse(

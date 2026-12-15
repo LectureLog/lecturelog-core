@@ -11,10 +11,11 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import openai
 
-from lecturelog.application.checkpoints import TaskCheckpointSession
+from lecturelog.application.checkpoints import TaskCheckpointSession, _is_transient_db_error
 from lecturelog.application.durable_inputs import (
     TaskInputStore,
     parse_manifest,
@@ -66,7 +67,13 @@ from lecturelog.domain.slides import (
     StructurizeContext,
     StructurizeResult,
 )
-from lecturelog.infrastructure.export.structure import build_structure, result_key
+from lecturelog.infrastructure.export.structure import (
+    attempt_results_prefix,
+    build_structure,
+    result_key,
+    structure_result_key,
+    task_results_prefix,
+)
 from lecturelog.infrastructure.export.zip_utils import zip_dir
 from lecturelog.infrastructure.frames.binding import bind_frames_to_sections
 from lecturelog.infrastructure.frames.checkpoints import VideoFrameCheckpointStore
@@ -237,6 +244,9 @@ class PipelineService:
         quota_defer_enabled: bool = True,
         quota_wait_deadline: timedelta = timedelta(hours=48),
         quota_pacer: Any | None = None,
+        db_retry_attempts: int = 4,
+        db_retry_base_delay_s: float = 0.2,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self._repo = repository
         self._transcriber = transcriber
@@ -256,6 +266,9 @@ class PipelineService:
         self._quota_defer_enabled = quota_defer_enabled
         self._quota_wait_deadline = quota_wait_deadline
         self._quota_pacer = quota_pacer
+        self._db_retry_attempts = max(1, int(db_retry_attempts))
+        self._db_retry_base_delay_s = max(0.0, float(db_retry_base_delay_s))
+        self._sleep = sleep
 
     async def _release_task_rpd_reservation(self, task_id: str) -> None:
         """Best-effort освобождение суточного RPD-резерва задачи при откладывании/отказе."""
@@ -269,19 +282,74 @@ class PipelineService:
             with contextlib.suppress(Exception):
                 await _await_uninterruptible(self._structurizer.release_task_budget(task_id))
 
+    async def _verify_done_committed(self, task_id: str, expected_result_path: str) -> bool:
+        """Проверить факт уже зафиксированного DONE нашей попытки (commit-then-lost-ack)."""
+        existing = await self._repo.get(task_id)
+        return (
+            existing is not None
+            and existing.status == TaskStatus.DONE
+            and existing.result_path == expected_result_path
+        )
+
     async def _persist_task(self, task: Task, lease: TaskLease | None) -> None:
-        """Зафиксировать состояние задачи; при наличии аренды — с fencing-проверкой в БД."""
-        if lease is not None and hasattr(self._repo, "update_fenced"):
-            ok = await self._repo.update_fenced(
-                task,
-                owner_id=lease.owner_id,
-                lease_token=lease.lease_token,
-                now=self._clock(),
-            )
-            if not ok:
-                raise TaskOwnershipLost(task.task_id, lease.owner_id, lease.lease_token)
-            return
-        await self._repo.update(task)
+        """Зафиксировать состояние задачи; при наличии аренды — с fencing и ретраем на сбой БД."""
+        use_fenced = lease is not None and hasattr(self._repo, "update_fenced")
+        had_transient_error = False
+        for attempt in range(1, self._db_retry_attempts + 1):
+            try:
+                if use_fenced and lease is not None:
+                    ok = await self._repo.update_fenced(
+                        task,
+                        owner_id=lease.owner_id,
+                        lease_token=lease.lease_token,
+                        now=self._clock(),
+                    )
+                    if ok:
+                        return
+                    if (
+                        had_transient_error
+                        and task.status == TaskStatus.DONE
+                        and task.result_path
+                        and await self._verify_done_committed(task.task_id, task.result_path)
+                    ):
+                        logger.info(
+                            "Фиксация DONE для task=%s уже состоялась на предыдущей попытке "
+                            "(commit-then-lost-ack), подтверждено чтением БД",
+                            task.task_id,
+                        )
+                        return
+                    raise TaskOwnershipLost(task.task_id, lease.owner_id, lease.lease_token)
+                await self._repo.update(task)
+                return
+            except Exception as exc:
+                if not _is_transient_db_error(exc):
+                    raise
+                had_transient_error = True
+                if attempt < self._db_retry_attempts:
+                    delay = self._db_retry_base_delay_s * (2 ** (attempt - 1))
+                    logger.warning(
+                        "Временный сбой БД при сохранении task=%s status=%s "
+                        "(попытка %d/%d), повтор через %.2fs: %s",
+                        task.task_id,
+                        task.status.value,
+                        attempt,
+                        self._db_retry_attempts,
+                        delay,
+                        exc,
+                    )
+                    if delay > 0:
+                        await self._sleep(delay)
+                    continue
+                if task.status == TaskStatus.DONE and task.result_path:
+                    with contextlib.suppress(Exception):
+                        if await self._verify_done_committed(task.task_id, task.result_path):
+                            logger.info(
+                                "Фиксация DONE для task=%s подтверждена чтением БД "
+                                "после последнего транзиентного сбоя",
+                                task.task_id,
+                            )
+                            return
+                raise
 
     async def _ensure_lease_active(self, task_id: str, lease: TaskLease | None) -> None:
         """Проверить действующее право владения до записи новых объектов в хранилище."""
@@ -295,6 +363,60 @@ class PipelineService:
         )
         if not active:
             raise TaskOwnershipLost(task_id, lease.owner_id, lease.lease_token)
+
+    async def _delete_attempt_prefix_best_effort(self, attempt_prefix: str | None) -> None:
+        if self._storage is None or not attempt_prefix:
+            return
+        with contextlib.suppress(Exception):
+            await _await_uninterruptible(self._storage.delete_prefix(attempt_prefix))
+
+    async def _cleanup_lost_attempt_artifacts(
+        self, task_id: str, attempt_prefix: str | None
+    ) -> None:
+        """При утрате владения: если задача удалена — чистим всё; иначе только СВОЮ попытку."""
+        if self._storage is None:
+            return
+        try:
+            existing = await self._repo.get(task_id)
+        except Exception:  # noqa: BLE001
+            return
+        if existing is None:
+            with contextlib.suppress(Exception):
+                await self._storage.delete_prefix(task_results_prefix(task_id))
+            with contextlib.suppress(Exception):
+                await self._storage.delete_prefix(task_artifacts_prefix(task_id))
+            return
+        if attempt_prefix and attempt_prefix != existing.result_path:
+            await self._delete_attempt_prefix_best_effort(attempt_prefix)
+
+    async def _publish_canonical_structure_pointer(
+        self, task_id: str, structure_path: Path
+    ) -> None:
+        """Выложить канонический results/<id>/output/structure.json от единственного победителя."""
+        if self._storage is None or not structure_path.is_file():
+            return
+        canonical_key = structure_result_key(task_id)
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            try:
+                await self._storage.upload_file(structure_path, canonical_key)
+                break
+            except Exception as exc:  # noqa: BLE001
+                if attempt < attempts:
+                    delay = self._db_retry_base_delay_s * (2 ** (attempt - 1))
+                    if delay > 0:
+                        await self._sleep(delay)
+                    continue
+                logger.warning(
+                    "Не удалось выложить канонический structure.json для task=%s: %s",
+                    task_id,
+                    exc,
+                )
+                return
+        # Защита от гонки с DELETE сразу после DONE: если задача уже удалена, подчищаем.
+        with contextlib.suppress(Exception):
+            if await self._repo.get(task_id) is None:
+                await self._storage.delete_prefix(task_results_prefix(task_id))
 
     async def _cleanup_stray_artifacts_if_deleted(
         self, task_id: str, *, include_results: bool = False, captured_only: bool = False
@@ -315,7 +437,7 @@ class PipelineService:
             return
         if include_results:
             with contextlib.suppress(Exception):
-                await self._storage.delete_prefix(f"results/{task_id}/")
+                await self._storage.delete_prefix(task_results_prefix(task_id))
         with contextlib.suppress(Exception):
             await self._storage.delete_prefix(task_artifacts_prefix(task_id))
 
@@ -332,10 +454,21 @@ class PipelineService:
         terminal_state: dict[str, bool] | None = None,
         lease: TaskLease | None = None,
         on_terminal_persisted: Callable[[], Awaitable[None] | None] | None = None,
+        after_terminal_persisted: Callable[[], Awaitable[None] | None] | None = None,
     ):
         is_terminal = status in _TERMINAL
         if is_terminal and terminal_state is not None and terminal_state.get("published"):
             return
+        prev_status = task.status
+        prev_stage = task.stage
+        prev_progress_pct = task.progress_pct
+        prev_error = task.error
+        prev_error_code = task.error_code
+        prev_result_path = task.result_path
+        prev_defer_reason = task.defer_reason
+        prev_deferred_quota_scope = task.deferred_quota_scope
+        prev_next_retry_at = task.next_retry_at
+
         if status is not None:
             task.status = status
         if stage is not None:
@@ -350,13 +483,27 @@ class PipelineService:
             task.error_code = error_code
         if result_path is not None:
             task.result_path = result_path
+        if status == TaskStatus.FAILED:
+            task.result_path = None
         if status == TaskStatus.DONE:
             task.error = None
             task.error_code = None
             task.defer_reason = None
             task.deferred_quota_scope = None
             task.next_retry_at = None
-        await self._persist_task(task, lease)
+        try:
+            await self._persist_task(task, lease)
+        except BaseException:
+            task.status = prev_status
+            task.stage = prev_stage
+            task.progress_pct = prev_progress_pct
+            task.error = prev_error
+            task.error_code = prev_error_code
+            task.result_path = prev_result_path
+            task.defer_reason = prev_defer_reason
+            task.deferred_quota_scope = prev_deferred_quota_scope
+            task.next_retry_at = prev_next_retry_at
+            raise
 
         # Пуш платформе только на терминальных статусах и только после успешного
         # атомарного фикса в БД (исключает дублирующие вебхуки от устаревших владельцев).
@@ -364,12 +511,22 @@ class PipelineService:
             if terminal_state is not None:
                 terminal_state["published"] = True
             # Останавливаем heartbeat сразу после фикса терминального статуса в БД и ДО
-            # сетевого вызова вебхука, чтобы renew_lease не принял сброшенную аренду за
-            # потерю владения и не отменил доставку вебхука.
+            # сетевых вызовов, чтобы renew_lease не принял сброшенную аренду за потерю владения.
             if on_terminal_persisted is not None:
                 callback_result = on_terminal_persisted()
                 if inspect.isawaitable(callback_result):
                     await callback_result
+            if after_terminal_persisted is not None:
+                try:
+                    post_result = after_terminal_persisted()
+                    if inspect.isawaitable(post_result):
+                        await post_result
+                except Exception as exc:  # noqa: BLE001 — не откатываем уже зафиксированный DONE
+                    logger.warning(
+                        "Пост-фиксация для task=%s завершилась с предупреждением: %s",
+                        task.task_id,
+                        exc,
+                    )
             if self._webhook is not None:
                 try:
                     await self._webhook.notify(
@@ -430,6 +587,7 @@ class PipelineService:
         acc = UsageAccumulator.from_existing(task.usage)
         acc.set_mode(source="video" if is_video else "audio", slides_origin="none")
         terminal_state: dict[str, bool] = {"published": False}
+        done_commit_transient_failure = False
         transcribe_meta: dict[str, object] = {}
 
         def sync_usage_if_applicable() -> None:
@@ -1131,8 +1289,17 @@ class PipelineService:
                 shutil.copy2(srt_path, output_root / "transcript.srt")
 
             # structure.json — нейтральное дерево с РЕАЛЬНЫМИ ключами MinIO.
-            # Кладём в output_root, чтобы он попал и в пофайловую заливку, и в
-            # автономный локальный zip.
+            # При публикации в хранилище каждая попытка получает неизменяемый
+            # изолированный префикс results/<task_id>/attempts/<token>-<uuid>/,
+            # поэтому просроченный владелец не может стереть или перезаписать
+            # объекты победителя даже запоздалым delete_prefix или PUT.
+            attempt_prefix: str | None = None
+            if self._storage is not None:
+                token_part = lease.lease_token if lease is not None else 0
+                attempt_prefix = attempt_results_prefix(
+                    task.task_id, f"{token_part}-{uuid4().hex[:12]}"
+                )
+
             structure_metadata = (
                 {"transcript_representation": representation.to_dict()}
                 if representation is not None
@@ -1146,47 +1313,82 @@ class PipelineService:
                 task_id=task.task_id,
                 media_kind=media_kind,
                 metadata=structure_metadata,
+                result_prefix=attempt_prefix,
             )
-            (output_root / "structure.json").write_text(
+            structure_path = output_root / "structure.json"
+            structure_path.write_text(
                 json.dumps(structure, ensure_ascii=False, indent=2), encoding="utf-8"
             )
 
-            # Граница S3-выход: результат — ПАПКА отдельных объектов под префиксом
-            # results/<task_id>/, zip не хранится (собирается на лету при скачивании).
-            # result_path хранит сам префикс. Без storage (автономия/unit-тесты) —
-            # локальный zip из output/, result_path — путь к нему.
+            # Граница S3-выход: результат — папка объектов под уникальным префиксом
+            # попытки results/<task_id>/attempts/<attempt_id>/; после атомарного
+            # выбора победителя в БД единственный победитель публикует канонический
+            # указатель results/<task_id>/output/structure.json для читального зала.
             try:
-                if self._storage is not None:
+                if self._storage is not None and attempt_prefix is not None:
                     await self._ensure_lease_active(task.task_id, lease)
-                    prefix = f"results/{task.task_id}/"
-                    await self._storage.delete_prefix(prefix)
-                    # ЕДИНАЯ формула ключа (result_key) с build_structure -> ключи в
-                    # structure.json совпадают с реально залитыми объектами.
-                    for path in sorted(output_root.rglob("*")):
-                        if path.is_file():
-                            await self._ensure_lease_active(task.task_id, lease)
-                            await self._storage.upload_file(
-                                path, result_key(path, output_root, task.task_id)
-                            )
-                    result_path = prefix
+                    await self._storage.delete_prefix(attempt_prefix)
+                    try:
+                        # ЕДИНАЯ формула ключа (result_key) с build_structure -> ключи в
+                        # structure.json совпадают с реально залитыми объектами попытки.
+                        for path in sorted(output_root.rglob("*")):
+                            if path.is_file():
+                                await self._ensure_lease_active(task.task_id, lease)
+                                await self._storage.upload_file(
+                                    path,
+                                    result_key(
+                                        path,
+                                        output_root,
+                                        task.task_id,
+                                        result_prefix=attempt_prefix,
+                                    ),
+                                )
+                    except TaskOwnershipLost:
+                        await self._cleanup_lost_attempt_artifacts(task.task_id, attempt_prefix)
+                        raise
+                    except BaseException:
+                        await self._delete_attempt_prefix_best_effort(attempt_prefix)
+                        raise
+                    result_path = attempt_prefix
                 else:
                     local_zip = work_dir / "export" / "result.zip"
                     zip_dir(output_root, local_zip, base=output_root.parent)
                     result_path = str(local_zip)
 
-                await self._set(
-                    task,
-                    status=TaskStatus.DONE,
-                    stage=PipelineStage.EXPORT,
-                    progress=100,
-                    result_path=result_path,
-                    error=None,
-                    terminal_state=terminal_state,
-                    lease=lease,
-                    on_terminal_persisted=on_terminal_persisted,
-                )
+                async def _after_done_persisted() -> None:
+                    if self._storage is not None:
+                        await self._publish_canonical_structure_pointer(
+                            task.task_id, structure_path
+                        )
+
+                try:
+                    await self._set(
+                        task,
+                        status=TaskStatus.DONE,
+                        stage=PipelineStage.EXPORT,
+                        progress=100,
+                        result_path=result_path,
+                        error=None,
+                        terminal_state=terminal_state,
+                        lease=lease,
+                        on_terminal_persisted=on_terminal_persisted,
+                        after_terminal_persisted=_after_done_persisted,
+                    )
+                except Exception as done_exc:
+                    if _is_transient_db_error(done_exc):
+                        # БД недоступна после исчерпания ретраев на фиксации DONE:
+                        # не переводим задачу в ложный FAILED, не шлём failed-вебхук и
+                        # не удаляем attempt_prefix (исход последнего коммита неизвестен).
+                        done_commit_transient_failure = True
+                        logger.error(
+                            "Не удалось зафиксировать DONE для task=%s из-за транзиентного "
+                            "сбоя БД; задача не переводится в FAILED: %s",
+                            task.task_id,
+                            done_exc,
+                        )
+                    raise
             except TaskOwnershipLost:
-                await self._cleanup_stray_artifacts_if_deleted(task.task_id, include_results=True)
+                await self._cleanup_lost_attempt_artifacts(task.task_id, attempt_prefix)
                 raise
             return result_path
         except TaskOwnershipLost:
@@ -1201,6 +1403,9 @@ class PipelineService:
             sync_usage_if_applicable()
             raise
         except (Exception, BaseExceptionGroup) as exc:
+            if done_commit_transient_failure:
+                await self._release_task_rpd_reservation(task.task_id)
+                raise
             if any(
                 not isinstance(leaf, (Exception, asyncio.CancelledError))
                 for leaf in _flatten_leaves(exc)

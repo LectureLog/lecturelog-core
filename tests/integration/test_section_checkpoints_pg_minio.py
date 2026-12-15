@@ -494,7 +494,9 @@ async def test_mid_render_interrupt_resumes_only_missing_section_and_cleans_idem
         assert done is not None
         assert done.status == TaskStatus.DONE
         assert done.progress_pct == 100
-        assert done.result_path == f"results/{tid}/"
+        assert done.result_path is not None
+        assert done.result_path.startswith(f"results/{tid}/attempts/")
+        assert done.result_path.endswith("/")
         # 1 split + 1 subsplit + 3 renders = 5 уникальных LLM-вызовов, без удвоения.
         assert done.usage["transcribe"]["audio_seconds"] == 30
         assert done.usage["structurize"]["by_model"]["google/gemini-3.6-flash"]["calls"] == 5
@@ -502,7 +504,7 @@ async def test_mid_render_interrupt_resumes_only_missing_section_and_cleans_idem
 
         # Порядок разделов в Markdown сохранён канонично.
         md_local = tmp_path / "downloaded.md"
-        await storage.download_file(f"results/{tid}/output/конспект.md", md_local)
+        await storage.download_file(f"{done.result_path}output/конспект.md", md_local)
         md_text = md_local.read_text(encoding="utf-8")
         assert (
             md_text.index("Готовый текст раздела 1.")
@@ -669,18 +671,23 @@ async def test_cut_export_upload_failure_resumes_from_final_structure_pg_minio(
         assert done.status == TaskStatus.DONE
         assert done.progress_pct == 100
         assert done.progress_pct >= progress_after_fail
-        assert done.result_path == f"results/{tid}/"
+        assert done.result_path is not None
+        assert done.result_path.startswith(f"results/{tid}/attempts/")
+        assert done.result_path.endswith("/")
         assert done.usage["transcribe"]["audio_seconds"] == 30
         assert done.usage["structurize"]["by_model"]["google/gemini-3.6-flash"]["calls"] == 5
         assert webhook.events == [(tid, TaskStatus.FAILED), (tid, TaskStatus.DONE)]
 
-        result_keys = set(await storage.list_keys(f"results/{tid}/"))
-        assert f"results/{tid}/output/structure.json" in result_keys
-        assert f"results/{tid}/output/transcript.srt" in result_keys
-        assert f"results/{tid}/output/конспект.md" in result_keys
-        assert f"results/{tid}/output/audio/clip_01.mp3" in result_keys
-        assert f"results/{tid}/output/audio/clip_02.mp3" in result_keys
-        assert f"results/{tid}/output/audio/clip_03.mp3" in result_keys
+        result_keys = set(await storage.list_keys(done.result_path))
+        assert f"{done.result_path}output/structure.json" in result_keys
+        assert f"{done.result_path}output/transcript.srt" in result_keys
+        assert f"{done.result_path}output/конспект.md" in result_keys
+        assert f"{done.result_path}output/audio/clip_01.mp3" in result_keys
+        assert f"{done.result_path}output/audio/clip_02.mp3" in result_keys
+        assert f"{done.result_path}output/audio/clip_03.mp3" in result_keys
+        assert f"results/{tid}/output/structure.json" in set(
+            await storage.list_keys(f"results/{tid}/")
+        )
 
         # Проверяем, что structure.json и transcript.srt содержат прежние таймкоды и порядок.
         struct_local = tmp_path / f"structure_{fail_stage}.json"
@@ -694,7 +701,7 @@ async def test_cut_export_upload_failure_resumes_from_final_structure_pg_minio(
             ("00:00:20", "00:00:30"),
         ]
         srt_local = tmp_path / f"transcript_{fail_stage}.srt"
-        await storage.download_file(f"results/{tid}/output/transcript.srt", srt_local)
+        await storage.download_file(f"{done.result_path}output/transcript.srt", srt_local)
         assert "00:00:10,000 --> 00:00:20,000" in srt_local.read_text(encoding="utf-8")
 
         # После подтверждённого DONE промежуточные артефакты очищены.

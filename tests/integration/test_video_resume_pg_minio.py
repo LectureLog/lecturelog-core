@@ -551,7 +551,9 @@ async def test_video_resume_across_classify_and_qc_boundaries_on_pg_minio(pg_min
         done = await repo.get(tid)
         assert done is not None
         assert done.status == TaskStatus.DONE
-        assert done.result_path == f"results/{tid}/"
+        assert done.result_path is not None
+        assert done.result_path.startswith(f"results/{tid}/attempts/")
+        assert done.result_path.endswith("/")
 
         # Проверяем, что usage не удвоен попаданиями в контрольные точки.
         total_classify = len(llm1.classify_calls) + len(llm2.classify_calls)

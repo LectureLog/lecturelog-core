@@ -127,7 +127,7 @@ class TaskStatusResponse(BaseModel):
             error_code=None
             if waiting_quota
             else (task.error_code.value if task.error_code else None),
-            result_path=None if waiting_quota else task.result_path,
+            result_path=task.result_path if task.status == TaskStatus.DONE else None,
             # Пустой usage ({}) валидируется в Usage() со всеми None-полями.
             usage=Usage.model_validate(task.usage or {}),
         )
@@ -149,6 +149,6 @@ class TaskStatusResponse(BaseModel):
             "error_code": (
                 None if waiting_quota else (task.error_code.value if task.error_code else None)
             ),
-            "result_path": None if waiting_quota else task.result_path,
+            "result_path": task.result_path if task.status == TaskStatus.DONE else None,
             "usage": task.usage or {},
         }

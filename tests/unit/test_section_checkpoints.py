@@ -1287,11 +1287,14 @@ async def test_pipeline_resumes_from_final_structure_after_cut_export_upload_fai
             ("00:00:10", "00:00:20"),
             ("00:00:20", "00:00:30"),
         ]
-        assert result_path == f"results/{task.task_id}/"
+        assert result_path is not None
+        assert result_path.startswith(f"results/{task.task_id}/attempts/")
+        assert result_path.endswith("/")
 
         done_row = await repo.get(task.task_id)
         assert done_row is not None
         assert done_row.status == TaskStatus.DONE
+        assert done_row.result_path == result_path
         assert done_row.progress_pct == 100
         assert done_row.progress_pct >= progress_after_fail
         # Usage не удвоился.
@@ -1299,13 +1302,14 @@ async def test_pipeline_resumes_from_final_structure_after_cut_export_upload_fai
             done_row.usage["structurize"]["by_model"]["google/gemini-3.6-flash"]["calls"]
             == usage_calls_after_run1
         )
-        # Полный комплект артефактов в results/<task_id>/.
-        result_keys = set(await storage.list_keys(f"results/{task.task_id}/"))
-        assert f"results/{task.task_id}/output/structure.json" in result_keys
-        assert f"results/{task.task_id}/output/transcript.srt" in result_keys
-        assert f"results/{task.task_id}/output/конспект.md" in result_keys
-        assert f"results/{task.task_id}/output/audio/clip_01.mp3" in result_keys
-        assert f"results/{task.task_id}/output/audio/clip_03.mp3" in result_keys
+        # Полный комплект артефактов в изолированном префиксе попытки + канонический structure.json.
+        result_keys = set(await storage.list_keys(result_path))
+        assert f"{result_path}output/structure.json" in result_keys
+        assert f"results/{task.task_id}/output/structure.json" in storage.objects
+        assert f"{result_path}output/transcript.srt" in result_keys
+        assert f"{result_path}output/конспект.md" in result_keys
+        assert f"{result_path}output/audio/clip_01.mp3" in result_keys
+        assert f"{result_path}output/audio/clip_03.mp3" in result_keys
         assert webhook.events[-1] == (task.task_id, TaskStatus.DONE)
         assert telemetry.summary_for(task.task_id).by_stage["final_structure"].checkpoint_hits == 1
     finally:
@@ -1430,7 +1434,9 @@ async def test_video_mode_export_retry_does_not_duplicate_slide_markers(tmp_path
             lease=lease2,
         )
         assert llm2.calls == []
-        md = storage.objects[f"results/{task.task_id}/output/конспект.md"].decode("utf-8")
+        done_video = await repo.get(task.task_id)
+        assert done_video is not None and done_video.result_path is not None
+        md = storage.objects[f"{done_video.result_path}output/конспект.md"].decode("utf-8")
         assert md.count("<!-- slide:1 -->") == 1
     finally:
         await engine.dispose()

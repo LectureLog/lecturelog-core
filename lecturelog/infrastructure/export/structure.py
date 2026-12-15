@@ -5,23 +5,66 @@ from pathlib import Path
 from lecturelog.domain.models import Topic
 
 
-def result_key(path: Path, output_root: Path, task_id: str) -> str:
+def task_results_prefix(task_id: str) -> str:
+    """Корневой префикс результатов задачи в хранилище."""
+    return f"results/{task_id}/"
+
+
+def attempt_results_prefix(task_id: str, attempt_id: str) -> str:
+    """Изолированный неизменяемый префикс публикации конкретной попытки."""
+    return f"results/{task_id}/attempts/{attempt_id}/"
+
+
+def is_valid_task_result_prefix(task_id: str, result_path: str | None) -> bool:
+    """Проверить, что result_path указывает на legacy-префикс или попытку этой задачи."""
+    if not result_path:
+        return False
+    base = task_results_prefix(task_id)
+    if result_path == base:
+        return True
+    attempts_base = f"{base}attempts/"
+    if not result_path.startswith(attempts_base) or not result_path.endswith("/"):
+        return False
+    attempt_id = result_path[len(attempts_base) : -1]
+    return bool(
+        attempt_id
+        and "/" not in attempt_id
+        and "\\" not in attempt_id
+        and attempt_id not in (".", "..")
+    )
+
+
+def result_key(
+    path: Path,
+    output_root: Path,
+    task_id: str,
+    *,
+    result_prefix: str | None = None,
+) -> str:
     """ЕДИНАЯ формула ключа MinIO для объекта результата.
 
     Один источник истины для заливки объектов и для structure.json —
     ключи в дереве обязаны совпадать с реально залитыми объектами.
     """
     rel = Path(path).relative_to(output_root).as_posix()
-    return f"results/{task_id}/output/{rel}"
+    prefix = (result_prefix or task_results_prefix(task_id)).rstrip("/")
+    return f"{prefix}/output/{rel}"
 
 
-def transcript_result_key(task_id: str) -> str:
+def transcript_result_key(task_id: str, *, result_prefix: str | None = None) -> str:
     """Ключ SRT в постоянном результате задачи.
 
     После успешной обработки worker удаляет локальный workspace, поэтому
     endpoint транскрипта для завершённой задачи читает этот объект из MinIO.
     """
-    return f"results/{task_id}/output/transcript.srt"
+    prefix = (result_prefix or task_results_prefix(task_id)).rstrip("/")
+    return f"{prefix}/output/transcript.srt"
+
+
+def structure_result_key(task_id: str, *, result_prefix: str | None = None) -> str:
+    """Ключ structure.json (канонический указатель для читального зала или внутри попытки)."""
+    prefix = (result_prefix or task_results_prefix(task_id)).rstrip("/")
+    return f"{prefix}/output/structure.json"
 
 
 def build_structure(
@@ -32,6 +75,8 @@ def build_structure(
     task_id: str,
     media_kind: str,
     metadata: dict[str, object] | None = None,
+    *,
+    result_prefix: str | None = None,
 ) -> dict:
     """Сериализовать домен Topic/Section в нейтральное дерево structure.json.
 
@@ -62,7 +107,12 @@ def build_structure(
                     "kind": media_kind,
                     "start": section.start,
                     "end": section.end,
-                    "key": result_key(media_targets[global_idx], output_root, task_id),
+                    "key": result_key(
+                        media_targets[global_idx],
+                        output_root,
+                        task_id,
+                        result_prefix=result_prefix,
+                    ),
                 }
 
             # slide_nums[i] соответствует slide_keys[i] — глобальный номер кадра,
@@ -78,7 +128,14 @@ def build_structure(
                     else None
                 )
                 if target is not None:
-                    slide_keys.append(result_key(target, output_root, task_id))
+                    slide_keys.append(
+                        result_key(
+                            target,
+                            output_root,
+                            task_id,
+                            result_prefix=result_prefix,
+                        )
+                    )
                     slide_nums.append(slide_idx)
 
             subtopics.append(

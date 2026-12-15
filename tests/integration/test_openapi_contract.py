@@ -30,7 +30,7 @@ def _paths():
 def test_openapi_declares_all_status_codes():
     paths = _paths()
     expected = {
-        ("/api/v1/tasks", "post"): {"200", "400"},
+        ("/api/v1/tasks", "post"): {"200", "400", "503"},
         ("/api/v1/uploads", "post"): {"200", "400", "409"},
         ("/api/v1/tasks/{task_id}", "get"): {"200", "404"},
         ("/api/v1/tasks/{task_id}/transcript", "get"): {"200", "202", "400", "404", "409"},

@@ -147,19 +147,22 @@ async def test_output_uploaded_as_objects_and_structure_written(tmp_path):
     )
     final = await repo.get("s1")
     assert final.status == TaskStatus.DONE
-    assert final.result_path == "results/s1/"
+    assert final.result_path is not None
+    assert final.result_path.startswith("results/s1/attempts/")
+    assert final.result_path.endswith("/")
 
-    keys = await storage.list_keys("results/s1/")
-    # Объекты залиты пофайлово; единый zip больше не хранится.
-    assert "results/s1/output/конспект.md" in keys
-    assert "results/s1/output/structure.json" in keys
-    assert "results/s1/output/transcript.srt" in keys
-    assert "results/s1/result.zip" not in keys
+    attempt_keys = await storage.list_keys(final.result_path)
+    # Объекты залиты пофайлово в изолированный префикс попытки; единый zip больше не хранится.
+    assert f"{final.result_path}output/конспект.md" in attempt_keys
+    assert f"{final.result_path}output/structure.json" in attempt_keys
+    assert f"{final.result_path}output/transcript.srt" in attempt_keys
+    assert "results/s1/output/structure.json" in storage.objects
+    assert "results/s1/result.zip" not in await storage.list_keys("results/s1/")
 
     # ХРУПКИЙ ИНВАРИАНТ: ключи в structure.json совпадают с реально залитыми объектами.
     structure = json.loads(storage.objects["results/s1/output/structure.json"])
     subtopic = structure["sections"][0]["subtopics"][0]
-    assert subtopic["media"]["key"] in keys
+    assert subtopic["media"]["key"] in attempt_keys
     assert subtopic["content_md"]  # content_md не пуст
 
 
@@ -188,8 +191,10 @@ async def test_alignment_diagnostic_is_included_in_exported_result(tmp_path):
         work_dir=tmp_path / "work",
     )
 
+    final = await repo.get("diagnostic")
+    assert final is not None and final.result_path is not None
     assert (
-        storage.objects["results/diagnostic/output/document-slide-alignment.json"]
+        storage.objects[f"{final.result_path}output/document-slide-alignment.json"]
         == b'{"schema_version": 1}'
     )
 

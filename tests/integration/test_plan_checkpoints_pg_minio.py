@@ -557,7 +557,9 @@ async def test_interrupt_after_transcribe_topics_plan_and_partial_subsplit_resum
         assert done is not None
         assert done.status == TaskStatus.DONE
         assert done.progress_pct == 100
-        assert done.result_path == f"results/{tid}/"
+        assert done.result_path is not None
+        assert done.result_path.startswith(f"results/{tid}/attempts/")
+        assert done.result_path.endswith("/")
         assert done.usage["transcribe"]["audio_seconds"] == 60
         total_struct_calls = done.usage["structurize"]["by_model"]["google/gemini-3.6-flash"][
             "calls"

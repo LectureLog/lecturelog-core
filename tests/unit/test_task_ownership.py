@@ -310,7 +310,9 @@ async def test_restart_before_first_request_recovers_and_cleans_intermediates_af
     done = await repo.get(tid)
     assert done is not None
     assert done.status == TaskStatus.DONE
-    assert done.result_path == f"results/{tid}/"
+    assert done.result_path is not None
+    assert done.result_path.startswith(f"results/{tid}/attempts/")
+    assert done.result_path.endswith("/")
     assert await storage.list_keys(f"results/{tid}/") != []
     # После подтверждённого экспорта промежуточные артефакты tasks/<id>/ очищены.
     assert await storage.list_keys(f"tasks/{tid}/") == []
@@ -398,7 +400,9 @@ async def test_stale_owner_loses_fencing_and_cannot_corrupt_new_owner_or_send_we
     after = await repo.get(tid)
     assert after is not None
     assert after.status == TaskStatus.DONE
-    assert after.result_path == f"results/{tid}/"
+    assert after.result_path == done.result_path
+    assert after.result_path is not None
+    assert after.result_path.startswith(f"results/{tid}/attempts/")
     assert after.attempt_count == 2
     assert len(webhook.events) == 1
 
@@ -1311,6 +1315,414 @@ async def test_preclaimed_lease_renewed_at_consume_start_and_lost_lease_skipped(
         await worker2.stop(cancel_active=True)
 
     assert observed_leases == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_point", ["delete_prefix", "upload_file"])
+async def test_stale_owner_paused_before_storage_write_cannot_corrupt_winner(
+    repo, tmp_path, pause_point: str
+):
+    """test_05b: старый воркер паузится перед delete_prefix или запоздалым upload_file,
+    новый воркер доводит задачу до DONE; после отпускания старого воркера артефакты
+    победителя и канонический results/<id>/output/structure.json не повреждены."""
+    clock = _MutableClock()
+    paused_event = asyncio.Event()
+    resume_event = asyncio.Event()
+    tid = f"5b{pause_point[:2]}" + "a" * 28
+
+    class _PausingStorage(FakeStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self._paused_once = False
+
+        async def delete_prefix(self, prefix: str) -> None:
+            if (
+                pause_point == "delete_prefix"
+                and not self._paused_once
+                and prefix.startswith(f"results/{tid}/attempts/1-")
+            ):
+                self._paused_once = True
+                paused_event.set()
+                await resume_event.wait()
+            await super().delete_prefix(prefix)
+
+        async def upload_file(self, local_path: Path, key: str) -> None:
+            if (
+                pause_point == "upload_file"
+                and not self._paused_once
+                and key.startswith(f"results/{tid}/attempts/1-")
+                and key.endswith("конспект.md")
+            ):
+                self._paused_once = True
+                paused_event.set()
+                await resume_event.wait()
+            await super().upload_file(local_path, key)
+
+    storage = _PausingStorage()
+    store = TaskInputStore(storage)
+    intake = await store.persist_intake(
+        task_id=tid,
+        work_dir=tmp_path / "w1",
+        audio=_FakeUpload("lec.mp3", b"audio-bytes"),
+    )
+    await repo.create(
+        Task(
+            task_id=tid,
+            source_kind="audio",
+            input_manifest=intake.manifest.model_dump(mode="json"),
+        )
+    )
+    claimed1 = await repo.try_claim(tid, "worker-1", timedelta(seconds=30), now=clock())
+    assert claimed1 is not None
+    lease1 = TaskLease(
+        task_id=tid,
+        owner_id="worker-1",
+        lease_token=claimed1.lease_token,
+        lease_expires_at=claimed1.lease_expires_at,
+        attempt_count=claimed1.attempt_count,
+    )
+    webhook = _RecordingWebhook()
+    svc1 = _make_service(repo, storage, webhook, clock=clock)
+
+    stale_run = asyncio.create_task(
+        svc1.run(
+            task=claimed1,
+            source=AudioSource(path=intake.media_path),
+            slide_provider=None,
+            work_dir=intake.work_dir,
+            lease=lease1,
+        )
+    )
+    await asyncio.wait_for(paused_event.wait(), timeout=5.0)
+
+    # Аренда worker-1 истекает; worker-2 перехватывает и завершает DONE.
+    clock.advance(seconds=35)
+    svc2 = _make_service(repo, storage, webhook, clock=clock)
+    worker2 = PipelineWorker(
+        service=svc2,
+        concurrency=1,
+        clock=clock,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "w2",
+        owner_id="worker-2",
+        lease_duration=timedelta(seconds=60),
+        heartbeat_interval=timedelta(seconds=20),
+    )
+    await worker2.start()
+    try:
+        assert await worker2.recover_once() == 1
+        await worker2.stop()
+    finally:
+        await worker2.stop(cancel_active=True)
+
+    winner = await repo.get(tid)
+    assert winner is not None and winner.status == TaskStatus.DONE
+    assert winner.result_path is not None
+    assert winner.result_path.startswith(f"results/{tid}/attempts/2-")
+    winner_snapshot = {
+        k: v
+        for k, v in storage.objects.items()
+        if k.startswith(winner.result_path) or k == f"results/{tid}/output/structure.json"
+    }
+    assert f"{winner.result_path}output/конспект.md" in winner_snapshot
+    assert f"results/{tid}/output/structure.json" in winner_snapshot
+
+    # Отпускаем старого воркера -> он теряет владение и чистит только свой attempt_prefix.
+    resume_event.set()
+    with pytest.raises(TaskOwnershipLost):
+        await stale_run
+
+    after = await repo.get(tid)
+    assert after is not None
+    assert after.status == TaskStatus.DONE
+    assert after.result_path == winner.result_path
+    assert len(webhook.events) == 1
+    # Все байты победителя и канонический structure.json остались идентичными.
+    for key, expected_bytes in winner_snapshot.items():
+        assert storage.objects.get(key) == expected_bytes
+    # Проигравший префикс попытки 1 полностью удалён.
+    assert not any(k.startswith(f"results/{tid}/attempts/1-") for k in storage.objects)
+
+
+@pytest.mark.asyncio
+async def test_upload_failure_cleans_attempt_prefix_and_sweeper_cleans_orphans(repo, tmp_path):
+    """test_06a: сбой на 3-м upload_file сразу чистит свой attempt_prefix;
+    WorkDirSweeper чистит сиротские results/<id>/ для старых FAILED/INTERRUPTED и
+    проигравшие attempts/ у DONE."""
+    clock = _MutableClock()
+    tid = "6a" * 16
+
+    class _FailOnThirdUploadStorage(FakeStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.result_uploads = 0
+
+        async def upload_file(self, local_path: Path, key: str) -> None:
+            if key.startswith(f"results/{tid}/attempts/"):
+                self.result_uploads += 1
+                if self.result_uploads == 3:
+                    raise RuntimeError("s3 upload failed on 3rd file")
+            await super().upload_file(local_path, key)
+
+    storage = _FailOnThirdUploadStorage()
+    audio = tmp_path / "lec.mp3"
+    audio.write_bytes(b"audio-bytes")
+    await repo.create(Task(task_id=tid, source_kind="audio"))
+    claimed = await repo.try_claim(tid, "worker-1", timedelta(seconds=60), now=clock())
+    assert claimed is not None
+    lease = TaskLease(
+        task_id=tid,
+        owner_id="worker-1",
+        lease_token=claimed.lease_token,
+        lease_expires_at=claimed.lease_expires_at,
+    )
+    webhook = _RecordingWebhook()
+    svc = _make_service(repo, storage, webhook, clock=clock)
+
+    with pytest.raises(RuntimeError, match="s3 upload failed on 3rd file"):
+        await svc.run(
+            task=claimed,
+            source=AudioSource(path=audio),
+            slide_provider=None,
+            work_dir=tmp_path / "work",
+            lease=lease,
+        )
+
+    failed = await repo.get(tid)
+    assert failed is not None
+    assert failed.status == TaskStatus.FAILED
+    assert failed.result_path is None
+    assert await storage.list_keys(f"results/{tid}/") == []
+
+    # Проверка WorkDirSweeper:
+    # 1) FAILED задача старше failed_retention с сиротским results/<id>/ -> очищается;
+    # 2) DONE задача с проигравшим results/<id>/attempts/stale/ -> чистится только проигравший.
+    old_failed_id = "6f" * 16
+    await repo.create(
+        Task(
+            task_id=old_failed_id,
+            source_kind="audio",
+            status=TaskStatus.FAILED,
+            created_at=clock(),
+            updated_at=clock(),
+        )
+    )
+    storage.objects[f"results/{old_failed_id}/attempts/1-orphan/output/конспект.md"] = b"orphan"
+
+    done_id = "6d" * 16
+    winner_prefix = f"results/{done_id}/attempts/2-win/"
+    await repo.create(
+        Task(
+            task_id=done_id,
+            source_kind="audio",
+            status=TaskStatus.DONE,
+            result_path=winner_prefix,
+            created_at=clock(),
+            updated_at=clock(),
+        )
+    )
+    storage.objects[f"{winner_prefix}output/конспект.md"] = b"winner-md"
+    storage.objects[f"results/{done_id}/output/structure.json"] = b"{}"
+    storage.objects[f"results/{done_id}/attempts/1-loser/output/конспект.md"] = b"loser-md"
+
+    sweep_dir = tmp_path / "sweep"
+    sweep_dir.mkdir()
+    clock.advance(hours=25)
+    sweeper = WorkDirSweeper(
+        repo,
+        sweep_dir,
+        failed_retention=timedelta(hours=24),
+        clock=clock,
+        storage=storage,
+    )
+    await sweeper.sweep()
+
+    assert await storage.list_keys(f"results/{old_failed_id}/") == []
+    assert f"{winner_prefix}output/конспект.md" in storage.objects
+    assert f"results/{done_id}/output/structure.json" in storage.objects
+    assert f"results/{done_id}/attempts/1-loser/output/конспект.md" not in storage.objects
+
+
+@pytest.mark.asyncio
+async def test_done_commit_transient_db_error_retries_lost_ack_and_full_outage(repo, tmp_path):
+    """test_06b:
+    1) Однократный OperationalError на DONE -> ретрай без повторного LLM/S3, один DONE-вебхук.
+    2) Commit-then-lost-ack -> верификация чтения БД -> DONE без TaskOwnershipLost, один вебхук.
+    3) Полная недоступность БД на DONE -> исключение БЕЗ перевода в FAILED и БЕЗ failed-вебхука."""
+    from sqlalchemy.exc import OperationalError
+
+    clock = _MutableClock()
+    audio = tmp_path / "lec.mp3"
+    audio.write_bytes(b"audio-bytes")
+
+    # Сценарий 1: однократный OperationalError до коммита DONE.
+    tid1 = "6b1" + "0" * 29
+    await repo.create(Task(task_id=tid1, source_kind="audio"))
+    c1 = await repo.try_claim(tid1, "worker-1", timedelta(seconds=60), now=clock())
+    assert c1 is not None
+    lease1 = TaskLease(
+        task_id=tid1,
+        owner_id="worker-1",
+        lease_token=c1.lease_token,
+        lease_expires_at=c1.lease_expires_at,
+    )
+    storage1 = FakeStorage()
+    webhook1 = _RecordingWebhook()
+
+    class _TransientOnceRepo:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.done_attempts = 0
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        async def update_fenced(self, task, **kwargs):
+            if task.status == TaskStatus.DONE:
+                self.done_attempts += 1
+                if self.done_attempts == 1:
+                    raise OperationalError("UPDATE", {}, Exception("connection reset"))
+            return await self._inner.update_fenced(task, **kwargs)
+
+    wrapped1 = _TransientOnceRepo(repo)
+    svc1 = PipelineService(
+        repository=wrapped1,
+        transcriber=_FakeTranscriber(),
+        structurizer=_FakeStructurizer(),
+        audio_cutter=_FakeCutter(),
+        exporter=_FakeExporter(),
+        progress_plan_factory=ProgressPlan.for_audio,
+        storage=storage1,
+        webhook_notifier=webhook1,
+        clock=clock,
+        db_retry_attempts=3,
+        db_retry_base_delay_s=0.0,
+    )
+    res1 = await svc1.run(
+        task=c1,
+        source=AudioSource(path=audio),
+        slide_provider=None,
+        work_dir=tmp_path / "w1",
+        lease=lease1,
+    )
+    assert wrapped1.done_attempts == 2
+    done1 = await repo.get(tid1)
+    assert done1 is not None and done1.status == TaskStatus.DONE and done1.result_path == res1
+    assert webhook1.events == [(tid1, TaskStatus.DONE, None)]
+    assert f"results/{tid1}/output/structure.json" in storage1.objects
+
+    # Сценарий 2: commit-then-lost-ack (DONE реально закоммичен, но ответ потерян).
+    tid2 = "6b2" + "0" * 29
+    await repo.create(Task(task_id=tid2, source_kind="audio"))
+    c2 = await repo.try_claim(tid2, "worker-1", timedelta(seconds=60), now=clock())
+    assert c2 is not None
+    lease2 = TaskLease(
+        task_id=tid2,
+        owner_id="worker-1",
+        lease_token=c2.lease_token,
+        lease_expires_at=c2.lease_expires_at,
+    )
+    storage2 = FakeStorage()
+    webhook2 = _RecordingWebhook()
+
+    class _CommitThenLostAckRepo:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.done_calls = 0
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        async def update_fenced(self, task, **kwargs):
+            if task.status == TaskStatus.DONE:
+                self.done_calls += 1
+                if self.done_calls == 1:
+                    committed = await self._inner.update_fenced(task, **kwargs)
+                    assert committed is True
+                    raise OperationalError("UPDATE", {}, Exception("lost ack after commit"))
+            return await self._inner.update_fenced(task, **kwargs)
+
+    wrapped2 = _CommitThenLostAckRepo(repo)
+    svc2 = PipelineService(
+        repository=wrapped2,
+        transcriber=_FakeTranscriber(),
+        structurizer=_FakeStructurizer(),
+        audio_cutter=_FakeCutter(),
+        exporter=_FakeExporter(),
+        progress_plan_factory=ProgressPlan.for_audio,
+        storage=storage2,
+        webhook_notifier=webhook2,
+        clock=clock,
+        db_retry_attempts=3,
+        db_retry_base_delay_s=0.0,
+    )
+    res2 = await svc2.run(
+        task=c2,
+        source=AudioSource(path=audio),
+        slide_provider=None,
+        work_dir=tmp_path / "w2",
+        lease=lease2,
+    )
+    done2 = await repo.get(tid2)
+    assert done2 is not None and done2.status == TaskStatus.DONE and done2.result_path == res2
+    assert webhook2.events == [(tid2, TaskStatus.DONE, None)]
+    assert f"results/{tid2}/output/structure.json" in storage2.objects
+
+    # Сценарий 3: полная недоступность БД на DONE -> без FAILED, без вебхука, attempt_prefix цел.
+    tid3 = "6b3" + "0" * 29
+    await repo.create(Task(task_id=tid3, source_kind="audio"))
+    c3 = await repo.try_claim(tid3, "worker-1", timedelta(seconds=60), now=clock())
+    assert c3 is not None
+    lease3 = TaskLease(
+        task_id=tid3,
+        owner_id="worker-1",
+        lease_token=c3.lease_token,
+        lease_expires_at=c3.lease_expires_at,
+    )
+    storage3 = FakeStorage()
+    webhook3 = _RecordingWebhook()
+
+    class _AlwaysDownOnDoneRepo:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        async def update_fenced(self, task, **kwargs):
+            if task.status == TaskStatus.DONE:
+                raise OperationalError("UPDATE", {}, Exception("db down"))
+            return await self._inner.update_fenced(task, **kwargs)
+
+    svc3 = PipelineService(
+        repository=_AlwaysDownOnDoneRepo(repo),
+        transcriber=_FakeTranscriber(),
+        structurizer=_FakeStructurizer(),
+        audio_cutter=_FakeCutter(),
+        exporter=_FakeExporter(),
+        progress_plan_factory=ProgressPlan.for_audio,
+        storage=storage3,
+        webhook_notifier=webhook3,
+        clock=clock,
+        db_retry_attempts=2,
+        db_retry_base_delay_s=0.0,
+    )
+    with pytest.raises(OperationalError):
+        await svc3.run(
+            task=c3,
+            source=AudioSource(path=audio),
+            slide_provider=None,
+            work_dir=tmp_path / "w3",
+            lease=lease3,
+        )
+
+    after3 = await repo.get(tid3)
+    assert after3 is not None
+    assert after3.status == TaskStatus.PROCESSING
+    assert after3.result_path is None
+    assert webhook3.events == []
+    assert any(k.startswith(f"results/{tid3}/attempts/") for k in storage3.objects)
     row2 = await repo.get(tid2)
     assert row2 is not None
     assert row2.owner_id is None

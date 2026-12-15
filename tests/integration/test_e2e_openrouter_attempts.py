@@ -282,7 +282,8 @@ async def test_e2e_api_to_openrouter_happy_path(tmp_path):
             assert status_body["progress_pct"] == 100
             assert status_body["error"] is None
             assert status_body["error_code"] is None
-            assert status_body["result_path"] == f"results/{task_id}/"
+            assert status_body["result_path"] is not None
+            assert status_body["result_path"].startswith(f"results/{task_id}/attempts/")
             assert status_body["usage"]["structurize"]["by_model"]["google/gemini-3.5-flash"] == {
                 "prompt": 360,
                 "output": 105,
@@ -382,7 +383,8 @@ async def test_e2e_reproduces_429_then_success_and_counts_all_http_sends(
             task_id = r.json()["task_id"]
             status_body = await _wait_terminal(api, task_id, repo)
             assert status_body["error"] is None
-            assert status_body["result_path"] == f"results/{task_id}/"
+            assert status_body["result_path"] is not None
+            assert status_body["result_path"].startswith(f"results/{task_id}/attempts/")
     finally:
         await worker.stop()
         await sdk_client.close()

@@ -24,6 +24,10 @@ from lecturelog.domain.exceptions import (
 from lecturelog.domain.media_source import MediaSource
 from lecturelog.domain.models import Task, TaskLease
 from lecturelog.domain.ports import SlideProvider, Storage, TaskRepository, WebhookNotifier
+from lecturelog.infrastructure.export.structure import (
+    is_valid_task_result_prefix,
+    task_results_prefix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +210,15 @@ class WorkDirSweeper:
         return deleted
 
     async def _sweep_storage_artifacts(self) -> int:
-        """Очистить промежуточные объекты tasks/<task_id>/ по политике хранения."""
+        """Очистить промежуточные объекты tasks/<task_id>/ и сиротские results/<task_id>/."""
+        if self._storage is None:
+            return 0
+        now = _as_utc(self._clock())
+        deleted = await self._sweep_task_artifacts(now)
+        deleted += await self._sweep_result_artifacts(now)
+        return deleted
+
+    async def _sweep_task_artifacts(self, now: datetime) -> int:
         if self._storage is None:
             return 0
         try:
@@ -221,7 +233,6 @@ class WorkDirSweeper:
             if len(parts) >= 2 and parts[0] == "tasks" and _is_task_id(parts[1]):
                 task_ids.add(parts[1])
 
-        now = _as_utc(self._clock())
         deleted = 0
         for task_id in sorted(task_ids):
             try:
@@ -236,10 +247,10 @@ class WorkDirSweeper:
                 ) or _has_active_lease(task, now):
                     continue
                 if task.status == TaskStatus.DONE:
-                    expected_prefix = f"results/{task_id}/"
-                    if task.result_path != expected_prefix:
+                    if not is_valid_task_result_prefix(task_id, task.result_path):
                         continue
-                    exported_keys = await self._storage.list_keys(expected_prefix)
+                    assert task.result_path is not None
+                    exported_keys = await self._storage.list_keys(task.result_path)
                     if not exported_keys:
                         continue
                     await self._storage.delete_prefix(task_artifacts_prefix(task_id))
@@ -260,6 +271,76 @@ class WorkDirSweeper:
                     deleted += 1
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Sweeper: сбой очистки артефактов task=%s: %s", task_id, exc)
+        return deleted
+
+    async def _sweep_result_artifacts(self, now: datetime) -> int:
+        """Удалить сиротские объекты под results/: проигравшие попытки DONE и остатки FAILED."""
+        if self._storage is None:
+            return 0
+        try:
+            keys = await self._storage.list_keys("results/")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Sweeper: не прочитан префикс results/ в хранилище: %s", exc)
+            return 0
+
+        keys_by_task: dict[str, list[str]] = {}
+        for key in keys:
+            parts = key.split("/", 2)
+            if len(parts) >= 2 and parts[0] == "results" and _is_task_id(parts[1]):
+                keys_by_task.setdefault(parts[1], []).append(key)
+
+        deleted = 0
+        for task_id in sorted(keys_by_task):
+            try:
+                task = await self._repo.get(task_id)
+                if task is None:
+                    continue
+                if task.status in (
+                    TaskStatus.PENDING,
+                    TaskStatus.PROCESSING,
+                    TaskStatus.WAITING_QUOTA,
+                ) or _has_active_lease(task, now):
+                    continue
+                if task.status == TaskStatus.DONE:
+                    if not is_valid_task_result_prefix(task_id, task.result_path):
+                        continue
+                    assert task.result_path is not None
+                    exported_keys = await self._storage.list_keys(task.result_path)
+                    if not exported_keys:
+                        continue
+                    attempts_base = f"results/{task_id}/attempts/"
+                    orphan_prefixes: set[str] = set()
+                    for key in keys_by_task[task_id]:
+                        if not key.startswith(attempts_base):
+                            continue
+                        rest = key[len(attempts_base) :]
+                        attempt_id = rest.split("/", 1)[0]
+                        if not attempt_id:
+                            continue
+                        candidate_prefix = f"{attempts_base}{attempt_id}/"
+                        if candidate_prefix != task.result_path:
+                            orphan_prefixes.add(candidate_prefix)
+                    for orphan_prefix in sorted(orphan_prefixes):
+                        await self._storage.delete_prefix(orphan_prefix)
+                        logger.info(
+                            "Sweeper: удалена сиротская попытка публикации %s для task=%s",
+                            orphan_prefix,
+                            task_id,
+                        )
+                        deleted += 1
+                elif task.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+                    updated_at = _as_utc(task.updated_at)
+                    if now - updated_at < self._retention:
+                        continue
+                    await self._storage.delete_prefix(task_results_prefix(task_id))
+                    logger.info(
+                        "Sweeper: очищены сиротские results/ для %s задачи task=%s",
+                        task.status.value,
+                        task_id,
+                    )
+                    deleted += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Sweeper: сбой очистки results/ task=%s: %s", task_id, exc)
         return deleted
 
     async def _sweep_one(self, entry: Path) -> bool:
@@ -711,12 +792,11 @@ class PipelineWorker:
 
     async def _cleanup_completed_work_dir(self, job: PipelineJob, result_path: str) -> None:
         """Best-effort удалить scratch и промежуточные артефакты после подтверждённого экспорта."""
-        expected_prefix = f"results/{job.task_id}/"
-        if result_path != expected_prefix:
+        if not is_valid_task_result_prefix(job.task_id, result_path):
             return
 
-        # Промежуточные материалы в MinIO (tasks/<task_id>/) чистим только после
-        # подтверждения наличия результата в results/<task_id>/ и статуса DONE.
+        # Промежуточные материалы в MinIO (tasks/<task_id>/) и проигравшие попытки
+        # чистим только после подтверждения наличия результата и статуса DONE.
         if self._storage is not None and _is_task_id(job.task_id):
             try:
                 confirmed = True
@@ -725,10 +805,24 @@ class PipelineWorker:
                     confirmed = (
                         persisted is not None
                         and persisted.status == TaskStatus.DONE
-                        and persisted.result_path == expected_prefix
+                        and persisted.result_path == result_path
                     )
-                if confirmed and await self._storage.list_keys(expected_prefix):
+                if confirmed and await self._storage.list_keys(result_path):
                     await self._storage.delete_prefix(task_artifacts_prefix(job.task_id))
+                    attempts_base = f"results/{job.task_id}/attempts/"
+                    attempt_keys = await self._storage.list_keys(attempts_base)
+                    loser_prefixes: set[str] = set()
+                    for key in attempt_keys:
+                        rest = key[len(attempts_base) :]
+                        attempt_id = rest.split("/", 1)[0]
+                        if not attempt_id:
+                            continue
+                        candidate = f"{attempts_base}{attempt_id}/"
+                        if candidate != result_path:
+                            loser_prefixes.add(candidate)
+                    for loser_prefix in sorted(loser_prefixes):
+                        with contextlib.suppress(Exception):
+                            await self._storage.delete_prefix(loser_prefix)
                     logger.info(
                         "Воркер: очищены промежуточные артефакты завершённой задачи task=%s",
                         job.task_id,

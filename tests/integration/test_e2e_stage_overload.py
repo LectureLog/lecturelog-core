@@ -387,7 +387,8 @@ async def test_e2e_text_single_503_retries_same_model_without_group_failover(tmp
             task_id = r.json()["task_id"]
             status = await _wait_terminal(api, task_id, repo)
             assert status["error"] is None
-            assert status["result_path"] == f"results/{task_id}/"
+            assert status["result_path"] is not None
+            assert status["result_path"].startswith(f"results/{task_id}/attempts/")
     finally:
         await worker.stop()
         await sdk_client.close()
@@ -770,7 +771,8 @@ async def test_e2e_video_mode_vlm_budget_degradation_preserves_frames_and_skips_
             tid = r.json()["task_id"]
             st = await _wait_terminal(api, tid, repo)
             assert st["error"] is None
-            assert st["result_path"] == f"results/{tid}/"
+            assert st["result_path"] is not None
+            assert st["result_path"].startswith(f"results/{tid}/attempts/")
 
             res = await api.get(f"/api/v1/tasks/{tid}/result")
             assert res.status_code == 200
@@ -907,7 +909,8 @@ async def test_e2e_document_mode_v2_transport_skip_and_schema_repair_cap(tmp_pat
             tid = r.json()["task_id"]
             st = await _wait_terminal(api, tid, repo)
             assert st["error"] is None
-            assert st["result_path"] == f"results/{tid}/"
+            assert st["result_path"] is not None
+            assert st["result_path"].startswith(f"results/{tid}/attempts/")
     finally:
         await worker.stop()
         await sdk_client.close()

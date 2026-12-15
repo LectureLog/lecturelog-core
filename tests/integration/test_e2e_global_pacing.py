@@ -415,8 +415,12 @@ async def test_e2e_two_competing_lectures_audio_and_video_obey_rpm_and_concurren
                 _wait_terminal(api, tid_audio, repo),
                 _wait_terminal(api, tid_video, repo),
             )
-            assert st_audio["error"] is None and st_audio["result_path"] == f"results/{tid_audio}/"
-            assert st_video["error"] is None and st_video["result_path"] == f"results/{tid_video}/"
+            assert st_audio["error"] is None and st_audio["result_path"].startswith(
+                f"results/{tid_audio}/attempts/"
+            )
+            assert st_video["error"] is None and st_video["result_path"].startswith(
+                f"results/{tid_video}/attempts/"
+            )
     finally:
         await worker.stop()
         await pacer.aclose()
@@ -534,7 +538,9 @@ async def test_e2e_cancel_waiting_lecture_spends_zero_attempts(tmp_path):
 
             release_first.set()
             st1 = await _wait_terminal(api, tid1, repo)
-            assert st1["error"] is None and st1["result_path"] == f"results/{tid1}/"
+            assert st1["error"] is None and st1["result_path"].startswith(
+                f"results/{tid1}/attempts/"
+            )
     finally:
         await worker.stop()
         await pacer.aclose()
@@ -585,12 +591,17 @@ async def test_e2e_changing_concurrency_preserves_result_format(tmp_path):
                 assert r.status_code == 200
                 tid = r.json()["task_id"]
                 st = await _wait_terminal(api, tid, repo)
-                assert st["error"] is None and st["result_path"] == f"results/{tid}/"
+                assert st["error"] is None and st["result_path"].startswith(
+                    f"results/{tid}/attempts/"
+                )
                 res = await api.get(f"/api/v1/tasks/{tid}/result")
                 assert res.status_code == 200
+                prefix_bytes = st["result_path"].encode("utf-8")
                 with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
                     return {
-                        name: zf.read(name).replace(tid.encode("utf-8"), b"<TASK_ID>")
+                        name: zf.read(name)
+                        .replace(prefix_bytes, b"results/<TASK_ID>/")
+                        .replace(tid.encode("utf-8"), b"<TASK_ID>")
                         for name in sorted(zf.namelist())
                     }
         finally:

@@ -737,7 +737,9 @@ async def test_rpd_partial_sections_defers_frees_worker_restarts_and_resumes_tex
             done_a = await repo.get(task_a)
             assert done_a is not None
             assert done_a.status == TaskStatus.DONE
-            assert done_a.result_path == f"results/{task_a}/"
+            assert done_a.result_path is not None
+            assert done_a.result_path.startswith(f"results/{task_a}/attempts/")
+            assert done_a.result_path.endswith("/")
             assert done_a.defer_reason is None
             assert done_a.deferred_quota_scope is None
             assert done_a.next_retry_at is None

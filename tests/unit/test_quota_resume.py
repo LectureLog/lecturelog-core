@@ -910,5 +910,7 @@ async def test_rollback_disables_new_deferrals_while_completing_existing_waiting
     assert done.defer_reason is None
     assert done.deferred_quota_scope is None
     assert done.next_retry_at is None
-    assert done.result_path == f"results/{task_id}/"
+    assert done.result_path is not None
+    assert done.result_path.startswith(f"results/{task_id}/attempts/")
+    assert done.result_path.endswith("/")
     webhook.notify.assert_awaited_once_with(task_id, TaskStatus.DONE, error=None, error_code=None)
