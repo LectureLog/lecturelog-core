@@ -17,12 +17,18 @@ from lecturelog.infrastructure.llm.telemetry import (
 )
 
 
-def _ok_json_body(content: str, *, prompt_tokens: int = 120, completion_tokens: int = 45) -> dict:
+def _ok_json_body(
+    content: str,
+    *,
+    model: str = "google/gemini-3.5-flash",
+    prompt_tokens: int = 120,
+    completion_tokens: int = 45,
+) -> dict:
     return {
         "id": "gen-1",
         "object": "chat.completion",
         "created": 1700000000,
-        "model": "google/gemini-3.5-flash",
+        "model": model,
         "choices": [
             {
                 "index": 0,
@@ -139,7 +145,13 @@ async def test_http_attempts_match_real_wire_sends_regardless_of_sdk_retries(sdk
 async def test_invalid_json_records_usage_without_accepted_result():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
-            200, json=_ok_json_body("{not valid json", prompt_tokens=80, completion_tokens=20)
+            200,
+            json=_ok_json_body(
+                "{not valid json",
+                model="google/gemini-3.6-flash",
+                prompt_tokens=80,
+                completion_tokens=20,
+            ),
         )
 
     registry = RouterTelemetryRegistry()

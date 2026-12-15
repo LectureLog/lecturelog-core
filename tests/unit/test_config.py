@@ -243,16 +243,19 @@ def test_s3_config_reads_env(monkeypatch):
 
 
 def test_frames_config_defaults(monkeypatch):
-    # По умолчанию стадия кадров включена, модели VLM — fallback-список с flash-lite первым.
+    # По умолчанию стадия кадров включена, оба маршрута (QC и классификация) на проверенном Flash;
+    # Lite для QC включается отдельно флагом LLM_LITE_VIDEO_SLIDES=true.
     monkeypatch.delenv("FRAMES_ENABLED", raising=False)
     monkeypatch.delenv("LLM_MODELS_VIDEO_SLIDES", raising=False)
+    monkeypatch.delenv("LLM_LITE_VIDEO_SLIDES", raising=False)
     monkeypatch.delenv("LLM_MODELS_FRAMES_CLASSIFY", raising=False)
     monkeypatch.delenv("LLM_EFFORT_FRAMES_CLASSIFY", raising=False)
     for k, v in _env().items():
         monkeypatch.setenv(k, v)
     cfg = AppConfig()
     assert cfg.frames.enabled is True
-    assert cfg.frames.models[0] == "google/gemini-3.5-flash-lite"
+    assert cfg.frames.lite_qc is False
+    assert cfg.frames.models[0] == "google/gemini-3.6-flash"
     # Классификация режимов — на тяжёлой модели с бóльшим effort (1-2 вызова);
     # high: её решения самые нагруженные, а на medium модель недетерминированно
     # путала слайды с доской (ч/б board-рендер на слайдовых лекциях)

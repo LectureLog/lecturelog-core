@@ -5,6 +5,7 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -88,6 +89,134 @@ if TYPE_CHECKING:
     from lecturelog.application.checkpoints import TaskCheckpointSession
 
 logger = logging.getLogger(__name__)
+
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+
+
+class SubsplitDefectError(ValueError):
+    """Локальный дефект разбиения одной темы (заголовок, порядок, покрытие, границы)."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def validate_subsplit_sections(
+    raw_sections: Any,
+    *,
+    topic_start: str,
+    topic_end: str,
+    ordered_cues: Sequence[TranscriptBlock] | None = None,
+) -> list[dict[str, str]]:
+    """Проверить разбиение одной темы: схема, русские заголовки, порядок, границы и покрытие."""
+    if not isinstance(raw_sections, list) or not raw_sections:
+        raise SubsplitDefectError(
+            "schema_error", "Ответ subsplit должен быть непустым JSON-массивом"
+        )
+
+    topic_start_s = parse_srt_time(topic_start)
+    topic_end_s = parse_srt_time(topic_end)
+    topic_duration = max(0.0, topic_end_s - topic_start_s)
+    bound_tol = max(15.0, topic_duration * 0.1)
+
+    normalized: list[dict[str, str]] = []
+    parsed_spans: list[tuple[float, float]] = []
+    prev_start_s: float | None = None
+    prev_end_s: float | None = None
+
+    for idx, item in enumerate(raw_sections):
+        if not isinstance(item, dict):
+            raise SubsplitDefectError("schema_error", f"section[{idx}] должен быть объектом JSON")
+        raw_title = item.get("title")
+        if not isinstance(raw_title, str) or not raw_title.strip():
+            raise SubsplitDefectError(
+                "schema_error", f"section[{idx}] не содержит непустого заголовка"
+            )
+        title = raw_title.strip()
+        if not _CYRILLIC_RE.search(title):
+            raise SubsplitDefectError(
+                "non_russian_title",
+                f"section[{idx}] имеет нерусский заголовок: {title!r}",
+            )
+
+        raw_start = item.get("start")
+        raw_end = item.get("end")
+        if not isinstance(raw_start, str) or not raw_start.strip():
+            raise SubsplitDefectError("invalid_boundaries", f"section[{idx}] не содержит start")
+        if not isinstance(raw_end, str) or not raw_end.strip():
+            raise SubsplitDefectError("invalid_boundaries", f"section[{idx}] не содержит end")
+        try:
+            start_s = parse_srt_time(raw_start)
+            end_s = parse_srt_time(raw_end)
+        except (ValueError, TypeError) as exc:
+            raise SubsplitDefectError(
+                "invalid_boundaries", f"section[{idx}] имеет некорректный таймкод: {exc}"
+            ) from exc
+
+        if start_s < 0 or end_s <= start_s:
+            raise SubsplitDefectError(
+                "invalid_boundaries",
+                f"section[{idx}] имеет непригодные границы ({raw_start} -> {raw_end})",
+            )
+        if start_s < max(0.0, topic_start_s - bound_tol) or end_s > topic_end_s + bound_tol:
+            raise SubsplitDefectError(
+                "invalid_boundaries",
+                f"section[{idx}] выходит за границы темы ({topic_start}..{topic_end})",
+            )
+        if (
+            prev_start_s is not None
+            and prev_end_s is not None
+            and (start_s < prev_start_s or end_s <= prev_end_s)
+        ):
+            raise SubsplitDefectError(
+                "non_monotonic_sequence",
+                f"section[{idx}] нарушает последовательность ({raw_start}..{raw_end})",
+            )
+        prev_start_s = start_s
+        prev_end_s = end_s
+        parsed_spans.append((start_s, end_s))
+        normalized.append({"title": title, "start": raw_start.strip(), "end": raw_end.strip()})
+
+    in_topic_cues = (
+        [cue for cue in ordered_cues if cue.end_s > topic_start_s and cue.start_s < topic_end_s]
+        if ordered_cues
+        else []
+    )
+    cov_tol = max(15.0, topic_duration * 0.2)
+    if in_topic_cues:
+        uncovered = [
+            cue
+            for cue in in_topic_cues
+            if not any(
+                sec_end > cue.start_s and sec_start < cue.end_s
+                for sec_start, sec_end in parsed_spans
+            )
+        ]
+        uncovered_duration = sum(max(0.0, cue.end_s - cue.start_s) for cue in uncovered)
+        if uncovered and (
+            uncovered_duration > cov_tol or (len(uncovered) / len(in_topic_cues)) > 0.25
+        ):
+            raise SubsplitDefectError(
+                "incomplete_coverage",
+                f"subsplit не покрыл реплики темы: {[c.block_id for c in uncovered[:5]]}",
+            )
+    elif topic_duration > 0:
+        if (
+            parsed_spans[0][0] > topic_start_s + cov_tol
+            or parsed_spans[-1][1] < topic_end_s - cov_tol
+        ):
+            raise SubsplitDefectError(
+                "incomplete_coverage",
+                f"subsplit не покрывает интервал темы ({topic_start}..{topic_end})",
+            )
+        for (_, prev_end), (next_start, _) in zip(parsed_spans, parsed_spans[1:], strict=False):
+            if next_start - prev_end > cov_tol:
+                raise SubsplitDefectError(
+                    "incomplete_coverage",
+                    "subsplit оставил непокрытый разрыв внутри темы",
+                )
+
+    return normalized
 
 
 def _repair_section_timeline(
@@ -363,6 +492,15 @@ class GeminiStructurizer(Structurizer):
 
         effective_on_usage = _capture_usage if capture_model_from_usage else on_usage
 
+        def _parse_and_validate(raw_text: str) -> list[dict[str, str]]:
+            parsed = _parse_json(raw_text)
+            return validate_subsplit_sections(
+                parsed,
+                topic_start=start,
+                topic_end=end,
+                ordered_cues=ordered_cues,
+            )
+
         with llm_operation(
             stage="subsplit",
             work_unit=f"topic:{topic_index}",
@@ -382,19 +520,102 @@ class GeminiStructurizer(Structurizer):
             )
             actual_effort = op.effort or self._effort_subsplit
             try:
-                sections = _parse_json(raw)
-                if not isinstance(sections, list) or not sections:
-                    op.reject("schema_error")
-                    raise ValueError("Ответ subsplit должен быть непустым JSON-массивом")
+                sections = _parse_and_validate(raw)
                 op.accept()
-            except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
-                # Fallback в одну секцию только при невалидном JSON/схеме ответа модели;
-                # транспортные/квотные/auth ошибки LLM пробрасываются и останавливают стадию.
-                logger.warning(
-                    "subsplit темы #%d вернул невалидный ответ (%s), fallback в одну секцию",
-                    topic_index,
-                    error,
+                return (topic_index, sections, actual_model, actual_effort, False)
+            except (
+                json.JSONDecodeError,
+                SubsplitDefectError,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as error:
+                defect_reason = (
+                    error.reason
+                    if isinstance(error, SubsplitDefectError)
+                    else (
+                        "invalid_json"
+                        if isinstance(error, json.JSONDecodeError)
+                        else "schema_error"
+                    )
                 )
+                op.reject(defect_reason)
+                # Локальный дефект исправляется только в затронутой теме: при наличии
+                # альтернативной модели (например, Flash-резерв после Lite) делаем один
+                # точечный повтор этой темы в пределах бюджета; ошибки квоты (LlmCallError)
+                # при этом пробрасываются и никогда не принимаются за валидное разбиение.
+                repair_models = [m for m in self._subsplit_models if m != actual_model]
+                can_retry_locally = bool(repair_models) and (
+                    op.remaining_attempts is None or op.remaining_attempts > 0
+                )
+                if can_retry_locally:
+                    logger.warning(
+                        "subsplit темы #%d имеет локальный дефект (%s: %s), "
+                        "выполняем точечный повтор на резервном маршруте %s",
+                        topic_index,
+                        defect_reason,
+                        error,
+                        repair_models,
+                    )
+                    captured_model = None
+                    op.set_next_route_change_reason(f"subsplit_defect:{defect_reason}")
+                    repair_raw = await self._gemini.call(
+                        prompt=f"{split_prompt_template}\n{fragment}",
+                        models=repair_models,
+                        on_usage=effective_on_usage,
+                        effort=self._effort_subsplit,
+                    )
+                    repaired_model = (
+                        captured_model
+                        or op.current_model
+                        or (repair_models[0] if repair_models else actual_model)
+                    )
+                    repaired_effort = op.effort or self._effort_subsplit
+                    try:
+                        repaired_sections = _parse_and_validate(repair_raw)
+                        op.accept()
+                        return (
+                            topic_index,
+                            repaired_sections,
+                            repaired_model,
+                            repaired_effort,
+                            False,
+                        )
+                    except (
+                        json.JSONDecodeError,
+                        SubsplitDefectError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                    ) as repair_error:
+                        repair_reason = (
+                            repair_error.reason
+                            if isinstance(repair_error, SubsplitDefectError)
+                            else (
+                                "invalid_json"
+                                if isinstance(repair_error, json.JSONDecodeError)
+                                else "schema_error"
+                            )
+                        )
+                        op.reject(repair_reason)
+                        logger.warning(
+                            "повтор subsplit темы #%d также вернул дефект (%s: %s), "
+                            "fallback в одну секцию",
+                            topic_index,
+                            repair_reason,
+                            repair_error,
+                        )
+                        actual_model = repaired_model
+                        actual_effort = repaired_effort
+                else:
+                    # Fallback в одну секцию только при локальном дефекте ответа модели;
+                    # транспортные/квотные/auth ошибки LLM пробрасываются и останавливают стадию.
+                    logger.warning(
+                        "subsplit темы #%d вернул дефектный ответ (%s: %s), fallback в одну секцию",
+                        topic_index,
+                        defect_reason,
+                        error,
+                    )
                 return (
                     topic_index,
                     [{"title": str(topic_data["title"]), "start": start, "end": end}],
@@ -402,7 +623,6 @@ class GeminiStructurizer(Structurizer):
                     actual_effort,
                     True,
                 )
-        return (topic_index, sections, actual_model, actual_effort, False)
 
     async def _split_topic_into_sections(
         self,

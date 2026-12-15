@@ -1304,16 +1304,22 @@ class LlmClient:
             usage = getattr(resp, "usage", None)
             prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
             completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+            raw_resp_model = getattr(resp, "model", None)
+            actual_model = (
+                raw_resp_model.strip()
+                if isinstance(raw_resp_model, str) and raw_resp_model.strip()
+                else model
+            )
             if usage is not None:
                 op.record_response_with_usage(
-                    model=model,
+                    model=actual_model,
                     prompt_tokens=prompt_tokens,
                     output_tokens=completion_tokens,
                     fallback_sink=self._telemetry,
                 )
             await _emit_usage(
                 on_usage,
-                {"model": model, "prompt": prompt_tokens, "output": completion_tokens},
+                {"model": actual_model, "prompt": prompt_tokens, "output": completion_tokens},
             )
             return text
 

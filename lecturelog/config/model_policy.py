@@ -25,12 +25,11 @@ DEFAULT_FLASH_MODELS: tuple[str, ...] = (
     "google/gemini-3.6-flash",
     "google/gemini-3.8-flash",
 )
-DEFAULT_RENDER_LITE_MODELS: tuple[str, ...] = ("google/gemini-3.5-flash-lite",)
-DEFAULT_VIDEO_QC_MODELS: tuple[str, ...] = (
-    "google/gemini-3.5-flash-lite",
-    "google/gemini-3.6-flash",
-    "google/gemini-3.8-flash",
-)
+DEFAULT_LITE_MODEL: str = "google/gemini-3.5-flash-lite"
+DEFAULT_RENDER_LITE_MODELS: tuple[str, ...] = (DEFAULT_LITE_MODEL,)
+# Все вспомогательные Lite-профили выключены по умолчанию до живой проверки
+# (см. 23-byok-audit.md): контрольный профиль QC кадров также держится на Flash.
+DEFAULT_VIDEO_QC_MODELS: tuple[str, ...] = DEFAULT_FLASH_MODELS
 
 _ALLOWED_GEMINI_RE = re.compile(r"^google/gemini-[a-z0-9][a-z0-9._-]*$")
 _TOKEN_SPLIT_RE = re.compile(r"[-_./:]+")
@@ -121,3 +120,17 @@ def sanitize_stage_models(
             )
 
     return allowed
+
+
+def apply_lite_toggle(
+    models: Sequence[str],
+    *,
+    enabled: bool,
+    stage: str,
+    lite_model: str = DEFAULT_LITE_MODEL,
+) -> list[str]:
+    """При включении флага поставить Lite первым кандидатом стадии с сохранением Flash-резерва."""
+    base = sanitize_stage_models(models, stage=stage)
+    if not enabled:
+        return base
+    return sanitize_stage_models([lite_model, *base], stage=stage)

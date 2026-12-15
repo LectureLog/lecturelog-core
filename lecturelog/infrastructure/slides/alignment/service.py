@@ -748,10 +748,14 @@ class DocumentAlignmentService:
                             llm_state["unavailable"] = True
                             llm_state["reason"] = _skip_reason_for(error)
                         raise
-                    first = validate_semantic_response(
-                        raw, entry=entry, candidates=candidates, blocks=blocks
-                    )
-                    first_verdict = parse_semantic_match(raw) if first is None else None
+                    try:
+                        first = validate_semantic_response(
+                            raw, entry=entry, candidates=candidates, blocks=blocks
+                        )
+                        first_verdict = parse_semantic_match(raw) if first is None else None
+                    except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
+                        op.reject(_semantic_defect_reason(error))
+                        raise
                     verify_actual_model = (
                         verify_captured_model
                         or op.current_model
@@ -905,13 +909,17 @@ class DocumentAlignmentService:
                                 llm_state["unavailable"] = True
                                 llm_state["reason"] = _skip_reason_for(error)
                             raise
-                        second = validate_semantic_response(
-                            second_raw,
-                            entry=entry,
-                            candidates=candidates,
-                            blocks=blocks,
-                            strong_judge_agrees=True,
-                        )
+                        try:
+                            second = validate_semantic_response(
+                                second_raw,
+                                entry=entry,
+                                candidates=candidates,
+                                blocks=blocks,
+                                strong_judge_agrees=True,
+                            )
+                        except (json.JSONDecodeError, ValueError, TypeError, KeyError) as error:
+                            recheck_op.reject(_semantic_defect_reason(error))
+                            raise
                         recheck_actual_model = (
                             recheck_captured_model
                             or recheck_op.current_model
@@ -947,7 +955,6 @@ class DocumentAlignmentService:
                                 entry.slide_num,
                                 save_err,
                             )
-
                 # Подтверждением считается только тот же раздел: судья, уехавший
                 # в другой раздел, не перепроверил вердикт первого прохода, а
                 # выдал свой собственный — независимой проверки у такого раздела
@@ -1151,6 +1158,15 @@ class DocumentAlignmentService:
         if not refs:
             raise ValueError("section timeline is empty")
         return tuple(refs)
+
+
+def _semantic_defect_reason(error: Exception) -> str:
+    if isinstance(error, json.JSONDecodeError):
+        return "invalid_json"
+    lowered = str(error).lower()
+    if "quote" in lowered or "evidence" in lowered:
+        return "ungrounded_evidence"
+    return "schema_error"
 
 
 def _is_supported_image(path: Path) -> bool:

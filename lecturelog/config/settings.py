@@ -12,6 +12,7 @@ from lecturelog.config.model_policy import (
     DEFAULT_FLASH_MODELS,
     DEFAULT_RENDER_LITE_MODELS,
     DEFAULT_VIDEO_QC_MODELS,
+    apply_lite_toggle,
     sanitize_stage_models,
 )
 from lecturelog.config.quota_policy import QuotaPacingPolicy, build_pacing_policy_from_env
@@ -133,6 +134,15 @@ class LlmConfig(BaseSettings):
     models_slide_match_legacy_pass2: str = Field("", alias="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2")
     models_slide_catalog: str = Field("", alias="LLM_MODELS_SLIDE_CATALOG")
     models_slide_verify: str = Field("", alias="LLM_MODELS_SLIDE_VERIFY")
+    # Независимые переключатели Lite (google/gemini-3.5-flash-lite) для массовых
+    # вспомогательных операций. Все выключены по умолчанию до живой проверки:
+    # отключение одного варианта не затрагивает остальные и не меняет split/render.
+    lite_subsplit: bool = Field(False, alias="LLM_LITE_SUBSPLIT")
+    lite_slide_match_legacy: bool = Field(False, alias="LLM_LITE_SLIDE_MATCH_LEGACY")
+    lite_slide_match_legacy_pass1: bool = Field(False, alias="LLM_LITE_SLIDE_MATCH_LEGACY_PASS1")
+    lite_slide_match_legacy_pass2: bool = Field(False, alias="LLM_LITE_SLIDE_MATCH_LEGACY_PASS2")
+    lite_slide_catalog: bool = Field(False, alias="LLM_LITE_SLIDE_CATALOG")
+    lite_slide_verify: bool = Field(False, alias="LLM_LITE_SLIDE_VERIFY")
     # Общий темп запросов (A2): область лимита = (project_group, model_group).
     # Числовые RPM берутся строго из настроек проекта AI Studio; пусто — явная диагностика
     # без автоматического повышения нагрузки.
@@ -157,10 +167,14 @@ class LlmConfig(BaseSettings):
             stage="LLM_MODELS_SPLIT",
             fallback_on_empty=DEFAULT_FLASH_MODELS,
         )
-        subsplit = sanitize_stage_models(
-            _split_csv(self.models_subsplit),
+        subsplit = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_subsplit),
+                stage="LLM_MODELS_SUBSPLIT",
+                fallback_on_empty=DEFAULT_FLASH_MODELS,
+            ),
+            enabled=self.lite_subsplit,
             stage="LLM_MODELS_SUBSPLIT",
-            fallback_on_empty=DEFAULT_FLASH_MODELS,
         )
         render = sanitize_stage_models(
             _split_csv(self.models_render),
@@ -177,25 +191,41 @@ class LlmConfig(BaseSettings):
             stage="LLM_MODELS_SLIDE_MATCH",
             fallback_on_empty=DEFAULT_FLASH_MODELS,
         )
-        legacy_pass1 = sanitize_stage_models(
-            _split_csv(self.models_slide_match_legacy_pass1),
+        legacy_pass1 = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_slide_match_legacy_pass1),
+                stage="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS1",
+                fallback_on_empty=slide_match,
+            ),
+            enabled=self.lite_slide_match_legacy or self.lite_slide_match_legacy_pass1,
             stage="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS1",
-            fallback_on_empty=slide_match,
         )
-        legacy_pass2 = sanitize_stage_models(
-            _split_csv(self.models_slide_match_legacy_pass2),
+        legacy_pass2 = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_slide_match_legacy_pass2),
+                stage="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2",
+                fallback_on_empty=slide_match,
+            ),
+            enabled=self.lite_slide_match_legacy or self.lite_slide_match_legacy_pass2,
             stage="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2",
-            fallback_on_empty=slide_match,
         )
-        catalog = sanitize_stage_models(
-            _split_csv(self.models_slide_catalog),
+        catalog = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_slide_catalog),
+                stage="LLM_MODELS_SLIDE_CATALOG",
+                fallback_on_empty=slide_match,
+            ),
+            enabled=self.lite_slide_catalog,
             stage="LLM_MODELS_SLIDE_CATALOG",
-            fallback_on_empty=slide_match,
         )
-        verify = sanitize_stage_models(
-            _split_csv(self.models_slide_verify),
+        verify = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_slide_verify),
+                stage="LLM_MODELS_SLIDE_VERIFY",
+                fallback_on_empty=slide_match,
+            ),
+            enabled=self.lite_slide_verify,
             stage="LLM_MODELS_SLIDE_VERIFY",
-            fallback_on_empty=slide_match,
         )
         self.models_split = ",".join(split)
         self.models_subsplit = ",".join(subsplit)
@@ -276,6 +306,7 @@ class FramesConfig(BaseSettings):
     model_config = _BASE
     enabled: bool = Field(True, alias="FRAMES_ENABLED")
     models_raw: str = Field(_DEFAULT_VIDEO_QC_CSV, alias="LLM_MODELS_VIDEO_SLIDES")
+    lite_qc: bool = Field(False, alias="LLM_LITE_VIDEO_SLIDES")
     effort: str = Field("medium", alias="LLM_EFFORT_VIDEO_SLIDES")
     # Классификация режимов — 1-2 вызова на лекцию, но её решения (тип, bbox,
     # board_kind) самые нагруженные: тяжёлая модель + high почти бесплатны.
@@ -286,10 +317,14 @@ class FramesConfig(BaseSettings):
 
     @model_validator(mode="after")
     def validate_and_sanitize_models(self) -> FramesConfig:
-        qc = sanitize_stage_models(
-            _split_csv(self.models_raw),
+        qc = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_raw),
+                stage="LLM_MODELS_VIDEO_SLIDES",
+                fallback_on_empty=DEFAULT_VIDEO_QC_MODELS,
+            ),
+            enabled=self.lite_qc,
             stage="LLM_MODELS_VIDEO_SLIDES",
-            fallback_on_empty=DEFAULT_VIDEO_QC_MODELS,
         )
         classify = sanitize_stage_models(
             _split_csv(self.classify_models_raw),

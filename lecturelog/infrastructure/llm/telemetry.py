@@ -169,6 +169,7 @@ class StageAttemptSummary:
     responses_with_usage: int = 0
     accepted_results: int = 0
     rejected_results: int = 0
+    rejected_reasons: tuple[tuple[str, str], ...] = ()
     indeterminate_attempts: int = 0
     skipped_operations: int = 0
     skipped_reasons: tuple[tuple[str, str], ...] = ()
@@ -206,6 +207,7 @@ class TaskAttemptSummary:
     responses_with_usage: int = 0
     accepted_results: int = 0
     rejected_results: int = 0
+    rejected_reasons: tuple[tuple[str, str], ...] = ()
     indeterminate_attempts: int = 0
     skipped_operations: int = 0
     checkpoint_hits: int = 0
@@ -378,6 +380,7 @@ class RouterTelemetryRegistry:
                     "responses_with_usage": 0,
                     "accepted_results": 0,
                     "rejected_results": 0,
+                    "rejected_reasons": [],
                     "indeterminate_attempts": 0,
                     "skipped_operations": 0,
                     "skipped_reasons": [],
@@ -429,10 +432,13 @@ class RouterTelemetryRegistry:
                 st["responses_with_usage"] += 1
                 st["prompt_tokens"] += int(ev.prompt_tokens or 0)
                 st["output_tokens"] += int(ev.output_tokens or 0)
+                if ev.model:
+                    st["models_and_efforts"].add((ev.model, ev.effort))
             elif ev.event_type == "result_accepted":
                 st["accepted_results"] += 1
             elif ev.event_type == "result_rejected":
                 st["rejected_results"] += 1
+                st["rejected_reasons"].append((ev.work_unit, ev.outcome))
             elif ev.event_type == "attempt_indeterminate":
                 st["indeterminate_attempts"] += 1
             elif ev.event_type == "operation_skipped":
@@ -485,6 +491,7 @@ class RouterTelemetryRegistry:
                 responses_with_usage=vals["responses_with_usage"],
                 accepted_results=vals["accepted_results"],
                 rejected_results=vals["rejected_results"],
+                rejected_reasons=tuple(vals["rejected_reasons"]),
                 indeterminate_attempts=vals["indeterminate_attempts"],
                 skipped_operations=vals["skipped_operations"],
                 skipped_reasons=tuple(vals["skipped_reasons"]),
@@ -1083,6 +1090,7 @@ class ActiveOperation:
                 attempt=max(self.attempt, 1),
                 http_attempt=self.http_attempt,
                 outcome="accepted",
+                effort=self.effort,
                 result_accepted=True,
             ),
             fallback_sink=fallback_sink,
@@ -1283,6 +1291,7 @@ class ActiveOperation:
                 attempt=max(self.attempt, 1),
                 http_attempt=self.http_attempt,
                 outcome=self.last_outcome,
+                effort=self.effort,
                 result_accepted=False,
             ),
             fallback_sink=fallback_sink,
@@ -1942,4 +1951,69 @@ def compare_render_profile_runs(
         candidate_quality_errors=cand_render.quality_errors,
         candidate_overload_errors=cand_render.overload_errors,
         is_live_measurement=is_live_measurement,
+    )
+
+
+@dataclass(frozen=True)
+class AuxiliaryOperationComparison:
+    """Сравнение контрольного (Flash) и кандидатского (Lite) прогона одной операции."""
+
+    stage: str
+    baseline_task_id: str
+    candidate_task_id: str
+    baseline_models_and_efforts: tuple[tuple[str, str | None], ...]
+    candidate_models_and_efforts: tuple[tuple[str, str | None], ...]
+    baseline_http_attempts: int
+    candidate_http_attempts: int
+    baseline_accepted_results: int
+    candidate_accepted_results: int
+    baseline_rejected_results: int
+    candidate_rejected_results: int
+    baseline_rejected_reasons: tuple[tuple[str, str], ...]
+    candidate_rejected_reasons: tuple[tuple[str, str], ...]
+    baseline_skipped_operations: int
+    candidate_skipped_operations: int
+    baseline_skipped_reasons: tuple[tuple[str, str], ...]
+    candidate_skipped_reasons: tuple[tuple[str, str], ...]
+    baseline_prompt_tokens: int
+    candidate_prompt_tokens: int
+    baseline_output_tokens: int
+    candidate_output_tokens: int
+    saved_prompt_tokens: int
+    saved_output_tokens: int
+
+
+def compare_auxiliary_operation_runs(
+    baseline: TaskAttemptSummary,
+    candidate: TaskAttemptSummary,
+    *,
+    stage: str,
+) -> AuxiliaryOperationComparison:
+    """Сравнить контрольный и кандидатский прогон для выбранной вспомогательной операции."""
+    base_st = baseline.by_stage.get(stage, StageAttemptSummary())
+    cand_st = candidate.by_stage.get(stage, StageAttemptSummary())
+    return AuxiliaryOperationComparison(
+        stage=stage,
+        baseline_task_id=baseline.task_id,
+        candidate_task_id=candidate.task_id,
+        baseline_models_and_efforts=base_st.models_and_efforts,
+        candidate_models_and_efforts=cand_st.models_and_efforts,
+        baseline_http_attempts=base_st.router_http_attempts,
+        candidate_http_attempts=cand_st.router_http_attempts,
+        baseline_accepted_results=base_st.accepted_results,
+        candidate_accepted_results=cand_st.accepted_results,
+        baseline_rejected_results=base_st.rejected_results,
+        candidate_rejected_results=cand_st.rejected_results,
+        baseline_rejected_reasons=base_st.rejected_reasons,
+        candidate_rejected_reasons=cand_st.rejected_reasons,
+        baseline_skipped_operations=base_st.skipped_operations,
+        candidate_skipped_operations=cand_st.skipped_operations,
+        baseline_skipped_reasons=base_st.skipped_reasons,
+        candidate_skipped_reasons=cand_st.skipped_reasons,
+        baseline_prompt_tokens=base_st.prompt_tokens,
+        candidate_prompt_tokens=cand_st.prompt_tokens,
+        baseline_output_tokens=base_st.output_tokens,
+        candidate_output_tokens=cand_st.output_tokens,
+        saved_prompt_tokens=base_st.prompt_tokens - cand_st.prompt_tokens,
+        saved_output_tokens=base_st.output_tokens - cand_st.output_tokens,
     )

@@ -4,6 +4,7 @@ import pytest
 
 from lecturelog.config.model_policy import (
     DEFAULT_FLASH_MODELS,
+    DEFAULT_LITE_MODEL,
     DEFAULT_VIDEO_QC_MODELS,
     is_allowed_gemini_model,
 )
@@ -54,11 +55,7 @@ def test_llm_config_max_tokens_is_configurable(monkeypatch):
 def test_default_flash_fallback_uses_active_gemini_3_8_flash_while_3_5_remains_allowed(monkeypatch):
     """Резерв Flash по умолчанию — gemini-3.8-flash; 3.5-flash допустима при явном задании."""
     assert DEFAULT_FLASH_MODELS == ("google/gemini-3.6-flash", "google/gemini-3.8-flash")
-    assert DEFAULT_VIDEO_QC_MODELS == (
-        "google/gemini-3.5-flash-lite",
-        "google/gemini-3.6-flash",
-        "google/gemini-3.8-flash",
-    )
+    assert DEFAULT_VIDEO_QC_MODELS == DEFAULT_FLASH_MODELS
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
     monkeypatch.setenv("LLM_MODELS_SPLIT", "google/gemini-3.5-flash")
     assert LlmConfig().split_models == ["google/gemini-3.5-flash"]
@@ -152,8 +149,115 @@ def test_empty_stage_env_inherits_compatible_allowed_profile(monkeypatch):
     assert llm.subsplit_models == list(DEFAULT_FLASH_MODELS)
     assert llm.render_models == list(DEFAULT_FLASH_MODELS)
     assert llm.slide_match_models == list(DEFAULT_FLASH_MODELS)
-    assert frames.models[0] == "google/gemini-3.5-flash-lite"
+    assert frames.models == list(DEFAULT_FLASH_MODELS)
     assert frames.classify_models == list(DEFAULT_FLASH_MODELS)
+
+
+def test_all_auxiliary_lite_toggles_are_off_by_default(monkeypatch):
+    """Все вспомогательные Lite-профили выключены по умолчанию (сохраняют профиль Flash)."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    llm = LlmConfig()
+    frames = FramesConfig()
+
+    assert llm.lite_subsplit is False
+    assert llm.lite_slide_match_legacy is False
+    assert llm.lite_slide_match_legacy_pass1 is False
+    assert llm.lite_slide_match_legacy_pass2 is False
+    assert llm.lite_slide_catalog is False
+    assert llm.lite_slide_verify is False
+    assert frames.lite_qc is False
+
+    for stage_models in (
+        llm.split_models,
+        llm.subsplit_models,
+        llm.render_models,
+        llm.slide_match_legacy_pass1_models,
+        llm.slide_match_legacy_pass2_models,
+        llm.slide_catalog_models,
+        llm.slide_verify_models,
+        frames.models,
+        frames.classify_models,
+    ):
+        assert stage_models == list(DEFAULT_FLASH_MODELS)
+        assert all("lite" not in model for model in stage_models)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "expected_lite_attrs"),
+    [
+        ("LLM_LITE_SUBSPLIT", ("subsplit_models",)),
+        (
+            "LLM_LITE_SLIDE_MATCH_LEGACY",
+            ("slide_match_legacy_pass1_models", "slide_match_legacy_pass2_models"),
+        ),
+        ("LLM_LITE_SLIDE_MATCH_LEGACY_PASS1", ("slide_match_legacy_pass1_models",)),
+        ("LLM_LITE_SLIDE_MATCH_LEGACY_PASS2", ("slide_match_legacy_pass2_models",)),
+        ("LLM_LITE_SLIDE_CATALOG", ("slide_catalog_models",)),
+        ("LLM_LITE_SLIDE_VERIFY", ("slide_verify_models",)),
+    ],
+)
+def test_each_llm_auxiliary_lite_toggle_is_isolated(monkeypatch, env_var, expected_lite_attrs):
+    """Включение одного Lite-флага переводит только целевую операцию и не трогает остальные."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv(env_var, "true")
+
+    llm = LlmConfig()
+    frames = FramesConfig()
+
+    all_attrs = (
+        "split_models",
+        "subsplit_models",
+        "render_models",
+        "slide_match_legacy_pass1_models",
+        "slide_match_legacy_pass2_models",
+        "slide_catalog_models",
+        "slide_verify_models",
+    )
+    for attr in all_attrs:
+        models = getattr(llm, attr)
+        if attr in expected_lite_attrs:
+            assert models == [DEFAULT_LITE_MODEL, *DEFAULT_FLASH_MODELS]
+        else:
+            assert models == list(DEFAULT_FLASH_MODELS)
+
+    assert frames.models == list(DEFAULT_FLASH_MODELS)
+    assert frames.classify_models == list(DEFAULT_FLASH_MODELS)
+
+
+def test_video_qc_lite_toggle_does_not_affect_classify_or_llm_stages(monkeypatch):
+    """Включение Lite для QC кадров не меняет классификацию видео и стадии LlmConfig."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("LLM_LITE_VIDEO_SLIDES", "true")
+
+    llm = LlmConfig()
+    frames = FramesConfig()
+
+    assert frames.models == [DEFAULT_LITE_MODEL, *DEFAULT_FLASH_MODELS]
+    assert frames.classify_models == list(DEFAULT_FLASH_MODELS)
+    assert frames.classify_effort == "high"
+    assert llm.split_models == list(DEFAULT_FLASH_MODELS)
+    assert llm.subsplit_models == list(DEFAULT_FLASH_MODELS)
+    assert llm.render_models == list(DEFAULT_FLASH_MODELS)
+
+
+def test_disabling_one_lite_toggle_keeps_other_enabled_toggles(monkeypatch):
+    """Отключение одного Lite-варианта не выключает остальные."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("LLM_LITE_SUBSPLIT", "true")
+    monkeypatch.setenv("LLM_LITE_SLIDE_CATALOG", "false")
+    monkeypatch.setenv("LLM_LITE_SLIDE_VERIFY", "true")
+    monkeypatch.setenv("LLM_LITE_VIDEO_SLIDES", "true")
+
+    llm = LlmConfig()
+    frames = FramesConfig()
+
+    assert llm.subsplit_models[0] == DEFAULT_LITE_MODEL
+    assert llm.slide_catalog_models == list(DEFAULT_FLASH_MODELS)
+    assert llm.slide_verify_models[0] == DEFAULT_LITE_MODEL
+    assert frames.models[0] == DEFAULT_LITE_MODEL
+    assert frames.classify_models == list(DEFAULT_FLASH_MODELS)
+    assert llm.split_models == list(DEFAULT_FLASH_MODELS)
+    assert llm.render_models == list(DEFAULT_FLASH_MODELS)
 
 
 @pytest.mark.parametrize(
