@@ -180,7 +180,18 @@ async def lifespan(app: FastAPI):
         storage=storage,
         telemetry=llm_telemetry,
     )
-    worker = PipelineWorker(service=service, concurrency=cfg.worker.max_concurrent_tasks)
+    worker = PipelineWorker(
+        service=service,
+        concurrency=cfg.worker.max_concurrent_tasks,
+        repository=repo,
+        storage=storage,
+        work_dir=work_dir,
+        frames_provider_factory=frames_factory,
+        lease_duration=timedelta(seconds=cfg.worker.lease_seconds),
+        heartbeat_interval=timedelta(seconds=cfg.worker.heartbeat_interval_seconds),
+        recovery_poll_interval=timedelta(seconds=cfg.worker.recovery_poll_interval_seconds),
+        task_deadline=timedelta(hours=cfg.worker.task_deadline_hours),
+    )
     await worker.start()
 
     sweeper_task: asyncio.Task | None = None
@@ -191,6 +202,7 @@ async def lifespan(app: FastAPI):
             failed_retention=timedelta(hours=cfg.worker.failed_retention_hours),
             transcript_cache_dir=transcript_cache_dir,
             cache_retention=timedelta(days=cfg.worker.transcript_cache_retention_days),
+            storage=storage,
         )
         sweeper_task = asyncio.create_task(
             _sweep_forever(sweeper, cfg.worker.sweep_interval_minutes * 60)

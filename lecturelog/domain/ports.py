@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from lecturelog.domain.enums import TaskStatus
@@ -128,8 +128,80 @@ class TaskRepository(ABC):
     async def update(self, task: Task) -> None: ...
 
     @abstractmethod
-    async def mark_stale_as_interrupted(self) -> int:
-        """Пометить все PROCESSING-задачи как INTERRUPTED (при старте). Вернуть кол-во."""
+    async def try_claim(
+        self,
+        task_id: str,
+        owner_id: str,
+        lease_duration: timedelta,
+        *,
+        now: datetime | None = None,
+        default_deadline: timedelta | None = None,
+    ) -> Task | None:
+        """Атомарно захватить задачу при свободной или просроченной аренде."""
+
+    @abstractmethod
+    async def claim_next_recoverable(
+        self,
+        owner_id: str,
+        lease_duration: timedelta,
+        *,
+        now: datetime | None = None,
+        default_deadline: timedelta | None = None,
+    ) -> Task | None:
+        """Атомарно подобрать следующую восстановимую задачу с input_manifest."""
+
+    @abstractmethod
+    async def renew_lease(
+        self,
+        task_id: str,
+        owner_id: str,
+        lease_token: int,
+        lease_duration: timedelta,
+        *,
+        now: datetime | None = None,
+    ) -> datetime | None:
+        """Продлить аренду действующего владельца; None при утрате владения."""
+
+    @abstractmethod
+    async def is_lease_active(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        lease_token: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Проверить, что аренда всё ещё принадлежит (owner_id, lease_token) и не истекла."""
+
+    @abstractmethod
+    async def update_fenced(
+        self,
+        task: Task,
+        *,
+        owner_id: str,
+        lease_token: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Обновить задачу при совпадении владельца, fencing token и нетерминальном статусе."""
+
+    @abstractmethod
+    async def release_lease(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        lease_token: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Освободить аренду при штатной остановке без перевода в терминальный статус."""
+
+    @abstractmethod
+    async def mark_deleting(self, task_id: str, *, now: datetime | None = None) -> Task | None:
+        """Отобрать право владения и заблокировать подбор задачи до завершения очистки DELETE."""
+
+    @abstractmethod
+    async def mark_stale_as_interrupted(self, *, now: datetime | None = None) -> int:
+        """Пометить старые PROCESSING-задачи без input_manifest как INTERRUPTED. Вернуть кол-во."""
 
     @abstractmethod
     async def delete(self, task_id: str) -> None:

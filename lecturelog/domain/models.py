@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field
@@ -9,6 +10,18 @@ from lecturelog.domain.enums import ErrorCode, PipelineStage, TaskStatus
 
 def _utcnow() -> datetime:
     return datetime.now(tz=UTC)
+
+
+@dataclass(frozen=True)
+class TaskLease:
+    """Токен исключительного владения задачей для защиты записей (fencing)."""
+
+    task_id: str
+    owner_id: str
+    lease_token: int
+    lease_expires_at: datetime
+    attempt_count: int = 1
+    deadline_at: datetime | None = None
 
 
 class Section(BaseModel):
@@ -44,5 +57,12 @@ class Task(BaseModel):
     usage: dict = Field(default_factory=dict)
     # Версионированный манифест долговечных входов задачи (None для прежних задач).
     input_manifest: dict | None = None
+    # Механизм исключительного владения (lease + fencing token + общий бюджет жизни).
+    owner_id: str | None = None
+    lease_token: int = 0
+    lease_expires_at: datetime | None = None
+    attempt_count: int = 0
+    deadline_at: datetime | None = None
+    deleted_at: datetime | None = None
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)

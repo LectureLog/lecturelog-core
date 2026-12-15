@@ -8,6 +8,7 @@ import logging
 import shutil
 import traceback
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from lecturelog.application.durable_inputs import (
@@ -19,9 +20,9 @@ from lecturelog.application.error_classifier import classify_error, primary_exce
 from lecturelog.application.factories import cutter_factory
 from lecturelog.application.progress_plan import ProgressPlan
 from lecturelog.application.usage_accumulator import UsageAccumulator
-from lecturelog.domain.durable_inputs import safe_input_filename
+from lecturelog.domain.durable_inputs import safe_input_filename, task_artifacts_prefix
 from lecturelog.domain.enums import PipelineStage, TaskStatus
-from lecturelog.domain.exceptions import MediaIngestError
+from lecturelog.domain.exceptions import MediaIngestError, TaskOwnershipLost
 from lecturelog.domain.media_source import (
     AudioSource,
     MediaSource,
@@ -30,7 +31,7 @@ from lecturelog.domain.media_source import (
     VideoUrlSource,
     is_video_source,
 )
-from lecturelog.domain.models import Task
+from lecturelog.domain.models import Task, TaskLease
 from lecturelog.domain.ports import (
     Exporter,
     MediaCutter,
@@ -62,6 +63,10 @@ logger = logging.getLogger(__name__)
 _TERMINAL = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
 
 
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
 class PipelineService:
     def __init__(
         self,
@@ -76,6 +81,7 @@ class PipelineService:
         webhook_notifier: WebhookNotifier | None = None,
         storage: Storage | None = None,
         telemetry: RouterTelemetrySink | None = None,
+        clock: Callable[[], datetime] = _utcnow,
     ):
         self._repo = repository
         self._transcriber = transcriber
@@ -91,6 +97,57 @@ class PipelineService:
         # объектов под results/<task_id>/. None — автономия (результат: локальный zip).
         self._storage = storage
         self._telemetry = telemetry
+        self._clock = clock
+
+    async def _persist_task(self, task: Task, lease: TaskLease | None) -> None:
+        """Зафиксировать состояние задачи; при наличии аренды — с fencing-проверкой в БД."""
+        if lease is not None and hasattr(self._repo, "update_fenced"):
+            ok = await self._repo.update_fenced(
+                task,
+                owner_id=lease.owner_id,
+                lease_token=lease.lease_token,
+                now=self._clock(),
+            )
+            if not ok:
+                raise TaskOwnershipLost(task.task_id, lease.owner_id, lease.lease_token)
+            return
+        await self._repo.update(task)
+
+    async def _ensure_lease_active(self, task_id: str, lease: TaskLease | None) -> None:
+        """Проверить действующее право владения до записи новых объектов в хранилище."""
+        if lease is None or not hasattr(self._repo, "is_lease_active"):
+            return
+        active = await self._repo.is_lease_active(
+            task_id,
+            owner_id=lease.owner_id,
+            lease_token=lease.lease_token,
+            now=self._clock(),
+        )
+        if not active:
+            raise TaskOwnershipLost(task_id, lease.owner_id, lease.lease_token)
+
+    async def _cleanup_stray_artifacts_if_deleted(
+        self, task_id: str, *, include_results: bool = False, captured_only: bool = False
+    ) -> None:
+        """Убрать артефакты, залитые в узком окне гонки с DELETE (только если задача удалена)."""
+        if self._storage is None:
+            return
+        try:
+            existing = await self._repo.get(task_id)
+        except Exception:  # noqa: BLE001
+            return
+        if existing is not None:
+            # Задача не удалена — её перехватил другой владелец; его артефакты не трогаем.
+            return
+        if captured_only:
+            with contextlib.suppress(Exception):
+                await self._storage.delete_prefix(f"tasks/{task_id}/inputs/captured/")
+            return
+        if include_results:
+            with contextlib.suppress(Exception):
+                await self._storage.delete_prefix(f"results/{task_id}/")
+        with contextlib.suppress(Exception):
+            await self._storage.delete_prefix(task_artifacts_prefix(task_id))
 
     async def _set(
         self,
@@ -103,6 +160,7 @@ class PipelineService:
         error_code=None,
         result_path=None,
         terminal_state: dict[str, bool] | None = None,
+        lease: TaskLease | None = None,
     ):
         is_terminal = status in _TERMINAL
         if is_terminal and terminal_state is not None and terminal_state.get("published"):
@@ -112,7 +170,8 @@ class PipelineService:
         if stage is not None:
             task.stage = stage
         if progress is not None:
-            task.progress_pct = progress
+            # При возобновлении видимый прогресс не откатывается назад.
+            task.progress_pct = max(task.progress_pct, progress)
         if error is not None:
             task.error = error
         # Машинный код ошибки ставится только при наличии (на успешных стадиях остаётся None).
@@ -120,11 +179,10 @@ class PipelineService:
             task.error_code = error_code
         if result_path is not None:
             task.result_path = result_path
-        await self._repo.update(task)
+        await self._persist_task(task, lease)
 
-        # Пуш платформе только на терминальных статусах и только если нотификатор задан.
-        # Best-effort: ошибка/таймаут логируется и НЕ роняет/не задерживает пайплайн
-        # (защита от лежащей платформы; надёжность — на fallback-поллинге платформы).
+        # Пуш платформе только на терминальных статусах и только после успешного
+        # атомарного фикса в БД (исключает дублирующие вебхуки от устаревших владельцев).
         if is_terminal:
             if terminal_state is not None:
                 terminal_state["published"] = True
@@ -139,12 +197,14 @@ class PipelineService:
                 except Exception as exc:  # noqa: BLE001 — намеренно глушим любой сбой нотификации
                     logger.warning("Вебхук для task=%s не доставлен: %s", task.task_id, exc)
 
-    async def _persist_usage(self, task: Task, acc: UsageAccumulator) -> None:
+    async def _persist_usage(
+        self, task: Task, acc: UsageAccumulator, *, lease: TaskLease | None = None
+    ) -> None:
         """Гранулярность персиста = стадия: пересчитать total и сохранить usage.
         НЕ звать на каждый LLM-колбэк (иначе DB-шторм)."""
         acc.compute_total()
         task.usage = acc.usage
-        await self._repo.update(task)
+        await self._persist_task(task, lease)
 
     async def run(
         self,
@@ -153,6 +213,7 @@ class PipelineService:
         slide_provider: SlideProvider | None,
         work_dir: Path,
         video_slide_provider_factory: Callable[[Path, Path], SlideProvider] | None = None,
+        lease: TaskLease | None = None,
     ) -> str:
         with bind_task_telemetry(task.task_id, self._telemetry):
             return await self._run_in_context(
@@ -161,6 +222,7 @@ class PipelineService:
                 slide_provider=slide_provider,
                 work_dir=work_dir,
                 video_slide_provider_factory=video_slide_provider_factory,
+                lease=lease,
             )
 
     async def _run_in_context(
@@ -170,6 +232,7 @@ class PipelineService:
         slide_provider: SlideProvider | None,
         work_dir: Path,
         video_slide_provider_factory: Callable[[Path, Path], SlideProvider] | None = None,
+        lease: TaskLease | None = None,
     ) -> str:
         is_video = is_video_source(source)
         plan = ProgressPlan.for_video() if is_video else self._plan_factory()
@@ -249,6 +312,7 @@ class PipelineService:
                     stage=PipelineStage.VIDEO_INGEST,
                     progress=0,
                     error=None,
+                    lease=lease,
                 )
                 if (
                     isinstance(source, VideoUrlSource)
@@ -274,10 +338,17 @@ class PipelineService:
                     if isinstance(source, VideoUrlSource) and input_store is not None:
                         # До извлечения аудио и первой генерации фиксируем скачанное видео
                         # в долговечном хранилище с SHA-256 и обновляем манифест в БД.
+                        await self._ensure_lease_active(task.task_id, lease)
                         prev_manifest = task.input_manifest
                         captured_ref = await input_store.capture_video_url_media(task, local_video)
                         try:
-                            await self._repo.update(task)
+                            await self._persist_task(task, lease)
+                        except TaskOwnershipLost:
+                            task.input_manifest = prev_manifest
+                            await self._cleanup_stray_artifacts_if_deleted(
+                                task.task_id, captured_only=True
+                            )
+                            raise
                         except Exception:
                             # Откатываем in-memory манифест, чтобы except-ветка не сохранила
                             # ссылку на удалённый captured-объект при восстановлении БД.
@@ -294,6 +365,7 @@ class PipelineService:
                     task,
                     stage=PipelineStage.AUDIO_EXTRACT,
                     progress=plan.stage_start(PipelineStage.AUDIO_EXTRACT),
+                    lease=lease,
                 )
                 audio_for_transcribe = await self._ingestor.extract_audio(
                     local_video, output_dir=work_dir / "extracted_audio"
@@ -307,6 +379,7 @@ class PipelineService:
                     stage=PipelineStage.TRANSCRIBE,
                     progress=0,
                     error=None,
+                    lease=lease,
                 )
                 audio_for_transcribe = source.path
                 cut_source = source.path
@@ -316,6 +389,7 @@ class PipelineService:
                 task,
                 stage=PipelineStage.TRANSCRIBE,
                 progress=plan.stage_start(PipelineStage.TRANSCRIBE),
+                lease=lease,
             )
 
             async def transcribe_progress(pct: int):
@@ -323,6 +397,7 @@ class PipelineService:
                     task,
                     stage=PipelineStage.TRANSCRIBE,
                     progress=plan.scale(PipelineStage.TRANSCRIBE, pct),
+                    lease=lease,
                 )
 
             srt_path = await self._transcriber.transcribe(
@@ -332,7 +407,7 @@ class PipelineService:
                 on_usage=transcribe_usage,
             )
             # Инкрементальный персист: transcribe доезжает ДО появления structurize.
-            await self._persist_usage(task, acc)
+            await self._persist_usage(task, acc, lease=lease)
 
             # Стадия кадров из видео: только когда нет документа (документ приоритетнее)
             # и источник — видео. Кадры НЕ влияют на структуризацию (дизайн §4):
@@ -344,6 +419,7 @@ class PipelineService:
                     task,
                     stage=PipelineStage.VIDEO_SLIDES,
                     progress=plan.stage_start(PipelineStage.VIDEO_SLIDES),
+                    lease=lease,
                 )
 
                 async def frames_usage(payload: dict):
@@ -363,7 +439,7 @@ class PipelineService:
                         frames_error,
                     )
                     video_frames = []
-                await self._persist_usage(task, acc)
+                await self._persist_usage(task, acc, lease=lease)
 
             slide_items: list[SlideAsset] = []
             if slide_provider is not None:
@@ -378,6 +454,7 @@ class PipelineService:
                     task,
                     stage=PipelineStage.SLIDES,
                     progress=plan.stage_start(PipelineStage.SLIDES),
+                    lease=lease,
                 )
                 provided_slides = await slide_provider.get_slides(
                     output_dir=work_dir / "slides",
@@ -400,6 +477,7 @@ class PipelineService:
                 task,
                 stage=PipelineStage.STRUCTURIZE,
                 progress=plan.stage_start(PipelineStage.STRUCTURIZE),
+                lease=lease,
             )
 
             async def structurize_progress(pct: int):
@@ -407,6 +485,7 @@ class PipelineService:
                     task,
                     stage=PipelineStage.STRUCTURIZE,
                     progress=plan.scale(PipelineStage.STRUCTURIZE, pct),
+                    lease=lease,
                 )
 
             structurize_kwargs = {
@@ -432,7 +511,7 @@ class PipelineService:
             )
             topics = structurize_result.topics
             slide_placements = structurize_result.slide_placements
-            await self._persist_usage(task, acc)
+            await self._persist_usage(task, acc, lease=lease)
 
             if video_frames:
                 # G: привязка кадров к секциям по таймкодам + монотонизация
@@ -480,7 +559,9 @@ class PipelineService:
             cutter = cutter_factory(
                 source, audio_cutter=self._audio_cutter, video_cutter=self._video_cutter
             )
-            await self._set(task, stage=cut_stage, progress=plan.stage_start(cut_stage))
+            await self._set(
+                task, stage=cut_stage, progress=plan.stage_start(cut_stage), lease=lease
+            )
             fragments = await cutter.cut(
                 source_path=cut_source,
                 sections=sections,
@@ -488,7 +569,10 @@ class PipelineService:
             )
 
             await self._set(
-                task, stage=PipelineStage.EXPORT, progress=plan.stage_start(PipelineStage.EXPORT)
+                task,
+                stage=PipelineStage.EXPORT,
+                progress=plan.stage_start(PipelineStage.EXPORT),
+                lease=lease,
             )
             media_kind = "video" if is_video else "audio"
             export_kwargs = {
@@ -544,11 +628,13 @@ class PipelineService:
             # result_path хранит сам префикс. Без storage (автономия/unit-тесты) —
             # локальный zip из output/, result_path — путь к нему.
             if self._storage is not None:
+                await self._ensure_lease_active(task.task_id, lease)
                 prefix = f"results/{task.task_id}/"
                 # ЕДИНАЯ формула ключа (result_key) с build_structure -> ключи в
                 # structure.json совпадают с реально залитыми объектами.
                 for path in sorted(output_root.rglob("*")):
                     if path.is_file():
+                        await self._ensure_lease_active(task.task_id, lease)
                         await self._storage.upload_file(
                             path, result_key(path, output_root, task.task_id)
                         )
@@ -558,16 +644,27 @@ class PipelineService:
                 zip_dir(output_root, local_zip, base=output_root.parent)
                 result_path = str(local_zip)
 
-            await self._set(
-                task,
-                status=TaskStatus.DONE,
-                stage=PipelineStage.EXPORT,
-                progress=100,
-                result_path=result_path,
-                error=None,
-                terminal_state=terminal_state,
-            )
+            try:
+                await self._set(
+                    task,
+                    status=TaskStatus.DONE,
+                    stage=PipelineStage.EXPORT,
+                    progress=100,
+                    result_path=result_path,
+                    error=None,
+                    terminal_state=terminal_state,
+                    lease=lease,
+                )
+            except TaskOwnershipLost:
+                await self._cleanup_stray_artifacts_if_deleted(task.task_id, include_results=True)
+                raise
             return result_path
+        except TaskOwnershipLost:
+            logger.warning(
+                "Потеряно право владения task=%s, останавливаем пайплайн без изменения БД",
+                task.task_id,
+            )
+            raise
         except asyncio.CancelledError:
             # Пересчитываем принятый расход в памяти, но не пишем FAILED и не
             # воскрешаем удалённую задачу в БД.
@@ -576,6 +673,12 @@ class PipelineService:
             raise
         except (Exception, BaseExceptionGroup) as exc:
             root_exc = primary_exception(exc)
+            if isinstance(root_exc, TaskOwnershipLost):
+                logger.warning(
+                    "Потеряно право владения task=%s, останавливаем пайплайн без изменения БД",
+                    task.task_id,
+                )
+                raise root_exc from exc
             if isinstance(root_exc, asyncio.CancelledError):
                 acc.compute_total()
                 task.usage = acc.usage
@@ -606,6 +709,7 @@ class PipelineService:
                 error=f"{root_exc}\n{tb}",
                 error_code=code,
                 terminal_state=terminal_state,
+                lease=lease,
             )
             if root_exc is exc:
                 raise

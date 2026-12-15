@@ -1,13 +1,35 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import String, and_, case, cast, func, or_, select
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import update
+from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from lecturelog.domain.enums import TaskStatus
 from lecturelog.domain.models import Task
 from lecturelog.domain.ports import TaskRepository
-from lecturelog.infrastructure.persistence.orm import TaskRow, row_to_task, task_to_row
+from lecturelog.infrastructure.persistence.orm import TaskRow, _as_utc, row_to_task, task_to_row
+
+_TERMINAL_VALUES = (
+    TaskStatus.DONE.value,
+    TaskStatus.FAILED.value,
+    TaskStatus.INTERRUPTED.value,
+)
+# Старые строки до 0007 могли хранить input_manifest=None как SQL NULL или JSON 'null'.
+_MANIFEST_MISSING = or_(
+    TaskRow.input_manifest.is_(None),
+    cast(TaskRow.input_manifest, String) == "null",
+)
+_MANIFEST_PRESENT = and_(
+    TaskRow.input_manifest.is_not(None),
+    cast(TaskRow.input_manifest, String) != "null",
+)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(tz=UTC)
 
 
 class PostgresTaskRepository(TaskRepository):
@@ -22,38 +44,313 @@ class PostgresTaskRepository(TaskRepository):
     async def get(self, task_id: str) -> Task | None:
         async with self._session_factory() as session:
             row = await session.get(TaskRow, task_id)
-            return row_to_task(row) if row else None
+            if row is None or row.deleted_at is not None:
+                return None
+            return row_to_task(row)
 
     async def update(self, task: Task) -> None:
+        # Никогда не воскрешаем удалённую/помеченную на удаление строку.
         async with self._session_factory() as session:
             row = await session.get(TaskRow, task.task_id)
-            if row is None:
-                session.add(task_to_row(task))
-            else:
-                fresh = task_to_row(task)
-                for col in (
-                    "source_kind",
-                    "source_key",
-                    "status",
-                    "stage",
-                    "progress_pct",
-                    "error",
-                    "error_code",
-                    "result_path",
-                    "usage",
-                    "input_manifest",
-                    "created_at",
-                    "updated_at",
-                ):
-                    setattr(row, col, getattr(fresh, col))
+            if row is None or row.deleted_at is not None:
+                return
+            fresh = task_to_row(task)
+            for col in (
+                "source_kind",
+                "source_key",
+                "status",
+                "stage",
+                "progress_pct",
+                "error",
+                "error_code",
+                "result_path",
+                "usage",
+                "input_manifest",
+                "created_at",
+                "updated_at",
+            ):
+                setattr(row, col, getattr(fresh, col))
             await session.commit()
 
-    async def mark_stale_as_interrupted(self) -> int:
+    async def try_claim(
+        self,
+        task_id: str,
+        owner_id: str,
+        lease_duration: timedelta,
+        *,
+        now: datetime | None = None,
+        default_deadline: timedelta | None = None,
+    ) -> Task | None:
+        current = _as_utc(now) or _utcnow()
+        expires_at = current + lease_duration
+        default_deadline_at = current + default_deadline if default_deadline is not None else None
+        lease_free = or_(
+            TaskRow.owner_id.is_(None),
+            TaskRow.lease_expires_at.is_(None),
+            TaskRow.lease_expires_at <= current,
+        )
+        claimable = or_(
+            and_(TaskRow.status == TaskStatus.PENDING.value, lease_free),
+            and_(
+                TaskRow.status == TaskStatus.PROCESSING.value,
+                _MANIFEST_PRESENT,
+                lease_free,
+            ),
+        )
+        values: dict[str, object] = {
+            "status": TaskStatus.PROCESSING.value,
+            "owner_id": owner_id,
+            "lease_token": func.coalesce(TaskRow.lease_token, 0) + 1,
+            "lease_expires_at": expires_at,
+            "attempt_count": func.coalesce(TaskRow.attempt_count, 0) + 1,
+            "updated_at": current,
+        }
+        if default_deadline_at is not None:
+            values["deadline_at"] = case(
+                (TaskRow.deadline_at.is_(None), default_deadline_at),
+                else_=TaskRow.deadline_at,
+            )
+
+        async with self._session_factory() as session:
+            stmt = (
+                sa_update(TaskRow)
+                .where(
+                    TaskRow.task_id == task_id,
+                    TaskRow.deleted_at.is_(None),
+                    claimable,
+                )
+                .values(**values)
+                .returning(TaskRow)
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            await session.commit()
+            return row_to_task(row) if row is not None else None
+
+    async def claim_next_recoverable(
+        self,
+        owner_id: str,
+        lease_duration: timedelta,
+        *,
+        now: datetime | None = None,
+        default_deadline: timedelta | None = None,
+    ) -> Task | None:
+        current = _as_utc(now) or _utcnow()
+        expires_at = current + lease_duration
+        default_deadline_at = current + default_deadline if default_deadline is not None else None
+        lease_free = or_(
+            TaskRow.owner_id.is_(None),
+            TaskRow.lease_expires_at.is_(None),
+            TaskRow.lease_expires_at <= current,
+        )
+        recoverable_predicate = and_(
+            TaskRow.deleted_at.is_(None),
+            _MANIFEST_PRESENT,
+            TaskRow.status.in_((TaskStatus.PENDING.value, TaskStatus.PROCESSING.value)),
+            lease_free,
+        )
+        values: dict[str, object] = {
+            "status": TaskStatus.PROCESSING.value,
+            "owner_id": owner_id,
+            "lease_token": func.coalesce(TaskRow.lease_token, 0) + 1,
+            "lease_expires_at": expires_at,
+            "attempt_count": func.coalesce(TaskRow.attempt_count, 0) + 1,
+            "updated_at": current,
+        }
+        if default_deadline_at is not None:
+            values["deadline_at"] = case(
+                (TaskRow.deadline_at.is_(None), default_deadline_at),
+                else_=TaskRow.deadline_at,
+            )
+
+        async with self._session_factory() as session:
+            # На PostgreSQL FOR UPDATE SKIP LOCKED исключает конкурентный выбор одной строки
+            # несколькими воркерами; предикат повторно проверяется в UPDATE.
+            candidate_stmt = (
+                select(TaskRow.task_id)
+                .where(recoverable_predicate)
+                .order_by(TaskRow.created_at.asc(), TaskRow.task_id.asc())
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            candidate_id = (await session.execute(candidate_stmt)).scalar_one_or_none()
+            if candidate_id is None:
+                await session.rollback()
+                return None
+
+            update_stmt = (
+                sa_update(TaskRow)
+                .where(TaskRow.task_id == candidate_id, recoverable_predicate)
+                .values(**values)
+                .returning(TaskRow)
+            )
+            row = (await session.execute(update_stmt)).scalar_one_or_none()
+            await session.commit()
+            return row_to_task(row) if row is not None else None
+
+    async def renew_lease(
+        self,
+        task_id: str,
+        owner_id: str,
+        lease_token: int,
+        lease_duration: timedelta,
+        *,
+        now: datetime | None = None,
+    ) -> datetime | None:
+        current = _as_utc(now) or _utcnow()
+        expires_at = current + lease_duration
         async with self._session_factory() as session:
             result = await session.execute(
-                update(TaskRow)
-                .where(TaskRow.status == TaskStatus.PROCESSING.value)
-                .values(status=TaskStatus.INTERRUPTED.value)
+                sa_update(TaskRow)
+                .where(
+                    TaskRow.task_id == task_id,
+                    TaskRow.deleted_at.is_(None),
+                    TaskRow.status == TaskStatus.PROCESSING.value,
+                    TaskRow.owner_id == owner_id,
+                    TaskRow.lease_token == lease_token,
+                )
+                .values(lease_expires_at=expires_at, updated_at=current)
+            )
+            await session.commit()
+            if (result.rowcount or 0) != 1:
+                return None
+            return expires_at
+
+    async def is_lease_active(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        lease_token: int,
+        now: datetime | None = None,
+    ) -> bool:
+        current = _as_utc(now) or _utcnow()
+        async with self._session_factory() as session:
+            stmt = select(TaskRow.task_id).where(
+                TaskRow.task_id == task_id,
+                TaskRow.deleted_at.is_(None),
+                TaskRow.status == TaskStatus.PROCESSING.value,
+                TaskRow.owner_id == owner_id,
+                TaskRow.lease_token == lease_token,
+                TaskRow.lease_expires_at.is_not(None),
+                TaskRow.lease_expires_at > current,
+            )
+            return (await session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def update_fenced(
+        self,
+        task: Task,
+        *,
+        owner_id: str,
+        lease_token: int,
+        now: datetime | None = None,
+    ) -> bool:
+        current = _as_utc(now) or _utcnow()
+        is_terminal = task.status.value in _TERMINAL_VALUES
+        values: dict[str, object] = {
+            "status": task.status.value,
+            "stage": task.stage.value if task.stage else None,
+            # Повторное выполнение не уменьшает видимый прогресс задачи.
+            "progress_pct": case(
+                (TaskRow.progress_pct > task.progress_pct, TaskRow.progress_pct),
+                else_=task.progress_pct,
+            ),
+            "error": task.error,
+            "error_code": task.error_code.value if task.error_code else None,
+            "result_path": task.result_path,
+            "usage": task.usage,
+            "input_manifest": task.input_manifest,
+            "updated_at": current,
+        }
+        if is_terminal:
+            values["owner_id"] = None
+            values["lease_expires_at"] = None
+
+        async with self._session_factory() as session:
+            result = await session.execute(
+                sa_update(TaskRow)
+                .where(
+                    TaskRow.task_id == task.task_id,
+                    TaskRow.deleted_at.is_(None),
+                    TaskRow.status.not_in(_TERMINAL_VALUES),
+                    TaskRow.owner_id == owner_id,
+                    TaskRow.lease_token == lease_token,
+                )
+                .values(**values)
+            )
+            await session.commit()
+            return (result.rowcount or 0) == 1
+
+    async def release_lease(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        lease_token: int,
+        now: datetime | None = None,
+    ) -> bool:
+        current = _as_utc(now) or _utcnow()
+        async with self._session_factory() as session:
+            result = await session.execute(
+                sa_update(TaskRow)
+                .where(
+                    TaskRow.task_id == task_id,
+                    TaskRow.deleted_at.is_(None),
+                    TaskRow.status.not_in(_TERMINAL_VALUES),
+                    TaskRow.owner_id == owner_id,
+                    TaskRow.lease_token == lease_token,
+                )
+                .values(owner_id=None, lease_expires_at=None, updated_at=current)
+            )
+            await session.commit()
+            return (result.rowcount or 0) == 1
+
+    async def mark_deleting(self, task_id: str, *, now: datetime | None = None) -> Task | None:
+        # Атомарно отбираем право записи и блокируем повторный подбор до очистки MinIO;
+        # возвращаем строку (включая уже помеченную при повторе после частичного сбоя).
+        current = _as_utc(now) or _utcnow()
+        async with self._session_factory() as session:
+            stmt = (
+                sa_update(TaskRow)
+                .where(TaskRow.task_id == task_id)
+                .values(
+                    deleted_at=case(
+                        (TaskRow.deleted_at.is_(None), current),
+                        else_=TaskRow.deleted_at,
+                    ),
+                    owner_id=None,
+                    lease_expires_at=None,
+                    lease_token=func.coalesce(TaskRow.lease_token, 0) + 1,
+                    updated_at=current,
+                )
+                .returning(TaskRow)
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            await session.commit()
+            return row_to_task(row) if row is not None else None
+
+    async def mark_stale_as_interrupted(self, *, now: datetime | None = None) -> int:
+        # Прежняя семантика INTERRUPTED сохраняется только для старых задач без input_manifest
+        # и без действующей аренды; восстановимые задачи и активные владельцы не прерываются.
+        current = _as_utc(now) or _utcnow()
+        async with self._session_factory() as session:
+            result = await session.execute(
+                sa_update(TaskRow)
+                .where(
+                    TaskRow.status == TaskStatus.PROCESSING.value,
+                    _MANIFEST_MISSING,
+                    TaskRow.deleted_at.is_(None),
+                    or_(
+                        TaskRow.owner_id.is_(None),
+                        TaskRow.lease_expires_at.is_(None),
+                        TaskRow.lease_expires_at <= current,
+                    ),
+                )
+                .values(
+                    status=TaskStatus.INTERRUPTED.value,
+                    owner_id=None,
+                    lease_expires_at=None,
+                    updated_at=current,
+                )
             )
             await session.commit()
             return result.rowcount or 0

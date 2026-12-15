@@ -13,6 +13,19 @@ class TaskNotFound(DomainError):
         self.task_id = task_id
 
 
+class TaskOwnershipLost(DomainError):
+    """Право владения задачей утрачено (удалена, истёк срок аренды или перехвачена)."""
+
+    def __init__(self, task_id: str, owner_id: str | None = None, lease_token: int | None = None):
+        super().__init__(
+            f"Потеряно право владения задачей {task_id} "
+            f"(owner={owner_id}, lease_token={lease_token})"
+        )
+        self.task_id = task_id
+        self.owner_id = owner_id
+        self.lease_token = lease_token
+
+
 class ResultNotReady(DomainError):
     def __init__(self, task_id: str):
         super().__init__(f"Результат ещё не готов: {task_id}")

@@ -294,6 +294,13 @@ class WorkerConfig(BaseSettings):
     transcript_cache_retention_days: float = Field(
         30, alias="TRANSCRIPT_CACHE_RETENTION_DAYS", gt=0, le=365
     )
+    # Исключительное владение задачей (lease + heartbeat + автоподбор после рестарта).
+    lease_seconds: float = Field(60.0, alias="TASK_LEASE_SECONDS", gt=0)
+    heartbeat_interval_seconds: float = Field(20.0, alias="TASK_HEARTBEAT_INTERVAL_SECONDS", gt=0)
+    recovery_poll_interval_seconds: float = Field(
+        5.0, alias="TASK_RECOVERY_POLL_INTERVAL_SECONDS", gt=0
+    )
+    task_deadline_hours: float = Field(48.0, alias="TASK_DEADLINE_HOURS", gt=0)
 
     @model_validator(mode="after")
     def validate_cache_retention(self) -> WorkerConfig:
@@ -301,6 +308,10 @@ class WorkerConfig(BaseSettings):
             raise ValueError(
                 "TRANSCRIPT_CACHE_RETENTION_DAYS (в часах) не может быть меньше "
                 "WORK_DIR_FAILED_RETENTION_HOURS"
+            )
+        if self.heartbeat_interval_seconds >= self.lease_seconds:
+            raise ValueError(
+                "TASK_HEARTBEAT_INTERVAL_SECONDS должен быть строго меньше TASK_LEASE_SECONDS"
             )
         return self
 
