@@ -43,7 +43,11 @@ _FORMULA_PATTERNS = (
 )
 
 # Числа (исключая одиночные тривиальные 0/1 при проверке пропавших чисел)
-_NUMBER_TOKEN_RE = re.compile(r"(?<!\w)\d+(?:[.,]\d+)?%?(?!\w)")
+_NUMBER_UNIT_SUFFIX_RE = re.compile(r"(?:%|ms|мс|kb|кб|mb|мб|gb|гб|hz|гц)$", re.IGNORECASE)
+_NUMBER_TOKEN_RE = re.compile(
+    r"(?<!\w)\d+(?:[.,]\d+)?(?:%|ms|мс|kb|кб|mb|мб|gb|гб|hz|гц)?(?!\w)",
+    re.IGNORECASE,
+)
 _SIGNIFICANT_NUMBER_RE = re.compile(
     r"(?<!\w)(?:\d+[.,]\d+|\d{2,}|[2-9]\d*)(?:%|ms|мс|kb|кб|mb|мб|gb|гб|hz|гц)?(?!\w)",
     re.IGNORECASE,
@@ -264,7 +268,8 @@ def select_section_render_route(
             repair_effort=flash_effort,
         )
 
-    # profile == "complexity"
+    if profile != "complexity":
+        raise ValueError(f"Unsupported render_profile: {profile!r}")
     if assessment.complexity == "complex":
         return SectionRenderRoute(
             route="flash_complex",
@@ -308,7 +313,7 @@ class RenderQualityReport:
 
 
 def _normalize_number(token: str) -> str:
-    return token.lower().rstrip("%").replace(",", ".")
+    return _NUMBER_UNIT_SUFFIX_RE.sub("", token.lower()).replace(",", ".")
 
 
 def evaluate_rendered_section_quality(
