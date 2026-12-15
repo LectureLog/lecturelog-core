@@ -9,7 +9,7 @@ import re
 import shutil
 import socket
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -334,6 +334,7 @@ class PipelineWorker:
         self._consumers: list[asyncio.Task] = []
         self._recovery_task: asyncio.Task | None = None
         self._active_jobs: dict[str, asyncio.Task[str]] = {}
+        self._busy_consumers: int = 0
         self._tracked_counts: dict[str, int] = {}
         self._cancelled_ids: set[str] = set()
 
@@ -408,7 +409,7 @@ class PipelineWorker:
 
         from lecturelog.application.durable_inputs import TaskInputStore
 
-        free_slots = self._concurrency - len(self._active_jobs) - self._queue.qsize()
+        free_slots = max(0, self._concurrency - self._busy_consumers - self._queue.qsize())
         if free_slots <= 0:
             return 0
 
@@ -442,12 +443,21 @@ class PipelineWorker:
                 if lease.deadline_at is not None and now >= _as_utc(lease.deadline_at):
                     await self._fail_fenced_task(claimed, lease, "Срок жизни задачи истёк", now)
                     continue
-                try:
-                    restored = await store.restore_inputs(
+                restore_ownership_lost = asyncio.Event()
+                restore_task = asyncio.create_task(
+                    store.restore_inputs(
                         claimed,
                         work_dir=self._work_dir,
                         frames_provider_factory=self._frames_provider_factory,
                     )
+                )
+                restore_hb: asyncio.Task[None] | None = None
+                if hasattr(self._repo, "renew_lease"):
+                    restore_hb = asyncio.create_task(
+                        self._heartbeat_loop(lease, restore_task, restore_ownership_lost)
+                    )
+                try:
+                    restored = await restore_task
                 except InputIntegrityError as exc:
                     logger.warning(
                         "Воркер %s: неустранимая ошибка восстановления task=%s: %s",
@@ -457,6 +467,19 @@ class PipelineWorker:
                     )
                     await self._fail_fenced_task(claimed, lease, str(exc), now)
                     continue
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    recover_cancelled = current is not None and current.cancelling() > 0
+                    if not recover_cancelled and restore_ownership_lost.is_set():
+                        logger.warning(
+                            "Воркер %s: утрачено владение task=%s во время restore_inputs, "
+                            "пропускаем",
+                            self._owner_id,
+                            claimed.task_id,
+                        )
+                        continue
+                    await _await_uninterruptible(self._release_lease_best_effort(lease))
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Воркер %s: временный сбой восстановления task=%s, освобождаем аренду: %s",
@@ -466,6 +489,43 @@ class PipelineWorker:
                     )
                     await self._release_lease_best_effort(lease)
                     continue
+                finally:
+                    if restore_hb is not None and not restore_hb.done():
+                        restore_hb.cancel()
+                        await _await_uninterruptible(
+                            asyncio.gather(restore_hb, return_exceptions=True)
+                        )
+
+                if hasattr(self._repo, "renew_lease"):
+                    try:
+                        renewed = await self._repo.renew_lease(
+                            lease.task_id,
+                            lease.owner_id,
+                            lease.lease_token,
+                            self._lease_duration,
+                            now=_as_utc(self._clock()),
+                        )
+                    except asyncio.CancelledError:
+                        await _await_uninterruptible(self._release_lease_best_effort(lease))
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Воркер %s: сбой продления аренды после restore_inputs task=%s, "
+                            "освобождаем аренду: %s",
+                            self._owner_id,
+                            claimed.task_id,
+                            exc,
+                        )
+                        await self._release_lease_best_effort(lease)
+                        continue
+                    if renewed is None:
+                        logger.warning(
+                            "Воркер %s: утрачено владение task=%s после restore_inputs, пропускаем",
+                            self._owner_id,
+                            claimed.task_id,
+                        )
+                        continue
+                    lease = replace(lease, lease_expires_at=_as_utc(renewed))
 
                 if claimed.task_id in self._cancelled_ids:
                     await self._release_lease_best_effort(lease)
@@ -709,8 +769,10 @@ class PipelineWorker:
     async def _consume(self) -> None:
         while True:
             job = await self._queue.get()
+            self._busy_consumers += 1
             heartbeat_task: asyncio.Task[None] | None = None
             lease: TaskLease | None = job.lease
+            preclaimed_lease = lease is not None
             ownership_lost = asyncio.Event()
             terminal_persisted = asyncio.Event()
             try:
@@ -719,6 +781,44 @@ class PipelineWorker:
                     if lease is not None:
                         await self._release_lease_best_effort(lease)
                     continue
+
+                if (
+                    preclaimed_lease
+                    and lease is not None
+                    and self._repo is not None
+                    and hasattr(self._repo, "renew_lease")
+                ):
+                    try:
+                        renewed = await self._repo.renew_lease(
+                            lease.task_id,
+                            lease.owner_id,
+                            lease.lease_token,
+                            self._lease_duration,
+                            now=_as_utc(self._clock()),
+                        )
+                    except asyncio.CancelledError:
+                        await _await_uninterruptible(self._release_lease_best_effort(lease))
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Воркер %s: сбой продления pre-claimed аренды task=%s перед стартом, "
+                            "освобождаем аренду: %s",
+                            self._owner_id,
+                            job.task_id,
+                            exc,
+                        )
+                        await self._release_lease_best_effort(lease)
+                        continue
+                    if renewed is None:
+                        logger.warning(
+                            "Воркер %s: pre-claimed аренда task=%s утрачена в очереди, пропускаем",
+                            self._owner_id,
+                            job.task_id,
+                        )
+                        await self._cleanup_after_deleted_ownership_loss(job)
+                        continue
+                    lease = replace(lease, lease_expires_at=_as_utc(renewed))
+                    job.lease = lease
 
                 if lease is None and self._repo is not None and hasattr(self._repo, "try_claim"):
                     now = _as_utc(self._clock())
@@ -862,6 +962,7 @@ class PipelineWorker:
                         write_terminal_marker, job.work_dir, TaskStatus.FAILED, self._clock
                     )
             finally:
+                self._busy_consumers -= 1
                 self._untrack_task(job.task_id)
                 self._queue.task_done()
 

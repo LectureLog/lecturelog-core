@@ -962,3 +962,68 @@ async def test_variant_config_supports_unified_plan_and_paired_render_with_safe_
     state_plan = await run_experiment(cfg_plan, git_revision="deadbeef")
     assert state_plan.series_status == "completed"
     assert state_plan.runs[0].metrics.router_http_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_stage_render_with_paired_render_sends_paired_requests_and_sanitizes_tokens(
+    tmp_path: Path,
+):
+    from lecturelog.benchmarks.experiment_runner import _strip_identifying_tokens
+
+    assert _strip_identifying_tokens("SQLite export with lite and exp", ("lite", "exp")) == (
+        "SQLite export with [redacted-profile] and [redacted-profile]"
+    )
+
+    srt = tmp_path / "lec_render.srt"
+    srt.write_text(
+        "1\n00:00:00,000 --> 00:00:30,000\nВведение в тему и постановка задачи.\n\n"
+        "2\n00:00:30,000 --> 00:01:00,000\nРазбор основного механизма и примера.\n",
+        encoding="utf-8",
+    )
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(
+        json.dumps(
+            {
+                "topics": [
+                    {
+                        "title": "Тема 1",
+                        "start": "00:00:00,000",
+                        "end": "00:01:00,000",
+                        "sections": [
+                            {
+                                "title": "Раздел 1",
+                                "start": "00:00:00,000",
+                                "end": "00:00:30,000",
+                            },
+                            {
+                                "title": "Раздел 2",
+                                "start": "00:00:30,000",
+                                "end": "00:01:00,000",
+                            },
+                        ],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    cfg_render = ExperimentConfig(
+        experiment_id="exp-stage-render-paired",
+        stage="render",
+        execution_mode="mock",
+        cache_mode="cold",
+        output_dir=tmp_path / "out_render",
+        lectures=[LectureInputSpec(lecture_id="dev-r-1", srt_path=srt, plan_path=plan_path)],
+        variants=[
+            VariantConfig(name="control_single", role="control", paired_render=False),
+            VariantConfig(name="exp_paired", role="experiment", paired_render=True),
+        ],
+    )
+    state_render = await run_experiment(cfg_render, git_revision="deadbeef")
+    assert state_render.series_status == "completed"
+    by_var = {r.variant_name: r for r in state_render.runs}
+    # Контроль делает 2 одиночных вызова рендера; paired_render=True — 1 парный вызов!
+    assert by_var["control_single"].metrics.router_http_attempts == 2
+    assert by_var["exp_paired"].metrics.router_http_attempts == 1

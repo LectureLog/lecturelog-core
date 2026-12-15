@@ -25,7 +25,7 @@ _SRT_INDEX_RE = re.compile(r"^\s*\d+\s*$")
 _SRT_TIMESTAMP_LINE_RE = re.compile(
     r"^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}.*$"
 )
-_COMPACT_TIME_MARKER_RE = re.compile(r"\[(?:\d{1,2}:)?\d{2}:\d{2}\]")
+_COMPACT_TIME_MARKER_RE = re.compile(r"\[(?:\d+\s+)?(?:\d{1,2}:)?\d{2}:\d{2}\]")
 _SLIDE_MARKER_RE = re.compile(r"<!--\s*slide:\d+\s*-->")
 
 # Сигналы формул и математических выражений

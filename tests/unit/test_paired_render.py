@@ -437,3 +437,111 @@ def test_validate_paired_response_isolates_single_section_defect() -> None:
     assert list(res.valid_contents.keys()) == ["sec_0"]
     assert res.failed_ids == ("sec_1",)
     assert res.section_errors["sec_1"] == ("unclosed_code_fence",)
+
+
+@pytest.mark.asyncio
+async def test_paired_render_both_invalid_lite_escalates_to_flash_and_records_telemetry(tmp_path):
+    from pathlib import Path
+
+    from lecturelog.domain.slides import TranscriptRepresentationInfo
+    from lecturelog.infrastructure.llm.telemetry import bind_task_telemetry
+    from lecturelog.infrastructure.srt import parse_ordered_cues
+    from lecturelog.infrastructure.structurize.gemini_structurizer import GeminiStructurizer
+
+    srt = (
+        "1\n00:00:00,000 --> 00:00:30,000\n"
+        "В первом разделе разберём базовые определения архитектуры и модульности.\n\n"
+        "2\n00:00:30,000 --> 00:01:00,000\n"
+        "Во втором разделе рассмотрим границы слоёв и контракты взаимодействия.\n"
+    )
+    ordered_cues = parse_ordered_cues(srt)
+    calls: list[dict] = []
+
+    class _FakePairedLlm:
+        _max_tokens = 65536
+        _max_attempts_required = 3
+
+        async def call(self, *, prompt, models, effort=None, response_schema_name=None, **kwargs):
+            calls.append(
+                {
+                    "models": list(models),
+                    "effort": effort,
+                    "response_schema_name": response_schema_name,
+                }
+            )
+            if response_schema_name == "paired_section_render":
+                # Обе секции дефектны (пустой контент) -> both_invalid на Lite.
+                return (
+                    '{"sections": [{"section_id": "sec_0", "content_markdown": "   "}, '
+                    '{"section_id": "sec_1", "content_markdown": "   "}]}'
+                )
+            return (
+                "### Конспект раздела\n\n"
+                "- Подробно разобраны ключевые определения, границы слоёв и контракты "
+                "взаимодействия компонентов в лекции.\n"
+            )
+
+    prompts_dir = Path(__file__).resolve().parents[2] / "prompts"
+    structurizer = GeminiStructurizer(
+        gemini_client=_FakePairedLlm(),
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=prompts_dir,
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        render_lite_models=["google/gemini-3.5-flash-lite"],
+        render_profile="lite",
+        paired_render=True,
+    )
+    render_file = structurizer._resolve_prompt_filename("section_v1.md", "section_compact_v1.md")
+    section_prompt_template = structurizer._read_prompt(render_file)
+    representation = TranscriptRepresentationInfo(
+        version="raw_srt_v1",
+        compact_enabled=False,
+        fingerprint="fp-test",
+        cue_count=len(ordered_cues),
+        prompt_versions={},
+        source_srt_sha256="srt-sha",
+    )
+
+    class _CollectingSink:
+        def __init__(self) -> None:
+            self.events: list = []
+
+        def record(self, event) -> None:
+            self.events.append(event)
+
+    sink = _CollectingSink()
+    with bind_task_telemetry(task_id="t-paired-both-invalid", sink=sink):
+        rendered = await structurizer.render_planned_sections(
+            topics_sections=[
+                [
+                    {"title": "Раздел 1", "start": "00:00:00,000", "end": "00:00:30,000"},
+                    {"title": "Раздел 2", "start": "00:00:30,000", "end": "00:01:00,000"},
+                ]
+            ],
+            srt_content=srt,
+            ordered_cues=ordered_cues,
+            representation=representation,
+            section_prompt_template=section_prompt_template,
+        )
+
+    assert len(rendered) == 2
+    assert len(calls) == 3
+    # Первый вызов — парный на Lite; оба восстановительных одиночных — на Flash!
+    assert calls[0]["response_schema_name"] == "paired_section_render"
+    assert calls[0]["models"] == ["google/gemini-3.5-flash-lite"]
+    assert calls[1]["response_schema_name"] is None
+    assert calls[1]["models"] == ["google/gemini-3.6-flash"]
+    assert calls[2]["response_schema_name"] is None
+    assert calls[2]["models"] == ["google/gemini-3.6-flash"]
+
+    route_events = [e for e in sink.events if e.event_type == "render_route_selected"]
+    assert len(route_events) == 2
+    quality_events = [e for e in sink.events if e.event_type == "render_quality_signal"]
+    assert len(quality_events) >= 2
+    assert all(e.outcome == "escalated_to_flash" for e in quality_events)

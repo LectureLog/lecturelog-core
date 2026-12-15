@@ -385,7 +385,7 @@ python scripts/submit_task.py --base http://my-host:8000/api/v1 status <task_id>
 | `LLM_MODELS_VIDEO_SLIDES` | Приоритетный список VLM-моделей для QC кадров (fallback при 429). |
 | `LLM_EFFORT_VIDEO_SLIDES` | Reasoning effort для QC кадров (по умолчанию `medium`). |
 | `LLM_MODELS_FRAMES_CLASSIFY` | Приоритетный список VLM-моделей для классификации режимов видео. |
-| `LLM_EFFORT_FRAMES_CLASSIFY` | Reasoning effort для классификации режимов (по умолчанию `medium`). |
+| `LLM_EFFORT_FRAMES_CLASSIFY` | Reasoning effort для классификации режимов (по умолчанию `high`). |
 | `DATABASE_URL`         | Async-URL Postgres (`postgresql+asyncpg://...`).          |
 | `S3_INTERNAL_ENDPOINT` | Endpoint MinIO для движка внутри docker-сети (напр. `http://minio:9000`). |
 | `S3_PUBLIC_ENDPOINT`   | Опц. публичный хост для presigned-ссылок наружу. Не задан → presigned не выдаётся (`/uploads` и `/result-url` отдают 409), работает только стрим. |

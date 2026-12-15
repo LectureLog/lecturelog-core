@@ -163,8 +163,15 @@ async def classify_regimes(
                 end=end,
                 total_regimes=len(regimes),
                 regime_entries=regime_entries,
+                allowed_models=models,
+                effort=effort,
             )
-            cached = await checkpoint_store.load_classify_batch(work_unit, batch_fp)
+            cached = await checkpoint_store.load_classify_batch(
+                work_unit,
+                batch_fp,
+                allowed_models=models,
+                expected_effort=effort,
+            )
             if cached is not None:
                 for offset in range(len(batch)):
                     v = cached.get(offset + 1)
@@ -328,8 +335,15 @@ async def qc_frames(
                 start=start,
                 end=end,
                 frame_entries=frame_entries,
+                allowed_models=models,
+                effort=effort,
             )
-            by_idx = await checkpoint_store.load_qc_batch(work_unit, batch_fp)
+            by_idx = await checkpoint_store.load_qc_batch(
+                work_unit,
+                batch_fp,
+                allowed_models=models,
+                expected_effort=effort,
+            )
 
         if by_idx is None:
             images = [_encode_jpeg(cv2.imread(str(item.path))) for item in batch]

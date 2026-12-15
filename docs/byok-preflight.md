@@ -31,7 +31,7 @@ LectureLog Core разрешает генерацию только через **
 | Каталог слайдов v2 | `LLM_MODELS_SLIDE_CATALOG` | `LLM_MODELS_SLIDE_MATCH` |
 | Проверка / grounding v2 | `LLM_MODELS_SLIDE_VERIFY` | `LLM_MODELS_SLIDE_MATCH` |
 | Классификация режимов видео | `LLM_MODELS_FRAMES_CLASSIFY` | `google/gemini-3.6-flash,google/gemini-3.8-flash` |
-| QC и подписи кадров | `LLM_MODELS_VIDEO_SLIDES` | `google/gemini-3.5-flash-lite,google/gemini-3.6-flash,google/gemini-3.8-flash` |
+| QC и подписи кадров | `LLM_MODELS_VIDEO_SLIDES` | `google/gemini-3.6-flash,google/gemini-3.8-flash` |
 
 ## 3. Двухшаговая preflight-проверка до живого запуска
 

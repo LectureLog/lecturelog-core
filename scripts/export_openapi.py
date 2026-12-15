@@ -19,7 +19,7 @@ from pathlib import Path
 # кэширован (@lru_cache), а валидация под-конфигов происходит при построении app.
 _ENV_STUBS = {
     "GROQ_API_KEYS": "stub",
-    "GEMINI_API_KEYS": "stub",
+    "OPENROUTER_API_KEY": "stub",
     "DATABASE_URL": "sqlite+aiosqlite:///:memory:",
     "S3_INTERNAL_ENDPOINT": "http://stub:9000",
     "S3_BUCKET": "stub",

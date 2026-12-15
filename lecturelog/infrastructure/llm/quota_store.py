@@ -374,16 +374,19 @@ class InMemoryQuotaStore:
     ) -> tuple[datetime, str] | None:
         if state is None:
             return None
+        candidates: list[tuple[datetime, str]] = []
         if (
             state.daily_provider_exhausted_until is not None
             and state.daily_provider_exhausted_until > current
         ):
-            return state.daily_provider_exhausted_until, "rpd"
+            candidates.append((state.daily_provider_exhausted_until, "rpd"))
         if state.blocked_until is not None and state.blocked_until > current:
-            return state.blocked_until, state.blocked_kind or "unknown"
+            candidates.append((state.blocked_until, state.blocked_kind or "unknown"))
         if state.overload_open_until is not None and state.overload_open_until > current:
-            return state.overload_open_until, "upstream_5xx"
-        return None
+            candidates.append((state.overload_open_until, "upstream_5xx"))
+        if not candidates:
+            return None
+        return max(candidates, key=lambda item: item[0])
 
     async def try_acquire(
         self,
@@ -1140,16 +1143,19 @@ class PostgresQuotaStore:
     ) -> tuple[datetime, str] | None:
         if state is None:
             return None
+        candidates: list[tuple[datetime, str]] = []
         exhausted = _as_utc(state.daily_provider_exhausted_until)
         if exhausted is not None and exhausted > current:
-            return exhausted, "rpd"
+            candidates.append((exhausted, "rpd"))
         blocked_until = _as_utc(state.blocked_until)
         if blocked_until is not None and blocked_until > current:
-            return blocked_until, state.blocked_kind or "unknown"
+            candidates.append((blocked_until, state.blocked_kind or "unknown"))
         overload_until = _as_utc(state.overload_open_until)
         if overload_until is not None and overload_until > current:
-            return overload_until, "upstream_5xx"
-        return None
+            candidates.append((overload_until, "upstream_5xx"))
+        if not candidates:
+            return None
+        return max(candidates, key=lambda item: item[0])
 
     async def try_acquire(
         self,

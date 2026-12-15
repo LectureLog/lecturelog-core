@@ -1175,15 +1175,17 @@ async def _execute_stage_render(
             if not target.exists():
                 target.write_bytes(seed_file.read_bytes())
 
-    topics: list[Topic] = []
+    topics_sections: list[list[dict[str, Any]]] = [
+        list(topic_data.get("sections", [])) for topic_data in topics_raw
+    ]
+    pre_rendered: dict[int, Section] = {}
     global_idx = 0
-    for topic_data in topics_raw:
-        rendered_sections: list[Section] = []
-        for sec_data in topic_data.get("sections", []):
+    for topic_secs in topics_sections:
+        for _sec_data in topic_secs:
             cache_file = section_cache_dir / f"section_{global_idx}.json"
             if cache_mode == "warm_resume" and cache_file.is_file():
                 cached = json.loads(cache_file.read_text(encoding="utf-8"))
-                section = Section(
+                pre_rendered[global_idx] = Section(
                     title=str(cached["title"]),
                     start=str(cached["start"]),
                     end=str(cached["end"]),
@@ -1194,37 +1196,43 @@ async def _execute_stage_render(
                     stage="render",
                     work_unit=f"section:{global_idx}",
                 )
-            else:
-                slide_indices = [int(n) for n in sec_data.get("slide_indices", [])]
-                sec_slide_bytes = [
-                    slide_bytes_by_num[n] for n in slide_indices if n in slide_bytes_by_num
-                ]
-                _, section, _m, _e = await structurizer._render_section_with_meta(
-                    global_index=global_idx,
-                    section_data=sec_data,
-                    srt_content=srt_content,
-                    section_prompt_template=section_prompt_template,
-                    slide_indices=slide_indices,
-                    slide_bytes=sec_slide_bytes,
-                    ordered_cues=ordered_cues,
-                    representation=representation,
-                )
-                cache_file.write_text(
-                    json.dumps(
-                        {
-                            "title": section.title,
-                            "start": section.start,
-                            "end": section.end,
-                            "content": section.content,
-                            "slide_indices": list(section.slide_indices),
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-            rendered_sections.append(section)
             global_idx += 1
+
+    def _cache_rendered_section(gidx: int, section: Section) -> None:
+        cache_file = section_cache_dir / f"section_{gidx}.json"
+        cache_file.write_text(
+            json.dumps(
+                {
+                    "title": section.title,
+                    "start": section.start,
+                    "end": section.end,
+                    "content": section.content,
+                    "slide_indices": list(section.slide_indices),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    rendered_by_idx = await structurizer.render_planned_sections(
+        topics_sections=topics_sections,
+        srt_content=srt_content,
+        ordered_cues=ordered_cues,
+        representation=representation,
+        section_prompt_template=section_prompt_template,
+        slide_bytes_by_num=slide_bytes_by_num,
+        pre_rendered=pre_rendered,
+        on_section_rendered=_cache_rendered_section,
+    )
+
+    topics: list[Topic] = []
+    global_idx = 0
+    for topic_data, topic_secs in zip(topics_raw, topics_sections, strict=True):
+        rendered_sections = [
+            rendered_by_idx[global_idx + offset] for offset in range(len(topic_secs))
+        ]
+        global_idx += len(topic_secs)
         topic_start = str(
             topic_data.get("start")
             or (rendered_sections[0].start if rendered_sections else "00:00:00")
@@ -2189,7 +2197,12 @@ def _strip_identifying_tokens(text: str, extra_tokens: tuple[str, ...]) -> str:
     cleaned = _MODEL_LEAK_RE.sub("[redacted-model]", text)
     for tok in extra_tokens:
         if tok:
-            cleaned = re.sub(re.escape(tok), "[redacted-profile]", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(
+                rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])",
+                "[redacted-profile]",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
     return cleaned
 
 

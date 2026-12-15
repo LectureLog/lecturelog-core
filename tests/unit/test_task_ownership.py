@@ -1206,3 +1206,112 @@ async def test_pipeline_preserves_existing_usage_when_failing_before_first_stage
     assert failed is not None
     assert failed.status == TaskStatus.FAILED
     assert failed.usage == prior_usage
+
+
+@pytest.mark.asyncio
+async def test_preclaimed_lease_renewed_at_consume_start_and_lost_lease_skipped(repo, tmp_path):
+    clock = _MutableClock()
+    storage = FakeStorage()
+    tid = "d4" * 16
+    await repo.create(Task(task_id=tid, source_kind="audio", status=TaskStatus.PENDING))
+    claimed = await repo.try_claim(tid, "worker-pre", timedelta(seconds=60), now=clock())
+    assert claimed is not None
+    original_expires = claimed.lease_expires_at
+    pre_lease = TaskLease(
+        task_id=tid,
+        owner_id="worker-pre",
+        lease_token=claimed.lease_token,
+        lease_expires_at=original_expires,
+        attempt_count=claimed.attempt_count,
+    )
+
+    observed_leases: list[TaskLease] = []
+
+    class _CaptureLeaseService:
+        async def run(self, **kwargs):
+            observed_leases.append(kwargs["lease"])
+            return "results/ok/"
+
+    # Сдвигаем часы на 45с (имитация долгого ожидания в _queue до старта _consume).
+    clock.advance(seconds=45)
+    audio = tmp_path / "lec.mp3"
+    audio.write_bytes(b"audio-preclaimed")
+
+    worker = PipelineWorker(
+        _CaptureLeaseService(),
+        concurrency=1,
+        clock=clock,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "work",
+        owner_id="worker-pre",
+        lease_duration=timedelta(seconds=60),
+        heartbeat_interval=timedelta(seconds=20),
+    )
+    await worker.start()
+    try:
+        await worker.enqueue(
+            PipelineJob(
+                task_id=tid,
+                task=claimed,
+                source=AudioSource(path=audio),
+                slide_provider=None,
+                work_dir=tmp_path / "work" / tid,
+                lease=pre_lease,
+            )
+        )
+        await worker.stop()
+    finally:
+        await worker.stop(cancel_active=True)
+
+    assert len(observed_leases) == 1
+    assert observed_leases[0].lease_expires_at > original_expires
+
+    # Сценарий 2: pre-claimed аренда утрачена в очереди (renew_lease -> None) —
+    # задача пропускается без вызова PipelineService.run и без пометки FAILED.
+    tid2 = "d5" * 16
+    await repo.create(Task(task_id=tid2, source_kind="audio", status=TaskStatus.PENDING))
+    claimed2 = await repo.try_claim(tid2, "worker-old", timedelta(seconds=60), now=clock())
+    assert claimed2 is not None
+    stale_lease = TaskLease(
+        task_id=tid2,
+        owner_id="worker-old",
+        lease_token=claimed2.lease_token,
+        lease_expires_at=claimed2.lease_expires_at,
+        attempt_count=claimed2.attempt_count,
+    )
+    await repo.release_lease(tid2, owner_id="worker-old", lease_token=claimed2.lease_token)
+    clock.advance(seconds=120)
+
+    observed_leases.clear()
+    worker2 = PipelineWorker(
+        _CaptureLeaseService(),
+        concurrency=1,
+        clock=clock,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "work2",
+        owner_id="worker-old",
+        lease_duration=timedelta(seconds=60),
+    )
+    await worker2.start()
+    try:
+        await worker2.enqueue(
+            PipelineJob(
+                task_id=tid2,
+                task=claimed2,
+                source=AudioSource(path=audio),
+                slide_provider=None,
+                work_dir=tmp_path / "work2" / tid2,
+                lease=stale_lease,
+            )
+        )
+        await worker2.stop()
+    finally:
+        await worker2.stop(cancel_active=True)
+
+    assert observed_leases == []
+    row2 = await repo.get(tid2)
+    assert row2 is not None
+    assert row2.owner_id is None
+    assert row2.status != TaskStatus.FAILED

@@ -276,3 +276,185 @@ def test_build_section_timeline_from_cue_ranges_keeps_adjacent_monotonic_clips()
     assert built_sections[0][0]["end"] == "00:05:00,000"
     assert built_sections[1][0]["start"] == "00:05:00,000"
     assert built_sections[1][0]["end"] == "00:05:20,000"
+
+
+@pytest.mark.asyncio
+async def test_unified_plan_resume_from_topics_plan_preserves_neighbor_bounds_on_repair(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from lecturelog.application.checkpoints import TaskCheckpointSession
+    from lecturelog.domain.checkpoints import (
+        UNIFIED_PLAN_PROCESSING_VERSION,
+        compute_plan_id,
+        compute_topic_subsplit_fingerprint,
+        compute_unified_plan_fingerprint,
+        sha256_text,
+    )
+    from lecturelog.domain.enums import TaskStatus
+    from lecturelog.domain.models import Task
+    from lecturelog.domain.slides import TranscriptRepresentationInfo
+    from lecturelog.infrastructure.srt import extract_srt_fragment, parse_ordered_cues
+    from lecturelog.infrastructure.structurize.gemini_structurizer import GeminiStructurizer
+    from tests.support.fake_storage import FakeStorage
+
+    srt = (
+        "1\n00:00:00,000 --> 00:00:10,000\nТема один, реплика один.\n\n"
+        "2\n00:00:10,000 --> 00:00:20,000\nТема один, реплика два.\n\n"
+        "3\n00:00:20,000 --> 00:00:30,000\nТема два, реплика три.\n\n"
+        "4\n00:00:30,000 --> 00:00:40,000\nТема два, реплика четыре.\n\n"
+        "5\n00:00:40,000 --> 00:00:50,000\nТема три, реплика пять.\n\n"
+        "6\n00:00:50,000 --> 00:01:00,000\nТема три, реплика шесть.\n"
+    )
+    ordered_cues = parse_ordered_cues(srt)
+    srt_sha = sha256_text(srt)
+
+    class _FakeRepo:
+        def __init__(self, task: Task) -> None:
+            self.task = task
+
+        async def get(self, task_id: str) -> Task | None:
+            return self.task if task_id == self.task.task_id else None
+
+        async def update(self, task: Task) -> None:
+            self.task = task
+
+        async def update_fenced(self, task: Task, **kwargs) -> bool:
+            self.task = task
+            return True
+
+    class _RepairOnlyLlm:
+        _max_tokens = 65536
+        _max_attempts_required = 3
+
+        async def call(self, *, prompt, models, effort=None, **kwargs):
+            # Ремонт темы 1 возвращает намеренно вылезающие за границы соседних тем таймкоды!
+            return '[{"title": "Ремонт темы 2", "start": "00:00:05,000", "end": "00:00:55,000"}]'
+
+    prompts_dir = Path(__file__).resolve().parents[2] / "prompts"
+    structurizer = GeminiStructurizer(
+        gemini_client=_RepairOnlyLlm(),
+        split_models=["google/gemini-3.6-flash"],
+        subsplit_models=["google/gemini-3.6-flash"],
+        render_models=["google/gemini-3.6-flash"],
+        concurrency_subsplit=1,
+        concurrency_render=1,
+        prompts_dir=prompts_dir,
+        effort_split="medium",
+        effort_subsplit="medium",
+        effort_render="medium",
+        unified_plan=True,
+    )
+    task = Task(task_id="c" * 32, source_kind="audio", status=TaskStatus.PROCESSING)
+    repo = _FakeRepo(task)
+    storage = FakeStorage()
+    checkpoints = TaskCheckpointSession(
+        task=task,
+        repository=repo,
+        storage=storage,
+        work_dir=tmp_path / "cp",
+        lease=None,
+        usage_accumulator=SimpleNamespace(usage={"total": {}}, compute_total=lambda: None),
+    )
+    representation = TranscriptRepresentationInfo(
+        version="raw_srt_v1",
+        compact_enabled=False,
+        fingerprint="fp-unified",
+        cue_count=len(ordered_cues),
+        prompt_versions={},
+        source_srt_sha256=srt_sha,
+    )
+
+    unified_prompt_file = structurizer._resolve_prompt_filename(
+        "unified_plan_v1.md", "unified_plan_compact_v1.md"
+    )
+    unified_prompt_sha = sha256_text(structurizer._read_prompt(unified_prompt_file))
+    unified_plan_fp = compute_unified_plan_fingerprint(
+        srt_sha256=srt_sha,
+        cue_count=len(ordered_cues),
+        compact_transcript=False,
+        representation_version=representation.version,
+        prompt_file=unified_prompt_file,
+        prompt_sha256=unified_prompt_sha,
+        effort=structurizer._effort_split,
+        models=structurizer._split_models,
+        quality_policy_version=structurizer._quality_policy_version,
+    )
+    topics_data = [
+        {"title": "Тема 1", "start": "00:00:00,000", "end": "00:00:20,000"},
+        {"title": "Тема 2", "start": "00:00:20,000", "end": "00:00:40,000"},
+        {"title": "Тема 3", "start": "00:00:40,000", "end": "00:01:00,000"},
+    ]
+    plan_id = compute_plan_id(unified_plan_fp, topics_data)
+    await checkpoints.save_topics_plan(
+        plan_id=plan_id,
+        fingerprint=unified_plan_fp,
+        srt_sha256=srt_sha,
+        topics_data=topics_data,
+        model="google/gemini-3.6-flash",
+        effort=structurizer._effort_split,
+        quality_policy_version=structurizer._quality_policy_version,
+        processing_version=UNIFIED_PLAN_PROCESSING_VERSION,
+        stage_progress_pct=10,
+    )
+
+    # Сохраняем чекпоинты для валидных тем 0 и 2; тему 1 оставляем на ремонт.
+    for tidx, sec_title in ((0, "Секция темы 1"), (2, "Секция темы 3")):
+        topic = topics_data[tidx]
+        frag = extract_srt_fragment(srt, topic["start"], topic["end"])
+        topic_fp = compute_topic_subsplit_fingerprint(
+            plan_id=plan_id,
+            plan_fingerprint=unified_plan_fp,
+            topic_index=tidx,
+            topic_title=topic["title"],
+            topic_start=topic["start"],
+            topic_end=topic["end"],
+            fragment_sha256=sha256_text(frag),
+            srt_sha256=srt_sha,
+            compact_transcript=False,
+            representation_version=representation.version,
+            prompt_file=unified_prompt_file,
+            prompt_sha256=unified_prompt_sha,
+            effort=structurizer._effort_split,
+            models=structurizer._split_models,
+            processing_version=UNIFIED_PLAN_PROCESSING_VERSION,
+            quality_policy_version=structurizer._quality_policy_version,
+        )
+        await checkpoints.save_topic_subsplit(
+            plan_id=plan_id,
+            topic_index=tidx,
+            fingerprint=topic_fp,
+            srt_sha256=srt_sha,
+            sections=[{"title": sec_title, "start": topic["start"], "end": topic["end"]}],
+            model="google/gemini-3.6-flash",
+            effort=structurizer._effort_split,
+            quality_policy_version=structurizer._quality_policy_version,
+            processing_version=UNIFIED_PLAN_PROCESSING_VERSION,
+            stage_progress_pct=20,
+        )
+
+    res_topics, res_sections, res_cue_ranges, *_rest = await structurizer._plan_unified_or_fallback(
+        srt_content=srt,
+        ordered_cues=ordered_cues,
+        cue_count=len(ordered_cues),
+        srt_sha256=srt_sha,
+        representation=representation,
+        split_topics_prompt_file="split_topics_v1.md",
+        subsplit_prompt_file="split_v1.md",
+        on_progress=None,
+        on_usage=None,
+        checkpoints=checkpoints,
+        budget_task_id=None,
+    )
+
+    assert len(res_topics) == 3
+    assert len(res_sections) == 3
+    # Соседние валидные темы сохраняют свои точные диапазоны реплик (1..2) и (5..6),
+    # а отремонтированная тема 1 прижата строго к (3..4)!
+    assert res_cue_ranges == [(1, 2), (3, 4), (5, 6)]
+    assert res_sections[0][0]["start"] == "00:00:00,000"
+    assert res_sections[0][0]["end"] == "00:00:20,000"
+    assert res_sections[1][0]["start"] == "00:00:20,000"
+    assert res_sections[1][0]["end"] == "00:00:40,000"
+    assert res_sections[2][0]["start"] == "00:00:40,000"
+    assert res_sections[2][0]["end"] == "00:01:00,000"

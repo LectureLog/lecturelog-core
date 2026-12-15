@@ -114,6 +114,55 @@ def build_section_timeline_from_cue_ranges(
     return built_by_topic, flat_ranges
 
 
+def infer_topic_cue_bounds(
+    topics_data: Sequence[dict[str, Any]],
+    ordered_cues: Sequence[TranscriptBlock],
+) -> list[tuple[int, int]] | None:
+    """Восстановить 1-based границы реплик [first_cue, last_cue] тем из topics_plan."""
+    if not topics_data or not ordered_cues:
+        return None
+    n_cues = len(ordered_cues)
+    n_topics = len(topics_data)
+    if n_topics > n_cues:
+        return None
+
+    starts = [cue.start_s for cue in ordered_cues]
+
+    def _global_boundary(seconds: float) -> int:
+        k = bisect_left(starts, seconds)
+        if (
+            k > 0
+            and ordered_cues[k - 1].end_s > seconds
+            and seconds - starts[k - 1] < ordered_cues[k - 1].end_s - seconds
+        ):
+            return k - 1
+        return min(k, n_cues - 1)
+
+    topic_firsts: list[int] = []
+    for idx, topic in enumerate(topics_data):
+        if idx == 0:
+            topic_firsts.append(1)
+            continue
+        try:
+            start_s = parse_srt_time(str(topic["start"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+        candidate = _global_boundary(start_s) + 1
+        min_allowed = topic_firsts[-1] + 1
+        max_allowed = n_cues - (n_topics - 1 - idx)
+        if min_allowed > max_allowed:
+            return None
+        topic_firsts.append(min(max(candidate, min_allowed), max_allowed))
+
+    bounds: list[tuple[int, int]] = []
+    for idx, first_cue in enumerate(topic_firsts):
+        last_cue = topic_firsts[idx + 1] - 1 if idx + 1 < n_topics else n_cues
+        if first_cue > last_cue:
+            return None
+        bounds.append((first_cue, last_cue))
+    return bounds
+
+
 def snap_repaired_topic_sections_to_cues(
     repaired_sections: Sequence[dict[str, Any]],
     *,

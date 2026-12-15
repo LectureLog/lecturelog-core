@@ -1159,6 +1159,7 @@ class PipelineService:
                 if self._storage is not None:
                     await self._ensure_lease_active(task.task_id, lease)
                     prefix = f"results/{task.task_id}/"
+                    await self._storage.delete_prefix(prefix)
                     # ЕДИНАЯ формула ключа (result_key) с build_structure -> ключи в
                     # structure.json совпадают с реально залитыми объектами.
                     for path in sorted(output_root.rglob("*")):

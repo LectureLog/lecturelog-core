@@ -12,7 +12,7 @@ import dataclasses
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -22,6 +22,8 @@ from uuid import uuid4
 from lecturelog.domain.checkpoints import (
     VIDEO_CHECKPOINT_SCHEMA_VERSION,
     TaskCheckpoint,
+    canonical_models_set,
+    is_model_allowed,
     task_checkpoint_artifact_key,
     task_frame_image_key,
 )
@@ -81,6 +83,18 @@ def prompt_fingerprint(name: str, text: str) -> str:
     )
 
 
+def _is_storage_not_found(exc: BaseException) -> bool:
+    if isinstance(exc, (KeyError, FileNotFoundError)):
+        return True
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        code = str(response.get("Error", {}).get("Code", ""))
+        status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if code in {"404", "NoSuchKey", "NotFound"} or status == 404:
+            return True
+    return False
+
+
 def classify_batch_fingerprint(
     *,
     video_sha256: str,
@@ -90,6 +104,8 @@ def classify_batch_fingerprint(
     end: int,
     total_regimes: int,
     regime_entries: list[dict[str, Any]],
+    allowed_models: Sequence[str] = (),
+    effort: str | None = None,
 ) -> str:
     return sha256_bytes(
         canonical_json_bytes(
@@ -103,6 +119,8 @@ def classify_batch_fingerprint(
                 "end": end,
                 "total_regimes": total_regimes,
                 "regimes": regime_entries,
+                "allowed_models": canonical_models_set(allowed_models),
+                "effort": effort,
             }
         )
     )
@@ -155,6 +173,8 @@ def qc_batch_fingerprint(
     start: int,
     end: int,
     frame_entries: list[dict[str, Any]],
+    allowed_models: Sequence[str] = (),
+    effort: str | None = None,
 ) -> str:
     return sha256_bytes(
         canonical_json_bytes(
@@ -167,6 +187,8 @@ def qc_batch_fingerprint(
                 "start": start,
                 "end": end,
                 "frames": frame_entries,
+                "allowed_models": canonical_models_set(allowed_models),
+                "effort": effort,
             }
         )
     )
@@ -281,16 +303,20 @@ class VideoFrameCheckpointStore:
             return None
         tmp = self._staging_path(".dl")
         try:
-            await self._storage.download_file(key, tmp)
+            try:
+                await self._storage.download_file(key, tmp)
+            except Exception as exc:
+                if _is_storage_not_found(exc):
+                    logger.warning(
+                        "Контрольная точка task=%s: объект %s не найден (404): %s",
+                        self._task_id,
+                        key,
+                        exc,
+                    )
+                    return None
+                # Транзиентная ошибка хранилища (не 404) не разрешает повторную VLM-генерацию.
+                raise
             data = await asyncio.to_thread(tmp.read_bytes)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Контрольная точка task=%s: не удалось загрузить %s: %s",
-                self._task_id,
-                key,
-                exc,
-            )
-            return None
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -355,6 +381,8 @@ class VideoFrameCheckpointStore:
         stage: str,
         work_unit: str,
         expected_fingerprint: str,
+        allowed_models: Sequence[str] | None = None,
+        expected_effort: str | None = None,
     ) -> dict[int, dict[str, Any]] | None:
         cp = await self._repo.get_checkpoint(self._task_id, stage, work_unit)
         if cp is None:
@@ -363,6 +391,10 @@ class VideoFrameCheckpointStore:
             cp.schema_version != VIDEO_CHECKPOINT_SCHEMA_VERSION
             or cp.fingerprint != expected_fingerprint
         ):
+            return None
+        if allowed_models is not None and not is_model_allowed(cp.model, allowed_models):
+            return None
+        if expected_effort is not None and cp.effort != expected_effort:
             return None
         raw = await self._download_verified_bytes(
             cp.artifact_key,
@@ -434,12 +466,19 @@ class VideoFrameCheckpointStore:
         await self._commit_checkpoint(checkpoint, include_usage=True)
 
     async def load_classify_batch(
-        self, work_unit: str, expected_fingerprint: str
+        self,
+        work_unit: str,
+        expected_fingerprint: str,
+        *,
+        allowed_models: Sequence[str] | None = None,
+        expected_effort: str | None = None,
     ) -> dict[int, dict[str, Any]] | None:
         return await self._load_verdict_batch(
             stage=STAGE_FRAMES_CLASSIFY,
             work_unit=work_unit,
             expected_fingerprint=expected_fingerprint,
+            allowed_models=allowed_models,
+            expected_effort=expected_effort,
         )
 
     async def save_classify_batch(
@@ -461,12 +500,19 @@ class VideoFrameCheckpointStore:
         )
 
     async def load_qc_batch(
-        self, work_unit: str, expected_fingerprint: str
+        self,
+        work_unit: str,
+        expected_fingerprint: str,
+        *,
+        allowed_models: Sequence[str] | None = None,
+        expected_effort: str | None = None,
     ) -> dict[int, dict[str, Any]] | None:
         return await self._load_verdict_batch(
             stage=STAGE_FRAMES_QC,
             work_unit=work_unit,
             expected_fingerprint=expected_fingerprint,
+            allowed_models=allowed_models,
+            expected_effort=expected_effort,
         )
 
     async def save_qc_batch(

@@ -241,9 +241,9 @@ async def test_video_resume_reuses_classify_and_qc_batches_without_duplicate_usa
         video_path=video,
         srt_path=srt,
         llm=llm1,
-        models=["google/gemini-3.5-flash-lite"],
+        models=["google/gemini-3.5-flash-lite", "google/gemini-3.6-flash"],
         effort="low",
-        classify_models=["google/gemini-3.6-flash"],
+        classify_models=["google/gemini-3.6-flash", "google/gemini-3.8-flash"],
         classify_effort="high",
         tuning=tuning,
         prompts_dir=PROMPTS_DIR,
@@ -269,9 +269,9 @@ async def test_video_resume_reuses_classify_and_qc_batches_without_duplicate_usa
         video_path=video,
         srt_path=srt,
         llm=llm2,
-        models=["google/gemini-3.5-flash-lite"],
+        models=["google/gemini-3.5-flash-lite", "google/gemini-3.6-flash"],
         effort="low",
-        classify_models=["google/gemini-3.6-flash"],
+        classify_models=["google/gemini-3.6-flash", "google/gemini-3.8-flash"],
         classify_effort="high",
         tuning=tuning,
         prompts_dir=PROMPTS_DIR,
@@ -667,3 +667,162 @@ async def test_stale_lease_cannot_save_checkpoint_and_delete_is_isolated(
     # Задача B полностью не затронута!
     assert len(await sqlite_repo.list_checkpoints(tid_b)) == 1
     assert await storage.list_keys(f"tasks/{tid_b}/") != []
+
+
+@pytest.mark.asyncio
+async def test_frame_checkpoint_policy_invalidation_and_transient_storage_error(
+    sqlite_repo: PostgresTaskRepository, tmp_path: Path
+):
+    from lecturelog.infrastructure.frames.checkpoints import (
+        classify_batch_fingerprint,
+        qc_batch_fingerprint,
+    )
+
+    fp_cls_a = classify_batch_fingerprint(
+        video_sha256="vid",
+        tuning_fp="tun",
+        prompt_fp="prm",
+        start=0,
+        end=1,
+        total_regimes=2,
+        regime_entries=[{"kind": "slides"}],
+        allowed_models=["google/gemini-3.6-flash"],
+        effort="high",
+    )
+    fp_cls_b = classify_batch_fingerprint(
+        video_sha256="vid",
+        tuning_fp="tun",
+        prompt_fp="prm",
+        start=0,
+        end=1,
+        total_regimes=2,
+        regime_entries=[{"kind": "slides"}],
+        allowed_models=["google/gemini-3.8-flash"],
+        effort="high",
+    )
+    fp_cls_c = classify_batch_fingerprint(
+        video_sha256="vid",
+        tuning_fp="tun",
+        prompt_fp="prm",
+        start=0,
+        end=1,
+        total_regimes=2,
+        regime_entries=[{"kind": "slides"}],
+        allowed_models=["google/gemini-3.6-flash"],
+        effort="low",
+    )
+    assert fp_cls_a != fp_cls_b
+    assert fp_cls_a != fp_cls_c
+
+    fp_qc_a = qc_batch_fingerprint(
+        video_sha256="vid",
+        tuning_fp="tun",
+        prompt_fp="prm",
+        start=0,
+        end=1,
+        frame_entries=[{"filename": "f1.jpg"}],
+        allowed_models=["google/gemini-3.6-flash"],
+        effort="medium",
+    )
+    fp_qc_b = qc_batch_fingerprint(
+        video_sha256="vid",
+        tuning_fp="tun",
+        prompt_fp="prm",
+        start=0,
+        end=1,
+        frame_entries=[{"filename": "f1.jpg"}],
+        allowed_models=["google/gemini-3.5-flash-lite"],
+        effort="medium",
+    )
+    assert fp_qc_a != fp_qc_b
+
+    tid = "e" * 32
+    await sqlite_repo.create(Task(task_id=tid, source_kind="video_file", status=TaskStatus.PENDING))
+    now = datetime(2026, 12, 15, 14, 0, tzinfo=UTC)
+    claimed = await sqlite_repo.try_claim(tid, "w-cp", timedelta(minutes=5), now=now)
+    assert claimed is not None
+    lease = TaskLease(
+        task_id=tid,
+        owner_id="w-cp",
+        lease_token=claimed.lease_token,
+        lease_expires_at=claimed.lease_expires_at,
+    )
+
+    class _FlakyDownloadStorage(_MemoryStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_mode: str | None = None
+
+        async def download_file(self, key: str, dest: Path) -> None:
+            if self.fail_mode == "503":
+                raise RuntimeError("503 Service Unavailable")
+            if self.fail_mode == "404":
+                raise FileNotFoundError(f"NoSuchKey: {key}")
+            await super().download_file(key, dest)
+
+    storage = _FlakyDownloadStorage()
+    store = VideoFrameCheckpointStore(
+        task_id=tid,
+        repository=sqlite_repo,
+        storage=storage,
+        work_dir=tmp_path / "wcp",
+        lease=lease,
+        clock=lambda: now,
+    )
+    await store.save_classify_batch(
+        "batch:0:1",
+        fp_cls_a,
+        {1: {"idx": 1, "type": "slides"}},
+        model="google/gemini-3.6-flash",
+        effort="high",
+    )
+    # Совместимая политика — чекпоинт загружается.
+    loaded_ok = await store.load_classify_batch(
+        "batch:0:1",
+        fp_cls_a,
+        allowed_models=["google/gemini-3.6-flash", "google/gemini-3.8-flash"],
+        expected_effort="high",
+    )
+    assert loaded_ok == {1: {"idx": 1, "type": "slides"}}
+
+    # Несовместимая модель или effort — промах (без повторного использования чужого профиля).
+    assert (
+        await store.load_classify_batch(
+            "batch:0:1",
+            fp_cls_a,
+            allowed_models=["google/gemini-3.8-flash"],
+            expected_effort="high",
+        )
+        is None
+    )
+    assert (
+        await store.load_classify_batch(
+            "batch:0:1",
+            fp_cls_a,
+            allowed_models=["google/gemini-3.6-flash"],
+            expected_effort="low",
+        )
+        is None
+    )
+
+    # 404 / NotFound возвращает None (разрешая пересборку).
+    storage.fail_mode = "404"
+    assert (
+        await store.load_classify_batch(
+            "batch:0:1",
+            fp_cls_a,
+            allowed_models=["google/gemini-3.6-flash"],
+            expected_effort="high",
+        )
+        is None
+    )
+
+    # Транзиентная ошибка 503 пробрасывается наверх (не скрывается как промах).
+    storage.fail_mode = "503"
+    with pytest.raises(RuntimeError, match="503 Service Unavailable"):
+        await store.load_classify_batch(
+            "batch:0:1",
+            fp_cls_a,
+            allowed_models=["google/gemini-3.6-flash"],
+            expected_effort="high",
+        )
