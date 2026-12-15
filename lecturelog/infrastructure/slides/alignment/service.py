@@ -130,12 +130,20 @@ class DocumentAlignmentService:
         *,
         llm: LlmClient | None = None,
         models: list[str] | None = None,
+        catalog_models: list[str] | None = None,
+        verify_models: list[str] | None = None,
         effort: str | None = None,
         prompts_dir: Path | None = None,
         tuning: AlignmentTuning = AlignmentTuning(),
     ) -> None:
         self._llm = llm
-        self._models = models or []
+        self._models = list(models) if models else []
+        self._catalog_models = (
+            list(catalog_models) if catalog_models is not None else list(self._models)
+        )
+        self._verify_models = (
+            list(verify_models) if verify_models is not None else list(self._models)
+        )
         self._effort = effort
         self._prompts_dir = prompts_dir
         self._tuning = tuning
@@ -228,7 +236,7 @@ class DocumentAlignmentService:
             parsed: list[SlideCatalogEntry] | None = None
             if (
                 self._llm is not None
-                and self._models
+                and self._catalog_models
                 and all(_is_supported_image(asset.path) for asset in batch)
             ):
                 expected = [asset.slide_num for asset in batch]
@@ -242,7 +250,7 @@ class DocumentAlignmentService:
                         try:
                             raw = await self._llm.call(
                                 prompt=prompt,
-                                models=self._models,
+                                models=self._catalog_models,
                                 images=images,
                                 response_json=True,
                                 response_schema=strict_json_schema(CatalogBatchResponse),
@@ -288,7 +296,7 @@ class DocumentAlignmentService:
     ) -> tuple[SlideCandidate, ...]:
         if not candidates:
             return ()
-        if self._llm is None or not self._models or not catalog_verified:
+        if self._llm is None or not self._verify_models or not catalog_verified:
             grounded = self._lexical_ground(entry, candidates, blocks, self._tuning.weights)
             return (grounded,) if grounded else ()
         payload = {
@@ -323,7 +331,7 @@ class DocumentAlignmentService:
             ) as op:
                 raw = await self._llm.call(
                     prompt=prompt,
-                    models=self._models,
+                    models=self._verify_models,
                     response_json=True,
                     response_schema=strict_json_schema(SemanticMatchResponse),
                     response_schema_name="slide_semantic_match",
@@ -346,7 +354,7 @@ class DocumentAlignmentService:
                 ) as recheck_op:
                     second_raw = await self._llm.call(
                         prompt=prompt + "\nНезависимо перепроверь strong verdict.",
-                        models=self._models,
+                        models=self._verify_models,
                         response_json=True,
                         response_schema=strict_json_schema(SemanticMatchResponse),
                         response_schema_name="slide_semantic_match",

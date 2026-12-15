@@ -32,9 +32,9 @@ def test_build_llm_uses_dedicated_classify_env(monkeypatch):
     _stub_openai(monkeypatch)
     _set_required_env(
         monkeypatch,
-        LLM_MODELS_VIDEO_SLIDES="qc-a, qc-b",
+        LLM_MODELS_VIDEO_SLIDES="google/gemini-3.5-flash-lite, google/gemini-3.5-flash",
         LLM_EFFORT_VIDEO_SLIDES="low",
-        LLM_MODELS_FRAMES_CLASSIFY="classify-a, classify-b",
+        LLM_MODELS_FRAMES_CLASSIFY="google/gemini-3.8-flash, google/gemini-3.6-flash",
         LLM_EFFORT_FRAMES_CLASSIFY="medium",
     )
     try:
@@ -42,9 +42,9 @@ def test_build_llm_uses_dedicated_classify_env(monkeypatch):
     finally:
         get_config.cache_clear()
 
-    assert models == ["qc-a", "qc-b"]
+    assert models == ["google/gemini-3.5-flash-lite", "google/gemini-3.5-flash"]
     assert effort == "low"
-    assert classify_models == ["classify-a", "classify-b"]
+    assert classify_models == ["google/gemini-3.8-flash", "google/gemini-3.6-flash"]
     assert classify_effort == "medium"
 
 

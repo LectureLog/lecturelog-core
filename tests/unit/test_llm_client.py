@@ -179,8 +179,8 @@ async def test_returns_content():
 async def test_usage_callback_reads_openai_fields():
     seen = []
     client = LlmClient(FakeAsyncOpenAI([_resp("x", pt=12, ct=7)]), ModelCooldown())
-    await client.call("q", models=["m1"], on_usage=lambda p: seen.append(p))
-    assert seen[0] == {"model": "m1", "prompt": 12, "output": 7}
+    await client.call("q", models=["google/gemini-3.6-flash"], on_usage=lambda p: seen.append(p))
+    assert seen[0] == {"model": "google/gemini-3.6-flash", "prompt": 12, "output": 7}
 
 
 @pytest.mark.asyncio
@@ -191,15 +191,15 @@ async def test_usage_callback_supports_async():
         seen.append(payload)
 
     client = LlmClient(FakeAsyncOpenAI([_resp("x", pt=1, ct=2)]), ModelCooldown())
-    await client.call("q", models=["m1"], on_usage=on_usage)
-    assert seen[0] == {"model": "m1", "prompt": 1, "output": 2}
+    await client.call("q", models=["google/gemini-3.6-flash"], on_usage=on_usage)
+    assert seen[0] == {"model": "google/gemini-3.6-flash", "prompt": 1, "output": 2}
 
 
 @pytest.mark.asyncio
 async def test_forces_byok_provider_and_extra_body():
     fake = FakeAsyncOpenAI([_resp("ok")])
     client = LlmClient(fake, ModelCooldown())
-    await client.call("q", models=["m1"], effort="low")
+    await client.call("q", models=["google/gemini-3.6-flash"], effort="low")
     kwargs = fake.chat.completions.kwargs_history[0]
     assert kwargs["extra_body"]["provider"] == {
         "only": ["google-ai-studio"],
@@ -213,8 +213,8 @@ async def test_temperature_is_forwarded_only_when_requested():
     fake = FakeAsyncOpenAI([_resp("ok"), _resp("ok")])
     client = LlmClient(fake, ModelCooldown())
 
-    await client.call("q", models=["m1"], temperature=0)
-    await client.call("q", models=["m1"])
+    await client.call("q", models=["google/gemini-3.6-flash"], temperature=0)
+    await client.call("q", models=["google/gemini-3.6-flash"])
 
     assert fake.chat.completions.kwargs_history[0]["temperature"] == 0
     assert "temperature" not in fake.chat.completions.kwargs_history[1]
@@ -224,7 +224,7 @@ async def test_temperature_is_forwarded_only_when_requested():
 async def test_no_reasoning_field_when_effort_none():
     fake = FakeAsyncOpenAI([_resp("ok")])
     client = LlmClient(fake, ModelCooldown())
-    await client.call("q", models=["m1"])
+    await client.call("q", models=["google/gemini-3.6-flash"])
     kwargs = fake.chat.completions.kwargs_history[0]
     assert "reasoning" not in kwargs["extra_body"]
 
@@ -233,7 +233,7 @@ async def test_no_reasoning_field_when_effort_none():
 async def test_images_encoded_as_data_urls():
     fake = FakeAsyncOpenAI([_resp("ok")])
     client = LlmClient(fake, ModelCooldown())
-    await client.call("q", models=["m1"], images=[b"pngbytes"])
+    await client.call("q", models=["google/gemini-3.6-flash"], images=[b"pngbytes"])
     kwargs = fake.chat.completions.kwargs_history[0]
     content = kwargs["messages"][0]["content"]
     assert content[0] == {"type": "text", "text": "q"}
@@ -249,7 +249,7 @@ async def test_images_mime_detected_by_magic_bytes_jpeg():
     fake = FakeAsyncOpenAI([_resp("ok")])
     client = LlmClient(fake, ModelCooldown())
     jpeg_bytes = b"\xff\xd8\xff\xe0restofjpeg"
-    await client.call("q", models=["m1"], images=[jpeg_bytes])
+    await client.call("q", models=["google/gemini-3.6-flash"], images=[jpeg_bytes])
     kwargs = fake.chat.completions.kwargs_history[0]
     content = kwargs["messages"][0]["content"]
     expected_b64 = base64.b64encode(jpeg_bytes).decode()
@@ -261,7 +261,7 @@ async def test_images_mime_detected_by_magic_bytes_png():
     fake = FakeAsyncOpenAI([_resp("ok")])
     client = LlmClient(fake, ModelCooldown())
     png_bytes = b"\x89PNGrestofpng"
-    await client.call("q", models=["m1"], images=[png_bytes])
+    await client.call("q", models=["google/gemini-3.6-flash"], images=[png_bytes])
     kwargs = fake.chat.completions.kwargs_history[0]
     content = kwargs["messages"][0]["content"]
     expected_b64 = base64.b64encode(png_bytes).decode()
@@ -272,7 +272,7 @@ async def test_images_mime_detected_by_magic_bytes_png():
 async def test_response_json_sets_response_format():
     fake = FakeAsyncOpenAI([_resp("{}")])
     client = LlmClient(fake, ModelCooldown())
-    await client.call("q", models=["m1"], response_json=True)
+    await client.call("q", models=["google/gemini-3.6-flash"], response_json=True)
     kwargs = fake.chat.completions.kwargs_history[0]
     assert kwargs["response_format"] == {"type": "json_object"}
 
@@ -298,14 +298,14 @@ async def test_rate_limit_retries_other_model_and_marks_cooldown():
     cooldown = SpyModelCooldown()
     fake = FakeAsyncOpenAI([_rate_limit_error(_RPM_RAW), _resp("second model ok")])
     client = LlmClient(fake, cooldown)
-    out = await client.call("q", models=["m1", "m2"])
+    out = await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
     assert out == "second model ok"
     assert fake.chat.completions.calls == 2
 
     history = fake.chat.completions.kwargs_history
     # ретрай ушёл на другую модель, а не повторно на m1
-    assert history[0]["model"] == "m1"
-    assert history[1]["model"] == "m2"
+    assert history[0]["model"] == "google/gemini-3.6-flash"
+    assert history[1]["model"] == "google/gemini-3.5-flash"
 
     # BYOK provider форсируется в обоих вызовах (и первом, и ретрае)
     expected_provider = {"only": ["google-ai-studio"], "allow_fallbacks": False}
@@ -313,11 +313,11 @@ async def test_rate_limit_retries_other_model_and_marks_cooldown():
     assert history[1]["extra_body"]["provider"] == expected_provider
 
     # mark_rate_limited вызван ровно один раз, для m1, с ttl из retryDelay="12s"
-    assert cooldown.marked == [("m1", 12.0)]
+    assert cooldown.marked == [("google/gemini-3.6-flash", 12.0)]
 
     # первая модель должна остывать
-    picked = await cooldown.acquire(["m1", "m2"])
-    assert picked == "m2"
+    picked = await cooldown.acquire(["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+    assert picked == "google/gemini-3.5-flash"
 
 
 @pytest.mark.asyncio
@@ -326,7 +326,7 @@ async def test_raises_after_retries_exhausted_with_429_marker():
     fake = FakeAsyncOpenAI([_rate_limit_error(_RPM_RAW) for _ in range(3)])
     client = LlmClient(fake, cooldown)
     with pytest.raises(RuntimeError) as exc_info:
-        await client.call("q", models=["m1"], retries=3)
+        await client.call("q", models=["google/gemini-3.6-flash"], retries=3)
     message = str(exc_info.value)
     assert "429" in message or "RESOURCE_EXHAUSTED" in message
 
@@ -335,7 +335,7 @@ async def test_raises_after_retries_exhausted_with_429_marker():
 async def test_non_rate_limit_error_propagates():
     client = LlmClient(FakeAsyncOpenAI([ValueError("boom")]), ModelCooldown())
     with pytest.raises(ValueError):
-        await client.call("q", models=["m1"])
+        await client.call("q", models=["google/gemini-3.6-flash"])
 
 
 @pytest.mark.asyncio
@@ -347,9 +347,15 @@ async def test_google_byok_auth_error_falls_back_to_next_model(monkeypatch):
     fake = FakeAsyncOpenAI([_authentication_error(byok=True), _resp("fallback ok")])
     client = LlmClient(fake, cooldown)
 
-    assert await client.call("q", models=["m1", "m2"]) == "fallback ok"
-    assert [item["model"] for item in fake.chat.completions.kwargs_history] == ["m1", "m2"]
-    assert cooldown.marked == [("m1", 60.0)]
+    assert (
+        await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+        == "fallback ok"
+    )
+    assert [item["model"] for item in fake.chat.completions.kwargs_history] == [
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+    ]
+    assert cooldown.marked == [("google/gemini-3.6-flash", 60.0)]
 
 
 @pytest.mark.asyncio
@@ -362,7 +368,10 @@ async def test_google_byok_auth_error_with_sdk_unwrapped_body_falls_back(monkeyp
     )
     client = LlmClient(fake, ModelCooldown())
 
-    assert await client.call("q", models=["m1", "m2"]) == "fallback ok"
+    assert (
+        await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+        == "fallback ok"
+    )
 
 
 @pytest.mark.asyncio
@@ -376,7 +385,7 @@ async def test_byok_auth_errors_exhausted_do_not_claim_rate_limit():
     client = LlmClient(fake, ModelCooldown())
 
     with pytest.raises(RuntimeError) as exc_info:
-        await client.call("q", models=["m1"], retries=3)
+        await client.call("q", models=["google/gemini-3.6-flash"], retries=3)
 
     message = str(exc_info.value)
     assert "429" not in message
@@ -392,7 +401,9 @@ async def test_last_reason_follows_last_error(monkeypatch):
     client = LlmClient(fake, ModelCooldown())
 
     with pytest.raises(RuntimeError) as exc_info:
-        await client.call("q", models=["m1", "m2"], retries=2)
+        await client.call(
+            "q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"], retries=2
+        )
 
     assert "(429/RESOURCE_EXHAUSTED)" in str(exc_info.value)
 
@@ -405,7 +416,7 @@ async def test_openrouter_auth_error_does_not_fallback():
     )
 
     with pytest.raises(openai.AuthenticationError):
-        await client.call("q", models=["m1", "m2"])
+        await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
 
 
 def _timeout_error() -> openai.APITimeoutError:
@@ -422,7 +433,7 @@ async def test_network_timeout_retried_without_cooldown(monkeypatch):
     cooldown = ModelCooldown()
     fake = FakeAsyncOpenAI([_timeout_error(), _resp("ок")])
     client = LlmClient(fake, cooldown)
-    out = await client.call("q", models=["m1"])
+    out = await client.call("q", models=["google/gemini-3.6-flash"])
     assert out == "ок"
     assert fake.chat.completions.calls == 2
 
@@ -435,7 +446,7 @@ async def test_network_errors_exhaust_retries(monkeypatch):
     fake = FakeAsyncOpenAI([_timeout_error() for _ in range(3)])
     client = LlmClient(fake, ModelCooldown())
     with pytest.raises(RuntimeError):
-        await client.call("q", models=["m1"], retries=3)
+        await client.call("q", models=["google/gemini-3.6-flash"], retries=3)
 
 
 @pytest.mark.asyncio
@@ -444,8 +455,8 @@ async def test_max_tokens_override_is_forwarded():
     fake = FakeAsyncOpenAI([_resp("ok"), _resp("ok")])
     client = LlmClient(fake, ModelCooldown())
 
-    await client.call("q", models=["m1"], max_tokens=16384)
-    await client.call("q", models=["m1"])
+    await client.call("q", models=["google/gemini-3.6-flash"], max_tokens=16384)
+    await client.call("q", models=["google/gemini-3.6-flash"])
 
     assert fake.chat.completions.kwargs_history[0]["max_tokens"] == 16384
     assert fake.chat.completions.kwargs_history[1]["max_tokens"] == 65536
@@ -457,7 +468,7 @@ async def test_client_default_max_tokens_comes_from_configuration():
     fake = FakeAsyncOpenAI([_resp("ok")])
     client = LlmClient(fake, ModelCooldown(), max_tokens=8192)
 
-    await client.call("q", models=["m1"])
+    await client.call("q", models=["google/gemini-3.6-flash"])
 
     assert fake.chat.completions.kwargs_history[0]["max_tokens"] == 8192
 
@@ -469,7 +480,12 @@ async def test_response_schema_is_sent_in_strict_mode():
     client = LlmClient(fake, ModelCooldown())
     schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
 
-    await client.call("q", models=["m1"], response_schema=schema, response_schema_name="catalog")
+    await client.call(
+        "q",
+        models=["google/gemini-3.6-flash"],
+        response_schema=schema,
+        response_schema_name="catalog",
+    )
 
     sent = fake.chat.completions.kwargs_history[0]["response_format"]
     assert sent["type"] == "json_schema"
@@ -490,12 +506,15 @@ async def test_recitation_truncation_retries_on_other_model():
     )
     client = LlmClient(fake, cooldown)
 
-    out = await client.call("q", models=["m1", "m2"])
+    out = await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
 
     assert out == "полный ответ"
     history = fake.chat.completions.kwargs_history
-    assert [item["model"] for item in history] == ["m1", "m2"]
-    assert [model for model, _ttl in cooldown.marked] == ["m1"]
+    assert [item["model"] for item in history] == [
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+    ]
+    assert [model for model, _ttl in cooldown.marked] == ["google/gemini-3.6-flash"]
 
 
 @pytest.mark.asyncio
@@ -516,7 +535,7 @@ async def test_provider_overloaded_truncation_is_retried():
     )
     client = LlmClient(fake, SpyModelCooldown())
 
-    out = await client.call("q", models=["m1", "m2"])
+    out = await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
 
     assert out == "полный ответ"
     assert fake.chat.completions.calls == 2
@@ -540,11 +559,14 @@ async def test_response_without_choices_falls_back_to_next_model():
     )
     client = LlmClient(fake, cooldown)
 
-    out = await client.call("q", models=["m1", "m2"])
+    out = await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
 
     assert out == "полный ответ"
-    assert [item["model"] for item in fake.chat.completions.kwargs_history] == ["m1", "m2"]
-    assert [model for model, _ttl in cooldown.marked] == ["m1"]
+    assert [item["model"] for item in fake.chat.completions.kwargs_history] == [
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+    ]
+    assert [model for model, _ttl in cooldown.marked] == ["google/gemini-3.6-flash"]
 
 
 @pytest.mark.asyncio
@@ -553,7 +575,7 @@ async def test_empty_choices_list_falls_back_to_next_model():
     fake = FakeAsyncOpenAI([_no_choices_resp(choices=[]), _resp("полный ответ")])
     client = LlmClient(fake, SpyModelCooldown())
 
-    out = await client.call("q", models=["m1", "m2"])
+    out = await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
 
     assert out == "полный ответ"
     assert fake.chat.completions.calls == 2
@@ -566,7 +588,7 @@ async def test_response_without_choices_exhausts_retries_with_clear_message():
     client = LlmClient(fake, ModelCooldown())
 
     with pytest.raises(RuntimeError) as exc_info:
-        await client.call("q", models=["m1"], retries=3)
+        await client.call("q", models=["google/gemini-3.6-flash"], retries=3)
 
     assert "без choices" in str(exc_info.value)
 
@@ -583,7 +605,7 @@ async def test_truncated_response_never_returned_to_caller():
     client = LlmClient(fake, ModelCooldown())
 
     with pytest.raises(RuntimeError) as exc_info:
-        await client.call("q", models=["m1"], retries=3)
+        await client.call("q", models=["google/gemini-3.6-flash"], retries=3)
 
     assert "RECITATION" in str(exc_info.value)
 
@@ -595,9 +617,13 @@ async def test_usage_not_emitted_for_truncated_response():
     fake = FakeAsyncOpenAI([_truncated_resp("обрывок", native_finish="RECITATION"), _resp("ok")])
     client = LlmClient(fake, SpyModelCooldown())
 
-    await client.call("q", models=["m1", "m2"], on_usage=lambda p: seen.append(p))
+    await client.call(
+        "q",
+        models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"],
+        on_usage=lambda p: seen.append(p),
+    )
 
-    assert [item["model"] for item in seen] == ["m2"]
+    assert [item["model"] for item in seen] == ["google/gemini-3.5-flash"]
 
 
 @pytest.mark.asyncio
@@ -608,12 +634,15 @@ async def test_provider_unavailable_falls_back_to_next_model(monkeypatch):
     fake = FakeAsyncOpenAI([_upstream_unavailable_error(), _resp("вторая модель ответила")])
     client = LlmClient(fake, cooldown)
 
-    out = await client.call("q", models=["m1", "m2"])
+    out = await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
 
     assert out == "вторая модель ответила"
     history = fake.chat.completions.kwargs_history
-    assert [item["model"] for item in history] == ["m1", "m2"]
-    assert [model for model, _ttl in cooldown.marked] == ["m1"]
+    assert [item["model"] for item in history] == [
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+    ]
+    assert [model for model, _ttl in cooldown.marked] == ["google/gemini-3.6-flash"]
 
 
 class FakeClock:
@@ -642,13 +671,18 @@ async def test_provider_unavailable_waits_for_soonest_model_within_budget(monkey
     fake = FakeAsyncOpenAI([_upstream_unavailable_error() for _ in range(3)] + [_resp("ok")])
     client = LlmClient(fake, ModelCooldown(time_func=clock), clock=clock)
 
-    assert await client.call("q", models=["m1", "m2"], retries=2) == "ok"
+    assert (
+        await client.call(
+            "q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"], retries=2
+        )
+        == "ok"
+    )
 
     assert [item["model"] for item in fake.chat.completions.kwargs_history] == [
-        "m1",
-        "m2",
-        "m1",
-        "m2",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
     ]
     # m2 свободна — обычная пауза; обе остывают — ждём до освобождения m1 (t=60),
     # затем до освобождения m2 (t=62).
@@ -663,11 +697,13 @@ async def test_provider_unavailable_longer_than_budget_fails_with_models(monkeyp
     client = LlmClient(fake, ModelCooldown(time_func=clock), clock=clock, upstream_budget_s=200.0)
 
     with pytest.raises(RuntimeError) as exc_info:
-        await client.call("q", models=["m1", "m2"], retries=2)
+        await client.call(
+            "q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"], retries=2
+        )
 
     message = str(exc_info.value)
     assert "HTTP 503 апстрима" in message
-    assert "m1" in message and "m2" in message
+    assert "google/gemini-3.6-flash" in message and "google/gemini-3.5-flash" in message
     assert classify_error(exc_info.value) is ErrorCode.RATE_LIMIT
     # пауза не вылезает за бюджет
     assert clock.now <= 200.0
@@ -688,6 +724,16 @@ async def test_provider_unavailable_backs_off_between_retries(monkeypatch):
     )
     client = LlmClient(fake, SpyModelCooldown())
 
-    assert await client.call("q", models=["m1", "m2", "m3"]) == "ok"
+    assert (
+        await client.call(
+            "q",
+            models=[
+                "google/gemini-3.6-flash",
+                "google/gemini-3.5-flash",
+                "google/gemini-3.5-flash-lite",
+            ],
+        )
+        == "ok"
+    )
     # пауза нарастает с номером попытки, как и для сетевых ошибок
     assert slept == [_NETWORK_BACKOFF_S_EXPECTED, _NETWORK_BACKOFF_S_EXPECTED * 2]

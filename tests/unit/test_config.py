@@ -89,10 +89,18 @@ def test_deepgram_base_url_rejects_unsafe_endpoints(monkeypatch, url):
 
 
 def test_llm_models_split_into_lists(monkeypatch):
-    for k, v in _env(LLM_MODELS_RENDER="a, b ,c").items():
+    for k, v in _env(
+        LLM_MODELS_RENDER=(
+            "google/gemini-3.8-flash, google/gemini-3.6-flash ,google/gemini-3.5-flash"
+        )
+    ).items():
         monkeypatch.setenv(k, v)
     cfg = AppConfig()
-    assert cfg.llm.render_models == ["a", "b", "c"]
+    assert cfg.llm.render_models == [
+        "google/gemini-3.8-flash",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+    ]
 
 
 def test_worker_default_concurrency(monkeypatch):
@@ -273,20 +281,34 @@ def test_effort_defaults_medium_for_content_stages(monkeypatch):
 
 
 def test_frames_models_split_into_list(monkeypatch):
-    for k, v in _env(LLM_MODELS_VIDEO_SLIDES="a, b ,c").items():
+    for k, v in _env(
+        LLM_MODELS_VIDEO_SLIDES=(
+            "google/gemini-3.5-flash-lite, google/gemini-3.6-flash ,google/gemini-3.5-flash"
+        )
+    ).items():
         monkeypatch.setenv(k, v)
     cfg = AppConfig()
-    assert cfg.frames.models == ["a", "b", "c"]
+    assert cfg.frames.models == [
+        "google/gemini-3.5-flash-lite",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+    ]
 
 
 def test_frames_classify_models_split_into_list(monkeypatch):
     for k, v in _env(
-        LLM_MODELS_FRAMES_CLASSIFY="classify-a, classify-b ,classify-c",
+        LLM_MODELS_FRAMES_CLASSIFY=(
+            "google/gemini-3.8-flash, google/gemini-3.6-flash ,google/gemini-3.5-flash"
+        ),
         LLM_EFFORT_FRAMES_CLASSIFY="high",
     ).items():
         monkeypatch.setenv(k, v)
     cfg = AppConfig()
-    assert cfg.frames.classify_models == ["classify-a", "classify-b", "classify-c"]
+    assert cfg.frames.classify_models == [
+        "google/gemini-3.8-flash",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+    ]
     assert cfg.frames.classify_effort == "high"
 
 

@@ -110,6 +110,10 @@ async def lifespan(app: FastAPI):
         effort_render=cfg.llm.effort_render,
         effort_slide_match=cfg.llm.effort_slide_match,
         slide_match_models=cfg.llm.slide_match_models,
+        slide_match_legacy_pass1_models=cfg.llm.slide_match_legacy_pass1_models,
+        slide_match_legacy_pass2_models=cfg.llm.slide_match_legacy_pass2_models,
+        slide_catalog_models=cfg.llm.slide_catalog_models,
+        slide_verify_models=cfg.llm.slide_verify_models,
         document_alignment_mode=cfg.document_slides.alignment_mode,
         document_alignment_tuning=AlignmentTuning(
             candidate_limit=cfg.document_slides.candidate_limit,

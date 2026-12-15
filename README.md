@@ -372,12 +372,16 @@ python scripts/submit_task.py --base http://my-host:8000/api/v1 status <task_id>
 | `OPENROUTER_BASE_URL`  | Base URL OpenRouter (по умолчанию `https://openrouter.ai/api/v1`). |
 | `VIDEO_TARGET_RESOLUTION` | Целевое разрешение URL-видео: `144..4320` либо `best`; по умолчанию `720`. |
 | `YOUTUBE_PROXY`        | Прокси только для YouTube-загрузок (HTTP/HTTPS/SOCKS5, в т. ч. `socks5h://` для удалённого DNS-резолва через прокси; можно с `user:pass@`). Пусто (по умолчанию) — YouTube качается напрямую с cookies из `youtube_cookies`. |
-| `LLM_MODELS_*`         | Приоритетные списки моделей по этапам структуризации (fallback при 429). |
+| `LLM_MODELS_*`         | Приоритетные списки разрешённых моделей `google/gemini-*` по этапам структуризации (без Hydrogen/Pro; `LLM_MODELS_RENDER` по умолчанию держит контрольный Flash-профиль). |
 | `LLM_CONCURRENCY_*`    | Параллельность вызовов LLM по этапам.                     |
-| `LLM_EFFORT_*`         | Reasoning effort по этапам структуризации (по умолчанию `low`). |
+| `LLM_EFFORT_*`         | Reasoning effort по этапам структуризации (по умолчанию `medium`; для матчера слайдов `low`). |
 | `FRAMES_ENABLED`       | Вкл./выкл. стадии отбора кадров из видео (`video_slides`). По умолчанию `true`. |
 | `DOCUMENT_SLIDE_ALIGNMENT_MODE` | Привязка PDF/PPTX: `legacy`, `shadow` или `v2`; по умолчанию `legacy`. |
-| `LLM_MODELS_SLIDE_MATCH` | Свой приоритетный список моделей для матчера слайдов. Пусто (по умолчанию) → берутся модели `LLM_MODELS_SUBSPLIT`. |
+| `LLM_MODELS_SLIDE_MATCH` | Общий совместимый список моделей для стадий привязки слайдов. Пусто → дефолтный Flash-профиль (не зависит от `LLM_MODELS_SUBSPLIT`). |
+| `LLM_MODELS_SLIDE_MATCH_LEGACY_PASS1` | Модели для 1-го прохода привязки legacy (темы → слайды). Пусто → `LLM_MODELS_SLIDE_MATCH`. |
+| `LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2` | Модели для 2-го прохода привязки legacy (разделы → слайды). Пусто → `LLM_MODELS_SLIDE_MATCH`. |
+| `LLM_MODELS_SLIDE_CATALOG` | Модели для каталогизации слайдов v2. Пусто → `LLM_MODELS_SLIDE_MATCH`. |
+| `LLM_MODELS_SLIDE_VERIFY` | Модели для проверки / grounding слайдов v2. Пусто → `LLM_MODELS_SLIDE_MATCH`. |
 | `LLM_MODELS_VIDEO_SLIDES` | Приоритетный список VLM-моделей для QC кадров (fallback при 429). |
 | `LLM_EFFORT_VIDEO_SLIDES` | Reasoning effort для QC кадров (по умолчанию `low`). |
 | `LLM_MODELS_FRAMES_CLASSIFY` | Приоритетный список VLM-моделей для классификации режимов видео. |
@@ -459,25 +463,19 @@ OpenRouter вызывается в режиме BYOK с провайдером `
 Лимиты Google AI Studio зависят от проекта и usage tier; актуальные RPM/RPD
 нужно проверять в AI Studio для проекта, чей BYOK-ключ подключён к OpenRouter.
 
-- Модели для каждого этапа задаются приоритетным списком (`LLM_MODELS_*`).
-- Для `video_slides` есть два списка: `LLM_MODELS_FRAMES_CLASSIFY` для дешёвых по
-  количеству, но критичных решений классификатора и `LLM_MODELS_VIDEO_SLIDES` для QC.
-- Несколько Google AI Studio ключей сейчас не ротируются в core; для увеличения RPD
-  нужно выпускать отдельный OpenRouter key/конфигурацию на окружение.
-- У матчера слайдов свой список моделей (`LLM_MODELS_SLIDE_MATCH`) и свой effort
-  (`LLM_EFFORT_SLIDE_MATCH`). Пустой список означает наследование от
-  `LLM_MODELS_SUBSPLIT`.
-
-Зачем матчеру отдельный список: на каталогизации слайды уходят в LLM батчами по 6
-изображений, и на страницах, дословно цитирующих официальные документы, Gemini
-обрывает генерацию по фильтру цитирования Google (`RECITATION`) — каталог всего
-батча деградирует в запасной нативный текст PDF, а слайды теряют верификацию.
-Модель с открытыми весами этим фильтром не ограничена и доступна через того же
-BYOK-провайдера `google-ai-studio`: в наших прогонах `google/gemma-4-31b-it:free`
-проходила батч, который рвал Gemini, с качеством на уровне
-`gemini-3.5-flash-lite`. Наблюдение сделано на небольшом числе прогонов и гарантией
-не является, но как последнее звено ротации такая модель полезна — при обрыве батч
-добирает она, а не запасной текст.
+- Модели для каждого этапа задаются независимо (`LLM_MODELS_SPLIT`, `LLM_MODELS_SUBSPLIT`,
+  `LLM_MODELS_RENDER`, `LLM_MODELS_SLIDE_MATCH_LEGACY_PASS1`,
+  `LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2`, `LLM_MODELS_SLIDE_CATALOG`,
+  `LLM_MODELS_SLIDE_VERIFY`, `LLM_MODELS_FRAMES_CLASSIFY`, `LLM_MODELS_VIDEO_SLIDES`).
+  Смена маршрута одной стадии не переключает прочие.
+- Разрешены только модели `google/gemini-*` без Hydrogen/Pro и без OpenRouter-суффиксов
+  (`:free` и т. п.). Прежние списки с Hydrogen или сторонними моделями санитизируются на
+  старте с предупреждением; при отсутствии безопасных кандидатов запуск останавливается до
+  отправки HTTP-запроса.
+- Перед живым запуском обязательно проверьте BYOK и отключение shared capacity в OpenRouter
+  по процедуре в [docs/byok-preflight.md](docs/byok-preflight.md) командой
+  `uv run python scripts/check_byok.py` (неподтверждённый маршрут, включая `--dry-run`, не
+  считается разрешением на живой прогон).
 
 ## Тесты
 

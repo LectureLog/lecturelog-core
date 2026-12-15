@@ -21,6 +21,7 @@ from typing import Any
 
 import openai
 
+from lecturelog.config.model_policy import sanitize_stage_models
 from lecturelog.infrastructure.llm.model_cooldown import ModelCooldown
 from lecturelog.infrastructure.llm.rate_limit import parse_cooldown_ttl
 from lecturelog.infrastructure.llm.telemetry import (
@@ -89,6 +90,13 @@ def _is_google_byok_auth_error(error: openai.AuthenticationError) -> bool:
     конфигурации, а не отказ конкретного кандидата.
     """
     body: Any = getattr(error, "body", None)
+    if body is None:
+        response = getattr(error, "response", None)
+        if response is not None:
+            try:
+                body = response.json()
+            except Exception:
+                body = None
     try:
         if isinstance(body, str):
             body = json.loads(body)
@@ -207,6 +215,9 @@ class LlmClient:
         max_tokens: int | None,
         retries: int,
     ) -> str:
+        # Защитная проверка на границе клиента: ни одна Hydrogen/неразрешённая
+        # модель не должна уйти в HTTP-запрос, даже если список собрали в обход Settings.
+        safe_models = sanitize_stage_models(models, stage="LlmClient.call")
         messages = _build_messages(prompt, images)
         extra_body: dict[str, Any] = {"provider": dict(_BYOK_PROVIDER)}
         if effort is not None:
@@ -228,7 +239,7 @@ class LlmClient:
                 break
             upstream_retry = False
             attempt += 1
-            model = await self._cooldown.acquire(models)
+            model = await self._cooldown.acquire(safe_models)
             if model not in tried:
                 tried.append(model)
             kwargs: dict[str, Any] = {
@@ -318,7 +329,7 @@ class LlmClient:
                 # что освободится раньше, а не бьём в горячую; иначе — короткий
                 # нарастающий бэк-офф перед следующей моделью. Пауза не выходит
                 # за бюджет.
-                wait = await self._cooldown.seconds_until_free(models)
+                wait = await self._cooldown.seconds_until_free(safe_models)
                 if wait <= 0:
                     wait = _NETWORK_BACKOFF_S * attempt
                 wait = max(0.0, min(wait, upstream_deadline - self._clock()))

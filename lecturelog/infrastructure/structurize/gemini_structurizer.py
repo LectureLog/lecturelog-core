@@ -187,6 +187,10 @@ class GeminiStructurizer(Structurizer):
         effort_render: str,
         effort_slide_match: str = "low",
         slide_match_models: list[str] | None = None,
+        slide_match_legacy_pass1_models: list[str] | None = None,
+        slide_match_legacy_pass2_models: list[str] | None = None,
+        slide_catalog_models: list[str] | None = None,
+        slide_verify_models: list[str] | None = None,
         document_alignment_mode: str = "legacy",
         document_alignment_tuning: AlignmentTuning = AlignmentTuning(),
     ) -> None:
@@ -202,9 +206,20 @@ class GeminiStructurizer(Structurizer):
         self._effort_render = effort_render
         self._effort_slide_match = effort_slide_match
         self._document_alignment_mode = document_alignment_mode
+        shared_slide_models = slide_match_models or subsplit_models
+        self._slide_match_legacy_pass1_models = (
+            slide_match_legacy_pass1_models or shared_slide_models
+        )
+        self._slide_match_legacy_pass2_models = (
+            slide_match_legacy_pass2_models or shared_slide_models
+        )
+        resolved_catalog_models = slide_catalog_models or shared_slide_models
+        resolved_verify_models = slide_verify_models or shared_slide_models
         self._document_alignment = DocumentAlignmentService(
             llm=gemini_client,
-            models=slide_match_models or subsplit_models,
+            models=resolved_catalog_models,
+            catalog_models=resolved_catalog_models,
+            verify_models=resolved_verify_models,
             effort=effort_slide_match,
             prompts_dir=self._prompts_dir,
             tuning=document_alignment_tuning,
@@ -283,7 +298,7 @@ class GeminiStructurizer(Structurizer):
                 ) as op:
                     raw = await self._gemini.call(
                         prompt=prompt,
-                        models=self._subsplit_models,
+                        models=self._slide_match_legacy_pass2_models,
                         images=topic_slide_bytes,
                         on_usage=on_usage,
                         effort=self._effort_subsplit,
@@ -490,7 +505,7 @@ class GeminiStructurizer(Structurizer):
             with llm_operation(stage="slide_match_topics", work_unit="lecture") as op:
                 rough_raw = await self._gemini.call(
                     prompt=rough_prompt,
-                    models=self._subsplit_models,
+                    models=self._slide_match_legacy_pass1_models,
                     images=slide_bytes,
                     on_usage=on_usage,
                     effort=self._effort_subsplit,

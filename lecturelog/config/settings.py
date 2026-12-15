@@ -8,8 +8,16 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from lecturelog.config.model_policy import (
+    DEFAULT_FLASH_MODELS,
+    DEFAULT_VIDEO_QC_MODELS,
+    sanitize_stage_models,
+)
+
 _BASE = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 _YOUTUBE_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks4a", "socks5", "socks5h"})
+_DEFAULT_FLASH_CSV = ",".join(DEFAULT_FLASH_MODELS)
+_DEFAULT_VIDEO_QC_CSV = ",".join(DEFAULT_VIDEO_QC_MODELS)
 
 
 def _split_csv(raw: str) -> list[str]:
@@ -63,25 +71,18 @@ class TranscribeConfig(BaseSettings):
 
 
 class LlmConfig(BaseSettings):
-    # Транспорт LLM переведён на OpenRouter (BYOK): один ключ и base_url
-    # вместо пула ключей Gemini. Модели указываются с префиксом провайдера
-    # (например, "google/gemini-3.6-flash").
+    # Транспорт LLM работает только через OpenRouter Google AI Studio BYOK:
+    # один ключ и base_url. Модели указываются с префиксом `google/gemini-*`
+    # без Hydrogen/Pro и без суффиксов маршрутизации OpenRouter.
     model_config = _BASE
     openrouter_key: str = Field(alias="OPENROUTER_API_KEY")
     base_url: str = Field("https://openrouter.ai/api/v1", alias="OPENROUTER_BASE_URL")
 
-    models_split: str = Field(
-        "google/gemini-3.6-flash,google/gemini-3.5-flash,google/gemini-3.5-flash-lite",
-        alias="LLM_MODELS_SPLIT",
-    )
-    models_subsplit: str = Field(
-        "google/gemini-3.6-flash,google/gemini-3.5-flash,google/gemini-3.5-flash-lite",
-        alias="LLM_MODELS_SUBSPLIT",
-    )
-    models_render: str = Field(
-        "google/gemini-3.5-flash-lite,google/gemini-3.5-flash,google/gemini-3.6-flash",
-        alias="LLM_MODELS_RENDER",
-    )
+    models_split: str = Field(_DEFAULT_FLASH_CSV, alias="LLM_MODELS_SPLIT")
+    models_subsplit: str = Field(_DEFAULT_FLASH_CSV, alias="LLM_MODELS_SUBSPLIT")
+    # Контрольный профиль оформления остаётся на Flash (эксперименты Lite здесь
+    # не включаются по умолчанию и задаются оператором явно при необходимости).
+    models_render: str = Field(_DEFAULT_FLASH_CSV, alias="LLM_MODELS_RENDER")
     # Потолок ответа (включая reasoning-токены). Обрезанный JSON рвал каталог
     # слайдов молча, поэтому по умолчанию берём предел самих моделей Gemini.
     max_tokens: int = Field(65536, alias="LLM_MAX_TOKENS")
@@ -97,11 +98,71 @@ class LlmConfig(BaseSettings):
     # reasoning модель хуже держит схему (пропускает обязательные поля), поэтому
     # у матчера свой effort, независимый от контентных стадий.
     effort_slide_match: str = Field("low", alias="LLM_EFFORT_SLIDE_MATCH")
-    # Своя ротация моделей у матчера: Gemini обрывает каталог слайдов по
-    # RECITATION на страницах с цитатами из официальных документов, а открытые
-    # веса (gemma) тем же фильтром не ограничены. Пусто — берём модели SUBSPLIT,
-    # то есть прежнее поведение.
+    # Общий fallback-список для стадий привязки слайдов (обратная совместимость
+    # со старыми установками). Пусто — берётся разрешённый Flash-профиль, а не
+    # LLM_MODELS_SUBSPLIT, чтобы смена subsplit не переключала привязку неявно.
     models_slide_match: str = Field("", alias="LLM_MODELS_SLIDE_MATCH")
+    # Независимые списки для обоих проходов привязки legacy и стадий v2.
+    # Пустое значение наследует совместимый разрешённый профиль из
+    # LLM_MODELS_SLIDE_MATCH (или дефолтный Flash-профиль, если он тоже пуст).
+    models_slide_match_legacy_pass1: str = Field("", alias="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS1")
+    models_slide_match_legacy_pass2: str = Field("", alias="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2")
+    models_slide_catalog: str = Field("", alias="LLM_MODELS_SLIDE_CATALOG")
+    models_slide_verify: str = Field("", alias="LLM_MODELS_SLIDE_VERIFY")
+
+    @model_validator(mode="after")
+    def validate_and_sanitize_models(self) -> LlmConfig:
+        if not self.openrouter_key.strip():
+            raise ValueError("OPENROUTER_API_KEY обязателен и не может быть пустым")
+        split = sanitize_stage_models(
+            _split_csv(self.models_split),
+            stage="LLM_MODELS_SPLIT",
+            fallback_on_empty=DEFAULT_FLASH_MODELS,
+        )
+        subsplit = sanitize_stage_models(
+            _split_csv(self.models_subsplit),
+            stage="LLM_MODELS_SUBSPLIT",
+            fallback_on_empty=DEFAULT_FLASH_MODELS,
+        )
+        render = sanitize_stage_models(
+            _split_csv(self.models_render),
+            stage="LLM_MODELS_RENDER",
+            fallback_on_empty=DEFAULT_FLASH_MODELS,
+        )
+        slide_match = sanitize_stage_models(
+            _split_csv(self.models_slide_match),
+            stage="LLM_MODELS_SLIDE_MATCH",
+            fallback_on_empty=DEFAULT_FLASH_MODELS,
+        )
+        legacy_pass1 = sanitize_stage_models(
+            _split_csv(self.models_slide_match_legacy_pass1),
+            stage="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS1",
+            fallback_on_empty=slide_match,
+        )
+        legacy_pass2 = sanitize_stage_models(
+            _split_csv(self.models_slide_match_legacy_pass2),
+            stage="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2",
+            fallback_on_empty=slide_match,
+        )
+        catalog = sanitize_stage_models(
+            _split_csv(self.models_slide_catalog),
+            stage="LLM_MODELS_SLIDE_CATALOG",
+            fallback_on_empty=slide_match,
+        )
+        verify = sanitize_stage_models(
+            _split_csv(self.models_slide_verify),
+            stage="LLM_MODELS_SLIDE_VERIFY",
+            fallback_on_empty=slide_match,
+        )
+        self.models_split = ",".join(split)
+        self.models_subsplit = ",".join(subsplit)
+        self.models_render = ",".join(render)
+        self.models_slide_match = ",".join(slide_match)
+        self.models_slide_match_legacy_pass1 = ",".join(legacy_pass1)
+        self.models_slide_match_legacy_pass2 = ",".join(legacy_pass2)
+        self.models_slide_catalog = ",".join(catalog)
+        self.models_slide_verify = ",".join(verify)
+        return self
 
     @property
     def split_models(self) -> list[str]:
@@ -117,7 +178,23 @@ class LlmConfig(BaseSettings):
 
     @property
     def slide_match_models(self) -> list[str]:
-        return _split_csv(self.models_slide_match) or self.subsplit_models
+        return _split_csv(self.models_slide_match)
+
+    @property
+    def slide_match_legacy_pass1_models(self) -> list[str]:
+        return _split_csv(self.models_slide_match_legacy_pass1)
+
+    @property
+    def slide_match_legacy_pass2_models(self) -> list[str]:
+        return _split_csv(self.models_slide_match_legacy_pass2)
+
+    @property
+    def slide_catalog_models(self) -> list[str]:
+        return _split_csv(self.models_slide_catalog)
+
+    @property
+    def slide_verify_models(self) -> list[str]:
+        return _split_csv(self.models_slide_verify)
 
 
 class FramesConfig(BaseSettings):
@@ -125,20 +202,30 @@ class FramesConfig(BaseSettings):
     # Модели VLM — обычный fallback-список через ModelCooldown; flash-lite первым.
     model_config = _BASE
     enabled: bool = Field(True, alias="FRAMES_ENABLED")
-    models_raw: str = Field(
-        "google/gemini-3.5-flash-lite,google/gemini-3.6-flash,google/gemini-3.5-flash",
-        alias="LLM_MODELS_VIDEO_SLIDES",
-    )
+    models_raw: str = Field(_DEFAULT_VIDEO_QC_CSV, alias="LLM_MODELS_VIDEO_SLIDES")
     effort: str = Field("medium", alias="LLM_EFFORT_VIDEO_SLIDES")
     # Классификация режимов — 1-2 вызова на лекцию, но её решения (тип, bbox,
     # board_kind) самые нагруженные: тяжёлая модель + high почти бесплатны.
     # На medium модель недетерминированно путала слайды с доской (реальный
     # кейс: ч/б board-рендер слайдовых сегментов). QC — на дешёвом списке выше.
-    classify_models_raw: str = Field(
-        "google/gemini-3.6-flash,google/gemini-3.5-flash,google/gemini-3.5-flash-lite",
-        alias="LLM_MODELS_FRAMES_CLASSIFY",
-    )
+    classify_models_raw: str = Field(_DEFAULT_FLASH_CSV, alias="LLM_MODELS_FRAMES_CLASSIFY")
     classify_effort: str = Field("high", alias="LLM_EFFORT_FRAMES_CLASSIFY")
+
+    @model_validator(mode="after")
+    def validate_and_sanitize_models(self) -> FramesConfig:
+        qc = sanitize_stage_models(
+            _split_csv(self.models_raw),
+            stage="LLM_MODELS_VIDEO_SLIDES",
+            fallback_on_empty=DEFAULT_VIDEO_QC_MODELS,
+        )
+        classify = sanitize_stage_models(
+            _split_csv(self.classify_models_raw),
+            stage="LLM_MODELS_FRAMES_CLASSIFY",
+            fallback_on_empty=DEFAULT_FLASH_MODELS,
+        )
+        self.models_raw = ",".join(qc)
+        self.classify_models_raw = ",".join(classify)
+        return self
 
     @property
     def models(self) -> list[str]:
