@@ -436,6 +436,64 @@ class PostgresTaskRepository(TaskRepository):
             await session.commit()
             return row_to_task(row) if row is not None else None
 
+    async def retry_failed_task(
+        self,
+        task_id: str,
+        *,
+        now: datetime | None = None,
+        default_deadline: timedelta | None = None,
+    ) -> Task | None:
+        current = _as_utc(now) or _utcnow()
+        fresh_deadline_at = current + default_deadline if default_deadline is not None else None
+        lease_free = _lease_free_clause(current)
+        retryable_predicate = and_(
+            TaskRow.task_id == task_id,
+            TaskRow.deleted_at.is_(None),
+            TaskRow.status == TaskStatus.FAILED.value,
+            _MANIFEST_PRESENT,
+            lease_free,
+        )
+        async with self._session_factory() as session:
+            existing = (
+                await session.execute(select(TaskRow).where(retryable_predicate).with_for_update())
+            ).scalar_one_or_none()
+            if existing is None:
+                await session.rollback()
+                return None
+
+            cleaned_checkpoints = existing.checkpoints
+            if isinstance(existing.checkpoints, dict) and existing.checkpoints.get(
+                "indeterminate_units"
+            ):
+                cleaned_checkpoints = {**existing.checkpoints, "indeterminate_units": {}}
+
+            stmt = (
+                sa_update(TaskRow)
+                .where(retryable_predicate)
+                .values(
+                    status=TaskStatus.PENDING.value,
+                    error=None,
+                    error_code=None,
+                    result_path=None,
+                    checkpoints=cleaned_checkpoints,
+                    owner_id=None,
+                    lease_token=func.coalesce(TaskRow.lease_token, 0) + 1,
+                    lease_expires_at=None,
+                    deadline_at=fresh_deadline_at,
+                    defer_reason=None,
+                    deferred_quota_scope=None,
+                    next_retry_at=None,
+                    defer_count=0,
+                    first_deferred_at=None,
+                    wait_deadline_at=None,
+                    updated_at=current,
+                )
+                .returning(TaskRow)
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            await session.commit()
+            return row_to_task(row) if row is not None else None
+
     async def release_lease(
         self,
         task_id: str,

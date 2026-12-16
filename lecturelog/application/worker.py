@@ -458,6 +458,11 @@ class PipelineWorker:
         self._busy_consumers: int = 0
         self._tracked_counts: dict[str, int] = {}
         self._cancelled_ids: set[str] = set()
+        self._recovery_wakeup_event = asyncio.Event()
+
+    def trigger_recovery(self) -> None:
+        """Разбудить цикл подбора задач без дублирующего enqueue."""
+        self._recovery_wakeup_event.set()
 
     @property
     def owner_id(self) -> str:
@@ -510,13 +515,15 @@ class PipelineWorker:
             else 5.0
         )
         while True:
+            self._recovery_wakeup_event.clear()
             try:
                 await self.recover_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("Воркер %s: ошибка цикла подбора задач", self._owner_id)
-            await asyncio.sleep(interval)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._recovery_wakeup_event.wait(), timeout=interval)
 
     async def recover_once(self) -> int:
         """Подобрать свободные/просроченные восстановимые задачи по числу свободных слотов."""

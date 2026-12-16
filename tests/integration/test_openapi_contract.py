@@ -31,6 +31,7 @@ def test_openapi_declares_all_status_codes():
     paths = _paths()
     expected = {
         ("/api/v1/tasks", "post"): {"200", "400", "503"},
+        ("/api/v1/tasks/{task_id}/retry", "post"): {"200", "404", "409", "410"},
         ("/api/v1/uploads", "post"): {"200", "400", "409"},
         ("/api/v1/tasks/{task_id}", "get"): {"200", "404"},
         ("/api/v1/tasks/{task_id}/transcript", "get"): {"200", "202", "400", "404", "409"},
@@ -49,6 +50,15 @@ def test_openapi_routes_have_summary_and_tags():
         for method, op in methods.items():
             assert op.get("summary"), (path, method)
             assert op.get("tags"), (path, method)
+
+
+def test_openapi_retry_task_contract():
+    schema = _schema()
+    op = schema["paths"]["/api/v1/tasks/{task_id}/retry"]["post"]
+    assert op["operationId"] == "retryTask"
+    assert "requestBody" not in op
+    media = op["responses"]["200"]["content"]["application/json"]["schema"]
+    assert _resolve_ref(schema, media)["required"] == ["task_id"]
 
 
 def _resolve_ref(schema, node):

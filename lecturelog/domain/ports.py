@@ -201,6 +201,16 @@ class TaskRepository(ABC):
         """Атомарно перевести задачу в WAITING_QUOTA с сохранением прогресса и срока ожидания."""
 
     @abstractmethod
+    async def retry_failed_task(
+        self,
+        task_id: str,
+        *,
+        now: datetime | None = None,
+        default_deadline: timedelta | None = None,
+    ) -> Task | None:
+        """Атомарно перевести FAILED-задачу без аренды и с input_manifest обратно в PENDING."""
+
+    @abstractmethod
     async def release_lease(
         self,
         task_id: str,

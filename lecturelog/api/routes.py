@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Annotated
 from uuid import uuid4
@@ -32,18 +34,24 @@ from lecturelog.api.schemas import (
     UploadUrlRequest,
     UploadUrlResponse,
 )
-from lecturelog.application.durable_inputs import TaskInputStore, sha256_file
+from lecturelog.application.durable_inputs import TaskInputStore, parse_manifest, sha256_file
 from lecturelog.application.use_cases.create_task import CreateTaskUseCase
 from lecturelog.application.use_cases.delete_task import DeleteTaskUseCase
 from lecturelog.application.use_cases.get_result import GetResultUseCase
 from lecturelog.application.use_cases.get_status import GetStatusUseCase
 from lecturelog.application.use_cases.get_transcript import GetTranscriptUseCase
-from lecturelog.application.worker import PipelineJob
+from lecturelog.application.worker import (
+    TERMINAL_MARKER,
+    PipelineJob,
+    _has_active_lease,
+    safe_task_dir,
+)
 from lecturelog.domain.checkpoints import is_valid_checkpoint_key, parse_task_checkpoints
-from lecturelog.domain.durable_inputs import task_artifacts_prefix
+from lecturelog.domain.durable_inputs import task_artifacts_prefix, task_inputs_prefix
 from lecturelog.domain.enums import TaskStatus
 from lecturelog.domain.exceptions import (
     DurableInputPersistError,
+    InputIntegrityError,
     InvalidSource,
     ResultNotReady,
     TranscribeFailed,
@@ -256,6 +264,121 @@ async def create_upload_url(
             content={"detail": "presigned upload недоступен: S3_PUBLIC_ENDPOINT не задан"},
         )
     return UploadUrlResponse(key=key, url=url, expires_in=expires_in)
+
+
+async def _has_usable_durable_inputs(task, storage) -> bool:
+    """Проверить валидность input_manifest и наличие требуемых входных объектов в хранилище."""
+    try:
+        manifest = parse_manifest(task.input_manifest)
+    except InputIntegrityError:
+        return False
+    if manifest is None:
+        return False
+
+    required_keys: list[str] = []
+    if manifest.media_artifact is not None:
+        required_keys.append(manifest.media_artifact.key)
+    elif manifest.source_kind == "video_url" and manifest.video_source is not None:
+        required_keys.append(manifest.video_source.descriptor_artifact.key)
+    else:
+        return False
+
+    if manifest.deck_artifact is not None and not manifest.no_slides:
+        required_keys.append(manifest.deck_artifact.key)
+
+    inputs_prefix = task_inputs_prefix(task.task_id)
+    for key in required_keys:
+        if not key or ".." in PurePosixPath(key).parts or not key.startswith(inputs_prefix):
+            return False
+
+    existing_keys = set(await storage.list_keys(inputs_prefix))
+    return all(key in existing_keys for key in required_keys)
+
+
+@router.post(
+    "/tasks/{task_id}/retry",
+    operation_id="retryTask",
+    response_model=CreateTaskResponse,
+    summary="Повторить упавшую задачу с сохранением чекпоинтов",
+    description=(
+        "Атомарно переводит FAILED-задачу без активной аренды и с пригодным "
+        "input_manifest обратно в PENDING, сохраняя usage, checkpoints и прогресс."
+    ),
+    tags=["tasks"],
+    responses={
+        404: {"model": ErrorResponse, "description": "Задача не найдена или удалена"},
+        409: {
+            "model": ErrorResponse,
+            "description": "Задача уже активна, завершена или конфликт состояния",
+        },
+        410: {
+            "model": ErrorResponse,
+            "description": "Нет пригодных долговечных входов для возобновления",
+        },
+    },
+)
+async def retry_task(
+    task_id: str,
+    repository=Depends(get_repository),
+    storage=Depends(get_storage),
+    worker=Depends(get_worker),
+    work_dir: Path = Depends(get_work_dir),
+):
+    task = await repository.get(task_id)
+    if task is None:
+        return JSONResponse(status_code=404, content={"detail": "Task not found"})
+
+    if task.status in (
+        TaskStatus.PENDING,
+        TaskStatus.PROCESSING,
+        TaskStatus.WAITING_QUOTA,
+        TaskStatus.DONE,
+    ):
+        return JSONResponse(
+            status_code=409,
+            content={"detail": f"Task cannot be retried in status {task.status.value}"},
+        )
+
+    now = datetime.now(UTC)
+    if _has_active_lease(task, now):
+        return JSONResponse(status_code=409, content={"detail": "Task has an active lease"})
+
+    if task.status != TaskStatus.FAILED:
+        if task.input_manifest is None:
+            return JSONResponse(
+                status_code=410,
+                content={"detail": "Durable task inputs are unavailable"},
+            )
+        return JSONResponse(
+            status_code=409,
+            content={"detail": f"Task cannot be retried in status {task.status.value}"},
+        )
+
+    if not await _has_usable_durable_inputs(task, storage):
+        return JSONResponse(
+            status_code=410,
+            content={"detail": "Durable task inputs are unavailable"},
+        )
+
+    retried = await repository.retry_failed_task(task_id, now=now)
+    if retried is None:
+        latest = await repository.get(task_id)
+        if latest is None:
+            return JSONResponse(status_code=404, content={"detail": "Task not found"})
+        return JSONResponse(
+            status_code=409,
+            content={"detail": f"Task retry conflict (status={latest.status.value})"},
+        )
+
+    task_dir = work_dir / task_id
+    if safe_task_dir(task_dir, work_dir):
+        with contextlib.suppress(OSError):
+            (task_dir / TERMINAL_MARKER).unlink(missing_ok=True)
+
+    if hasattr(worker, "trigger_recovery"):
+        worker.trigger_recovery()
+
+    return CreateTaskResponse(task_id=retried.task_id)
 
 
 @router.get(

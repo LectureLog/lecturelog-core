@@ -171,6 +171,71 @@ async def _await_uninterruptible(awaitable: Awaitable[Any]) -> Any:
             raise asyncio.CancelledError
 
 
+_TRANSIENT_DEFERRABLE_OUTCOMES = frozenset(
+    {"timeout", "network_error", "upstream_unavailable", "gateway_timeout"}
+)
+
+
+def _is_transient_deferrable_llm_error(exc: BaseException) -> bool:
+    if not isinstance(exc, LlmCallError):
+        return False
+    if _is_non_deferrable_fatal_llm(exc) or exc.rpd_deferrable:
+        return False
+    if exc.outcome in _TRANSIENT_DEFERRABLE_OUTCOMES:
+        return True
+    if exc.outcome == "deadline_expired":
+        return exc.quota_kind == "upstream_5xx" or (exc.indeterminate and exc.quota_kind is None)
+    return False
+
+
+def _extract_deferrable_transient_llm_error(exc: BaseException) -> LlmCallError | None:
+    leaves = _flatten_leaves(exc)
+    non_cancelled = [leaf for leaf in leaves if not isinstance(leaf, asyncio.CancelledError)]
+    if not non_cancelled:
+        return None
+    if not all(_is_transient_deferrable_llm_error(leaf) for leaf in non_cancelled):
+        return None
+    deferrable: list[LlmCallError] = non_cancelled  # type: ignore[assignment]
+    with_ts = [err for err in deferrable if err.next_available_at is not None]
+    if with_ts:
+        return max(with_ts, key=lambda err: err.next_available_at or 0.0)
+    return deferrable[0]
+
+
+def _transient_defer_reason(err: LlmCallError) -> str:
+    if err.outcome == "deadline_expired":
+        if err.quota_kind == "upstream_5xx":
+            return "transient_upstream_unavailable"
+        return "transient_timeout"
+    return f"transient_{err.outcome}"
+
+
+def _resolve_transient_next_retry_at(
+    err: LlmCallError,
+    now: datetime,
+    *,
+    base_delay: timedelta,
+    defer_count: int,
+) -> datetime:
+    delay = base_delay * (2 ** max(0, defer_count))
+    candidate = now + delay
+    if err.next_available_at is not None:
+        hint = datetime.fromtimestamp(err.next_available_at, tz=UTC)
+        if hint > candidate:
+            return hint
+    if err.retry_after_s is not None and err.retry_after_s > 0:
+        hint = now + timedelta(seconds=err.retry_after_s)
+        if hint > candidate:
+            return hint
+    return candidate
+
+
+def _clear_indeterminate_units(checkpoints: dict | None) -> dict | None:
+    if isinstance(checkpoints, dict) and checkpoints.get("indeterminate_units"):
+        return {**checkpoints, "indeterminate_units": {}}
+    return checkpoints
+
+
 def _resolve_next_retry_at(err: LlmCallError, now: datetime) -> datetime:
     if err.next_available_at is not None:
         candidate = datetime.fromtimestamp(err.next_available_at, tz=UTC)
@@ -243,6 +308,8 @@ class PipelineService:
         clock: Callable[[], datetime] = _utcnow,
         quota_defer_enabled: bool = True,
         quota_wait_deadline: timedelta = timedelta(hours=48),
+        transient_defer_max_attempts: int = 2,
+        transient_defer_base_delay: timedelta = timedelta(seconds=60),
         quota_pacer: Any | None = None,
         db_retry_attempts: int = 4,
         db_retry_base_delay_s: float = 0.2,
@@ -265,6 +332,8 @@ class PipelineService:
         self._clock = clock
         self._quota_defer_enabled = quota_defer_enabled
         self._quota_wait_deadline = quota_wait_deadline
+        self._transient_defer_max_attempts = max(0, int(transient_defer_max_attempts))
+        self._transient_defer_base_delay = max(timedelta(0), transient_defer_base_delay)
         self._quota_pacer = quota_pacer
         self._db_retry_attempts = max(1, int(db_retry_attempts))
         self._db_retry_base_delay_s = max(0.0, float(db_retry_base_delay_s))
@@ -1515,6 +1584,90 @@ class PipelineService:
                         wait_deadline_at=deferred.wait_deadline_at,
                     ) from exc
                 root_exc = deferrable_err
+
+            transient_err = _extract_deferrable_transient_llm_error(exc)
+            if (
+                transient_err is not None
+                and self._quota_defer_enabled
+                and self._transient_defer_max_attempts > 0
+                and task.defer_count < self._transient_defer_max_attempts
+                and task.input_manifest is not None
+                and hasattr(self._repo, "defer_for_quota_fenced")
+            ):
+                now = _as_utc(self._clock())
+                next_retry_at = _resolve_transient_next_retry_at(
+                    transient_err,
+                    now,
+                    base_delay=self._transient_defer_base_delay,
+                    defer_count=task.defer_count,
+                )
+                wait_deadline_expired = task.wait_deadline_at is not None and (
+                    now >= _as_utc(task.wait_deadline_at)
+                    or next_retry_at >= _as_utc(task.wait_deadline_at)
+                )
+                task_deadline_expired = task.deadline_at is not None and now >= _as_utc(
+                    task.deadline_at
+                )
+                if not wait_deadline_expired and not task_deadline_expired:
+                    sync_usage_if_applicable()
+                    reason = _transient_defer_reason(transient_err)
+                    prev_checkpoints = task.checkpoints
+                    task.checkpoints = _clear_indeterminate_units(task.checkpoints)
+                    await self._release_task_rpd_reservation(task.task_id)
+                    if on_terminal_persisted is not None:
+                        callback_result = on_terminal_persisted()
+                        if inspect.isawaitable(callback_result):
+                            await callback_result
+                    deferred = await self._repo.defer_for_quota_fenced(
+                        task,
+                        owner_id=lease.owner_id if lease is not None else None,
+                        lease_token=lease.lease_token if lease is not None else None,
+                        reason=reason,
+                        quota_scope=transient_err.quota_scope,
+                        next_retry_at=next_retry_at,
+                        wait_deadline_duration=self._quota_wait_deadline,
+                        now=now,
+                    )
+                    if deferred is None:
+                        task.checkpoints = prev_checkpoints
+                        raise TaskOwnershipLost(
+                            task.task_id,
+                            lease.owner_id if lease is not None else "unknown",
+                            lease.lease_token if lease is not None else 0,
+                        ) from exc
+                    task.status = deferred.status
+                    task.progress_pct = deferred.progress_pct
+                    task.checkpoints = deferred.checkpoints
+                    task.error = None
+                    task.error_code = None
+                    task.result_path = None
+                    task.owner_id = None
+                    task.lease_expires_at = None
+                    task.defer_reason = deferred.defer_reason
+                    task.deferred_quota_scope = deferred.deferred_quota_scope
+                    task.next_retry_at = deferred.next_retry_at
+                    task.defer_count = deferred.defer_count
+                    task.first_deferred_at = deferred.first_deferred_at
+                    task.wait_deadline_at = deferred.wait_deadline_at
+                    task.deadline_at = deferred.deadline_at
+                    logger.info(
+                        "Пайплайн отложил task=%s после временного сбоя LLM "
+                        "(reason=%s, next_retry_at=%s, defer_count=%d/%d)",
+                        task.task_id,
+                        deferred.defer_reason,
+                        deferred.next_retry_at,
+                        deferred.defer_count,
+                        self._transient_defer_max_attempts,
+                    )
+                    raise TaskDeferredForQuota(
+                        task.task_id,
+                        reason=deferred.defer_reason or reason,
+                        quota_scope=deferred.deferred_quota_scope,
+                        next_retry_at=deferred.next_retry_at,
+                        defer_count=deferred.defer_count,
+                        wait_deadline_at=deferred.wait_deadline_at,
+                    ) from exc
+                root_exc = transient_err
 
             await self._release_task_rpd_reservation(task.task_id)
             logger.warning("Пайплайн упал для task=%s: %s", task.task_id, root_exc)
