@@ -94,18 +94,22 @@ def test_create_audio_returns_task_id(client):
 
 
 def test_create_with_s3_key_creates_s3_object_source(client):
+    client._storage.objects["uploads/abc/lecture.mp3"] = b"audio-bytes"
     r = client.post(
         "/api/v1/tasks",
         data={"s3_key": "uploads/abc/lecture.mp3", "media": "audio"},
     )
     assert r.status_code == 200
+    task_id = r.json()["task_id"]
     job = client._worker.jobs[-1]
     assert job.source.kind == "s3_object"
-    assert job.source.key == "uploads/abc/lecture.mp3"
+    assert job.source.key == f"tasks/{task_id}/inputs/media/lecture.mp3"
     assert job.source.media == "audio"
+    assert client._storage.objects[job.source.key] == b"audio-bytes"
 
 
 def test_create_with_s3_key_persists_source_key(client, repo):
+    client._storage.objects["uploads/abc/lecture.mp3"] = b"audio-bytes"
     r = client.post(
         "/api/v1/tasks",
         data={"s3_key": "uploads/abc/lecture.mp3", "media": "audio"},
@@ -122,6 +126,7 @@ def test_create_audio_has_no_source_key(client, repo):
 
 
 def test_create_with_s3_key_video(client):
+    client._storage.objects["uploads/abc/lec.mp4"] = b"video-bytes"
     r = client.post(
         "/api/v1/tasks",
         data={"s3_key": "uploads/abc/lec.mp4", "media": "video"},
@@ -480,6 +485,8 @@ def test_delete_existing_returns_204_and_cleans_all(client, repo):
     client._storage.objects["results/t/output/конспект.md"] = b"md"
     client._storage.objects["results/t/output/audio/0.mp3"] = b"m"
     client._storage.objects["results-tmp/t/abc.zip"] = b"tmp"
+    client._storage.objects["tasks/t/inputs/media/lec.mp3"] = b"durable-src"
+    client._storage.objects["tasks/t/inputs/deck/slides.pdf"] = b"deck"
     client._storage.objects["uploads/u/lec.mp3"] = b"src"
 
     r = client.delete("/api/v1/tasks/t")
@@ -510,3 +517,168 @@ def test_delete_audio_task_keeps_foreign_uploads(client, repo):
     assert client.delete("/api/v1/tasks/t").status_code == 204
     assert "results/t/output/конспект.md" not in client._storage.objects
     assert "uploads/other/keep.mp3" in client._storage.objects
+
+
+@pytest.mark.parametrize(
+    "status",
+    [TaskStatus.PROCESSING, TaskStatus.WAITING_QUOTA, TaskStatus.FAILED, TaskStatus.INTERRUPTED],
+)
+def test_dirty_result_path_is_masked_and_blocked_outside_done(client_public, repo, status):
+    tid = f"dirty-{status.value}"
+    repo.tasks[tid] = Task(
+        task_id=tid,
+        source_kind="audio",
+        status=status,
+        result_path=f"results/{tid}/attempts/1-stale/",
+    )
+    client_public._storage.objects[f"results/{tid}/attempts/1-stale/output/конспект.md"] = (
+        b"# stale"
+    )
+
+    st = client_public.get(f"/api/v1/tasks/{tid}")
+    assert st.status_code == 200
+    assert st.json()["result_path"] is None
+
+    assert client_public.get(f"/api/v1/tasks/{tid}/result").status_code == 404
+    assert client_public.get(f"/api/v1/tasks/{tid}/result-url").status_code == 404
+
+
+def test_failed_task_transcript_fallback_verified_gone_and_transcribe_conflict(client, repo):
+    import hashlib
+
+    srt_bytes = b"1\n00:00:00,000 --> 00:00:02,000\nhello world\n"
+    sha = hashlib.sha256(srt_bytes).hexdigest()
+
+    # 1) FAILED после STT с валидным чекпоинтом в MinIO -> 200.
+    tid_ok = "failed-with-cp"
+    cp_key = f"tasks/{tid_ok}/checkpoints/transcribe/transcript.srt"
+    client._storage.objects[cp_key] = srt_bytes
+    repo.tasks[tid_ok] = Task(
+        task_id=tid_ok,
+        source_kind="audio",
+        status=TaskStatus.FAILED,
+        stage=PipelineStage.STRUCTURIZE,
+        error="llm boom",
+        checkpoints={
+            "version": 1,
+            "transcript": {
+                "fingerprint": "fp-1",
+                "srt_sha256": sha,
+                "cue_count": 1,
+                "duration_seconds": 2.0,
+                "created_at": "2026-12-15T10:00:00+00:00",
+                "artifact": {
+                    "key": cp_key,
+                    "filename": "transcript.srt",
+                    "sha256": sha,
+                    "size_bytes": len(srt_bytes),
+                },
+            },
+        },
+    )
+    r_ok = client.get(f"/api/v1/tasks/{tid_ok}/transcript?format=txt")
+    assert r_ok.status_code == 200
+    assert "hello world" in r_ok.text
+
+    # 2) FAILED с битым (wrong sha256) чекпоинтом -> 410 Gone.
+    tid_bad = "failed-corrupt-cp"
+    bad_key = f"tasks/{tid_bad}/checkpoints/transcribe/transcript.srt"
+    client._storage.objects[bad_key] = b"corrupted"
+    repo.tasks[tid_bad] = Task(
+        task_id=tid_bad,
+        source_kind="audio",
+        status=TaskStatus.FAILED,
+        stage=PipelineStage.STRUCTURIZE,
+        error="llm boom",
+        checkpoints={
+            "version": 1,
+            "transcript": {
+                "fingerprint": "fp-1",
+                "srt_sha256": sha,
+                "cue_count": 1,
+                "duration_seconds": 2.0,
+                "created_at": "2026-12-15T10:00:00+00:00",
+                "artifact": {
+                    "key": bad_key,
+                    "filename": "transcript.srt",
+                    "sha256": sha,
+                    "size_bytes": len(srt_bytes),
+                },
+            },
+        },
+    )
+    assert client.get(f"/api/v1/tasks/{tid_bad}/transcript").status_code == 410
+
+    # 3) FAILED без чекпоинта (удалён по TTL) -> 410 Gone.
+    tid_gone = "failed-no-cp"
+    repo.tasks[tid_gone] = Task(
+        task_id=tid_gone,
+        source_kind="audio",
+        status=TaskStatus.FAILED,
+        stage=PipelineStage.STRUCTURIZE,
+        error="llm boom",
+    )
+    assert client.get(f"/api/v1/tasks/{tid_gone}/transcript").status_code == 410
+
+    # 4) FAILED на стадии TRANSCRIBE -> 409 Conflict.
+    tid_tr = "failed-transcribe"
+    repo.tasks[tid_tr] = Task(
+        task_id=tid_tr,
+        source_kind="audio",
+        status=TaskStatus.FAILED,
+        stage=PipelineStage.TRANSCRIBE,
+        error="stt boom",
+    )
+    assert client.get(f"/api/v1/tasks/{tid_tr}/transcript").status_code == 409
+
+
+def test_result_zip_and_transcript_support_attempt_prefix_and_legacy_isolation(client_public, repo):
+    import io
+    import zipfile
+
+    # Новый префикс попытки: /result, /result-url, /transcript отдают строго артефакты победителя.
+    tid = "attempt-win"
+    win_prefix = f"results/{tid}/attempts/2-abc123/"
+    repo.tasks[tid] = Task(
+        task_id=tid,
+        source_kind="audio",
+        status=TaskStatus.DONE,
+        result_path=win_prefix,
+    )
+    client_public._storage.objects[f"{win_prefix}output/конспект.md"] = b"# winner"
+    client_public._storage.objects[f"{win_prefix}output/transcript.srt"] = (
+        b"1\n00:00:00,000 --> 00:00:01,000\nwinner line\n"
+    )
+    client_public._storage.objects[f"results/{tid}/attempts/1-stale/output/конспект.md"] = (
+        b"# stale"
+    )
+
+    r_zip = client_public.get(f"/api/v1/tasks/{tid}/result")
+    assert r_zip.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r_zip.content)) as zf:
+        assert sorted(zf.namelist()) == ["output/transcript.srt", "output/конспект.md"]
+        assert zf.read("output/конспект.md") == b"# winner"
+
+    r_url = client_public.get(f"/api/v1/tasks/{tid}/result-url")
+    assert r_url.status_code == 200
+    assert "url" in r_url.json()
+
+    r_tr = client_public.get(f"/api/v1/tasks/{tid}/transcript?format=txt")
+    assert r_tr.status_code == 200
+    assert "winner line" in r_tr.text
+
+    # Legacy префикс results/<id>/: ZIP листит строго output/ и не подхватывает чужие attempts/.
+    leg = "legacy-iso"
+    repo.tasks[leg] = Task(
+        task_id=leg,
+        source_kind="audio",
+        status=TaskStatus.DONE,
+        result_path=f"results/{leg}/",
+    )
+    client_public._storage.objects[f"results/{leg}/output/конспект.md"] = b"# legacy"
+    client_public._storage.objects[f"results/{leg}/attempts/9-extra/output/extra.md"] = b"# extra"
+
+    r_leg = client_public.get(f"/api/v1/tasks/{leg}/result")
+    assert r_leg.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r_leg.content)) as zf:
+        assert zf.namelist() == ["output/конспект.md"]

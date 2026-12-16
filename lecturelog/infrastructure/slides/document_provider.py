@@ -138,6 +138,10 @@ class DocumentSlideProvider(SlideProvider):
     def __init__(self, slides_path: Path) -> None:
         self._slides_path = Path(slides_path)
 
+    @property
+    def slides_path(self) -> Path:
+        return self._slides_path
+
     async def get_slides(
         self,
         output_dir: Path,

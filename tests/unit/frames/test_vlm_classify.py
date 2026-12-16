@@ -263,3 +263,44 @@ async def test_mid_batch_failure_leaves_regimes_untouched():
         pass
     assert [r.kind for r in regimes] == ["slides", "board"]  # без частичных мутаций
     assert all(r.bbox is None for r in regimes)
+
+
+async def test_classify_failure_records_skipped_for_remaining_batches_without_sending():
+    from lecturelog.domain.exceptions import LlmCallError
+    from lecturelog.infrastructure.llm.telemetry import (
+        RouterTelemetryRegistry,
+        bind_task_telemetry,
+    )
+
+    class FailingLlm(FakeLlm):
+        async def call(self, *args, **kwargs):
+            self.calls.append({"args": args, "kwargs": kwargs})
+            raise LlmCallError("budget exhausted", outcome="budget_exhausted")
+
+    llm = FailingLlm([])
+    registry = RouterTelemetryRegistry()
+    regimes = [Regime(0, 60, "slides"), Regime(60, 120, "board"), Regime(120, 180, "code")]
+    with bind_task_telemetry("task-classify-skip", registry):
+        try:
+            await classify_regimes(
+                llm,
+                ["m"],
+                "low",
+                regimes,
+                [_thumb()] * 3,
+                micro_rate=[0.0, 0.0, 0.9],
+                tuning=FramesTuning(vlm_batch=1),
+                on_usage=None,
+            )
+            raise AssertionError("ожидался проброс LlmCallError")
+        except LlmCallError:
+            pass
+
+    assert len(llm.calls) == 1
+    assert [r.kind for r in regimes] == ["slides", "board", "code"]
+    summary = registry.summary_for("task-classify-skip")
+    assert summary.skipped_operations == 2
+    assert summary.by_stage["frames_classify"].skipped_reasons == (
+        ("batch:1:1", "budget_exhausted"),
+        ("batch:2:2", "budget_exhausted"),
+    )

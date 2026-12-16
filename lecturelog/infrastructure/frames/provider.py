@@ -12,9 +12,15 @@ import logging
 import re
 from pathlib import Path
 
+from lecturelog.domain.exceptions import TaskOwnershipLost
 from lecturelog.domain.ports import ProgressCallback, SlideImage, SlideProvider, UsageCallback
 from lecturelog.infrastructure.frames import vlm
 from lecturelog.infrastructure.frames.board import board_candidates
+from lecturelog.infrastructure.frames.checkpoints import (
+    VideoFrameCheckpointStore,
+    rendered_frames_fingerprint,
+    tuning_fingerprint,
+)
 from lecturelog.infrastructure.frames.coding import coding_candidates_from_frames
 from lecturelog.infrastructure.frames.dedup import dedup_candidates
 from lecturelog.infrastructure.frames.extract import render_candidates
@@ -23,6 +29,7 @@ from lecturelog.infrastructure.frames.segmentation import segment_regimes
 from lecturelog.infrastructure.frames.signals import compute_signals
 from lecturelog.infrastructure.frames.slides_policy import slide_candidates
 from lecturelog.infrastructure.frames.types import Candidate, FramesTuning, Regime, SignalTrack
+from lecturelog.infrastructure.llm.telemetry import record_skipped_operation, skip_reason_for
 from lecturelog.infrastructure.srt import parse_srt_time
 
 logger = logging.getLogger(__name__)
@@ -58,6 +65,7 @@ class VideoFrameProvider(SlideProvider):
         classify_effort: str | None = None,
         tuning: FramesTuning | None = None,
         prompts_dir: Path = Path("prompts"),
+        checkpoint_store: VideoFrameCheckpointStore | None = None,
     ) -> None:
         self._video = Path(video_path)
         self._srt = Path(srt_path)
@@ -69,6 +77,11 @@ class VideoFrameProvider(SlideProvider):
         self._classify_effort = classify_effort or effort
         self._tuning = tuning or FramesTuning()
         self._prompts_dir = prompts_dir
+        self._checkpoint_store = checkpoint_store
+
+    def attach_checkpoint_store(self, store: VideoFrameCheckpointStore) -> None:
+        if self._checkpoint_store is None:
+            self._checkpoint_store = store
 
     async def get_slides(
         self,
@@ -79,6 +92,10 @@ class VideoFrameProvider(SlideProvider):
         t = self._tuning
         output_dir.mkdir(parents=True, exist_ok=True)
         srt_blocks = _parse_srt_blocks(self._srt.read_text(encoding="utf-8"))
+        cp_store = self._checkpoint_store
+        video_sha256 = (
+            await cp_store.resolve_video_sha256(self._video) if cp_store is not None else None
+        )
 
         # A: грубый проход — сигналы + тумбы
         store = ThumbStore(output_dir / "thumbs")
@@ -94,6 +111,7 @@ class VideoFrameProvider(SlideProvider):
         regimes = segment_regimes(track, t)
 
         # C: VLM-классификация; сбой → остаёмся на сигнатурах B (деградация)
+        classify_route_unavailable_reason: str | None = None
         try:
             reps, micro = self._representatives(regimes, track, store)
             regimes = await vlm.classify_regimes(
@@ -106,45 +124,109 @@ class VideoFrameProvider(SlideProvider):
                 t,
                 on_usage=on_usage,
                 prompts_dir=self._prompts_dir,
+                checkpoint_store=cp_store,
+                video_sha256=video_sha256,
             )
+        except TaskOwnershipLost:
+            raise
         except Exception as error:  # noqa: BLE001 — деградация по дизайну §10
             logger.warning("VLM-классификация недоступна (%s): типы из сигнатур", error)
+            reason = skip_reason_for(error)
+            if reason in {
+                "rate_limit",
+                "budget_exhausted",
+                "deadline_expired",
+                "auth_error",
+                "upstream_unavailable",
+            }:
+                classify_route_unavailable_reason = reason
 
-        # D: пер-режимные политики
-        candidates = await asyncio.to_thread(
-            self._collect_candidates, regimes, track, store, srt_blocks
+        # D + E: пер-режимные политики, дедуп, pair-aware cap и качественная выемка.
+        # При наличии контрольной точки восстанавливаем проверенные кадры из хранилища.
+        items: list[SlideImage]
+        frame_hashes: dict[Path, str] | None = None
+        rendered_fp = (
+            rendered_frames_fingerprint(
+                video_sha256=video_sha256 or "",
+                tuning_fp=tuning_fingerprint(t),
+                regimes=regimes,
+                srt_blocks=srt_blocks,
+            )
+            if cp_store is not None
+            else ""
         )
-        # Глобальный дедуп до VLM: повторы слайдов и дубли «врезка vs общий
-        # план» между режимами/батчами QC не видит (они в разных вызовах)
-        candidates = dedup_candidates(candidates, store, track, t)
-        if len(candidates) > t.max_candidates:
-            candidates = sorted(candidates, key=lambda c: c.score, reverse=True)
-            candidates = sorted(candidates[: t.max_candidates], key=lambda c: c.ts)
-        # Cap по бюджету кадров ДО render — pair-aware: пара «код+вывод»
-        # рендерится в 2 кадра и либо влезает целиком, либо пропускается.
-        # Финальный срез после QC рвал бы половину пары (QC кадры только
-        # убирает, так что бюджет max_frames после этого не превышается).
-        candidates = self._cap_by_frames(candidates, t.max_frames)
-        if not candidates:
-            return []
+        cached_rendered = (
+            await cp_store.load_rendered_frames(rendered_fp, output_dir)
+            if cp_store is not None
+            else None
+        )
+        if cached_rendered is not None:
+            items = [SlideImage(path=rec.path, timestamp=rec.timestamp) for rec in cached_rendered]
+            frame_hashes = {rec.path: rec.sha256 for rec in cached_rendered}
+            if not items:
+                return []
+        else:
+            candidates = await asyncio.to_thread(
+                self._collect_candidates, regimes, track, store, srt_blocks
+            )
+            # Глобальный дедуп до VLM: повторы слайдов и дубли «врезка vs общий
+            # план» между режимами/батчами QC не видит (они в разных вызовах)
+            candidates = dedup_candidates(candidates, store, track, t)
+            if len(candidates) > t.max_candidates:
+                candidates = sorted(candidates, key=lambda c: c.score, reverse=True)
+                candidates = sorted(candidates[: t.max_candidates], key=lambda c: c.ts)
+            # Cap по бюджету кадров ДО render — pair-aware: пара «код+вывод»
+            # рендерится в 2 кадра и либо влезает целиком, либо пропускается.
+            # Финальный срез после QC рвал бы половину пары (QC кадры только
+            # убирает, так что бюджет max_frames после этого не превышается).
+            candidates = self._cap_by_frames(candidates, t.max_frames)
+            if not candidates:
+                if cp_store is not None:
+                    await cp_store.save_rendered_frames(rendered_fp, [])
+                return []
 
-        # E: качественная выемка
-        items = await asyncio.to_thread(render_candidates, self._video, candidates, output_dir, t)
+            items = await asyncio.to_thread(
+                render_candidates, self._video, candidates, output_dir, t
+            )
+            if cp_store is not None:
+                saved_rendered = await cp_store.save_rendered_frames(rendered_fp, items)
+                frame_hashes = {rec.path: rec.sha256 for rec in saved_rendered}
 
         # F: QC + подписи; сбой → кадры без QC (чуть грязнее, но стадия работает)
-        try:
-            items = await vlm.qc_frames(
-                self._llm,
-                self._models,
-                self._effort,
-                items,
-                srt_text_at=lambda ts: self._nearest_text(srt_blocks, ts),
-                tuning=t,
-                on_usage=on_usage,
-                prompts_dir=self._prompts_dir,
+        same_vlm_route = bool(self._models) and set(self._models).issubset(
+            set(self._classify_models)
+        )
+        if classify_route_unavailable_reason is not None and same_vlm_route:
+            logger.warning(
+                "VLM QC пропущен: маршрут уже недоступен (%s), кадры без подписей",
+                classify_route_unavailable_reason,
             )
-        except Exception as error:  # noqa: BLE001 — деградация по дизайну §10
-            logger.warning("VLM QC недоступен (%s): кадры без подписей", error)
+            for start in range(0, len(items), t.vlm_batch):
+                end = min(start + t.vlm_batch, len(items)) - 1
+                record_skipped_operation(
+                    stage="frames_qc",
+                    work_unit=f"batch:{start}:{end}",
+                    reason=classify_route_unavailable_reason,
+                )
+        else:
+            try:
+                items = await vlm.qc_frames(
+                    self._llm,
+                    self._models,
+                    self._effort,
+                    items,
+                    srt_text_at=lambda ts: self._nearest_text(srt_blocks, ts),
+                    tuning=t,
+                    on_usage=on_usage,
+                    prompts_dir=self._prompts_dir,
+                    checkpoint_store=cp_store,
+                    video_sha256=video_sha256,
+                    frame_hashes=frame_hashes,
+                )
+            except TaskOwnershipLost:
+                raise
+            except Exception as error:  # noqa: BLE001 — деградация по дизайну §10
+                logger.warning("VLM QC недоступен (%s): кадры без подписей", error)
 
         return sorted(items, key=lambda i: i.timestamp)
 

@@ -2,10 +2,12 @@ import json
 from pathlib import Path
 
 import httpx
+import openai
 import pytest
 
 from lecturelog.application.error_classifier import classify_error
 from lecturelog.domain.enums import ErrorCode
+from lecturelog.domain.exceptions import LlmOutputError
 
 
 def _http_status_error(code: int) -> httpx.HTTPStatusError:
@@ -114,3 +116,29 @@ def test_upstream_5xx_with_unavailable_stays_rate_limit(text):
 def test_provider_4xx_beats_rate_limit_tokens_in_body():
     exc = RuntimeError("Error code: 403 - {'previous_errors': [{'code': 429}]}")
     assert classify_error(exc) is ErrorCode.INTERNAL
+
+
+def test_llm_output_error_is_not_bad_input():
+    exc = LlmOutputError("Ответ split_topics должен быть JSON-массивом", reason="schema_error")
+    assert classify_error(exc) is ErrorCode.INTERNAL
+
+
+def test_openai_auth_and_transport_errors_are_internal():
+    req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    auth_err = openai.AuthenticationError(
+        message="invalid key (previous 429)",
+        response=httpx.Response(401, request=req),
+        body={"error": {"message": "invalid key"}},
+    )
+    perm_err = openai.PermissionDeniedError(
+        message="forbidden (previous 503)",
+        response=httpx.Response(403, request=req),
+        body={"error": {"message": "forbidden"}},
+    )
+    timeout_err = openai.APITimeoutError(request=req)
+    conn_err = openai.APIConnectionError(request=req)
+
+    assert classify_error(auth_err) is ErrorCode.INTERNAL
+    assert classify_error(perm_err) is ErrorCode.INTERNAL
+    assert classify_error(timeout_err) is ErrorCode.INTERNAL
+    assert classify_error(conn_err) is ErrorCode.INTERNAL

@@ -18,6 +18,7 @@ class PipelineStage(StrEnum):
 class TaskStatus(StrEnum):
     PENDING = "pending"
     PROCESSING = "processing"
+    WAITING_QUOTA = "waiting_quota"
     DONE = "done"
     FAILED = "failed"
     INTERRUPTED = "interrupted"

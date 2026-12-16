@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import uuid4
@@ -15,12 +16,29 @@ class CreateTaskUseCase:
         self._enqueue = enqueue
 
     async def execute(
-        self, source: MediaSource, slides_path: Path | None, source_key: str | None = None
+        self,
+        source: MediaSource,
+        slides_path: Path | None,
+        source_key: str | None = None,
+        *,
+        task_id: str | None = None,
+        input_manifest: dict | None = None,
     ) -> str:
-        task_id = uuid4().hex
+        resolved_id = task_id or uuid4().hex
         # source_key хранится только для s3_object-источника (uploads/...), чтобы
         # позже DELETE мог удалить исходник из MinIO. Для остальных kind — None.
-        task = Task(task_id=task_id, source_kind=source.kind, source_key=source_key)
+        task = Task(
+            task_id=resolved_id,
+            source_kind=source.kind,
+            source_key=source_key,
+            input_manifest=input_manifest,
+        )
         await self._repo.create(task)
-        await self._enqueue(task_id)
-        return task_id
+        try:
+            await self._enqueue(resolved_id)
+        except Exception:
+            # Не маскируем исходный сбой постановки в очередь при откате строки БД.
+            with contextlib.suppress(Exception):
+                await self._repo.delete(resolved_id)
+            raise
+        return resolved_id

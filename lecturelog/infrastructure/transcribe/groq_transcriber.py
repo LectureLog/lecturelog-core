@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from lecturelog.domain.ports import ProgressCallback, Transcriber, UsageCallback
+from lecturelog.infrastructure.concurrency import run_bounded_stage
 from lecturelog.infrastructure.transcribe.common import (
     emit_progress as _emit_progress,
 )
@@ -242,26 +243,34 @@ class GroqTranscriber(Transcriber):
         semaphore = asyncio.Semaphore(1)
         words: list[dict[str, Any]] = []
         async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=60.0)) as client:
-            tasks = [
-                asyncio.create_task(
-                    _transcribe_chunk(
-                        client=client,
-                        chunk_path=chunk_path,
-                        pool=pool,
-                        offset_seconds=index * 1200.0,
-                        semaphore=semaphore,
-                    )
-                )
-                for index, chunk_path in enumerate(chunk_paths)
-            ]
-
-            total = len(tasks)
+            chunk_items = list(enumerate(chunk_paths))
+            total = len(chunk_items)
             done = 0
-            for task in asyncio.as_completed(tasks):
-                chunk_words = await task
+
+            async def _chunk_worker(item: tuple[int, Path]) -> list[dict[str, Any]]:
+                index, chunk_path = item
+                return await _transcribe_chunk(
+                    client=client,
+                    chunk_path=chunk_path,
+                    pool=pool,
+                    offset_seconds=index * 1200.0,
+                    semaphore=semaphore,
+                )
+
+            async def _on_chunk_done(
+                _item: tuple[int, Path], chunk_words: list[dict[str, Any]]
+            ) -> None:
+                nonlocal done
                 words.extend(chunk_words)
                 done += 1
                 await _emit_progress(on_progress, 20 + int((done / total) * 70))
+
+            await run_bounded_stage(
+                chunk_items,
+                _chunk_worker,
+                concurrency=1,
+                on_item_done=_on_chunk_done,
+            )
 
         srt_content = _build_srt_from_words(words)
         srt_path = output_dir / "transcript.srt"

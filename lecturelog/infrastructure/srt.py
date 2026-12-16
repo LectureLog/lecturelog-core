@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 from bisect import bisect_left
+from collections.abc import Sequence
 from typing import Any
 
-from lecturelog.domain.slides import TranscriptBlock
+from lecturelog.domain.slides import TranscriptBlock, TranscriptRepresentationInfo
 
 logger = logging.getLogger(__name__)
+
+TRANSCRIPT_REPRESENTATION_RAW_SRT = "raw_srt_v1"
+TRANSCRIPT_REPRESENTATION_COMPACT = "compact_v1"
 
 _TIMELINE_RE = re.compile(
     r"(?P<start>\d{1,2}:\d{2}:\d{2}[.,]\d{3})\s*-->\s*"
@@ -69,7 +75,126 @@ def parse_srt_time(time_str: str) -> float:
 
 def format_time(time_str: str) -> str:
     """Нормализует формат таймкода до ЧЧ:ММ:СС."""
-    return time_str.split(",")[0].split(".")[0]
+    base = time_str.strip().split(",")[0].split(".")[0]
+    parts = base.split(":")
+    if len(parts) == 2 and all(part.isdigit() for part in parts):
+        return f"00:{int(parts[0]):02d}:{int(parts[1]):02d}"
+    if len(parts) == 3 and all(part.isdigit() for part in parts):
+        return f"{int(parts[0]):02d}:{int(parts[1]):02d}:{int(parts[2]):02d}"
+    return base
+
+
+def format_short_time(seconds: float) -> str:
+    """Короткий временной ориентир для планирования: MM:SS до часа, H:MM:SS от часа."""
+    total_seconds = max(0, int(seconds))
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def parse_ordered_cues(srt: str) -> tuple[TranscriptBlock, ...]:
+    """Разобрать SRT один раз в упорядоченные по start_s реплики со стабильными 1-based номерами."""
+    ordered = sorted(parse_srt_blocks(srt), key=lambda block: block.start_s)
+    return tuple(
+        TranscriptBlock(
+            block_id=position,
+            start_s=block.start_s,
+            end_s=block.end_s,
+            text=block.text,
+        )
+        for position, block in enumerate(ordered, start=1)
+    )
+
+
+def format_compact_planning_transcript(cues: Sequence[TranscriptBlock]) -> str:
+    """Компактное представление для планирования: стабильный номер реплики + короткий ориентир."""
+    return "\n".join(
+        f"[{cue.block_id} {format_short_time(cue.start_s)}] {cue.text}" for cue in cues
+    )
+
+
+def _select_cues_in_range(
+    cues: Sequence[TranscriptBlock],
+    start: str,
+    end: str,
+) -> list[TranscriptBlock]:
+    start_clean = start.strip()
+    end_clean = end.strip()
+    start_sec = parse_srt_time(start_clean)
+    end_sec = parse_srt_time(end_clean)
+    end_has_fraction = "," in end_clean or "." in end_clean
+    if end_has_fraction:
+        return [cue for cue in cues if cue.end_s >= start_sec and cue.start_s <= end_sec]
+    # Короткий ориентир округлён вниз до целой секунды: включаем реплики той же секунды.
+    return [cue for cue in cues if cue.end_s >= start_sec and cue.start_s < end_sec + 1.0]
+
+
+def extract_compact_planning_fragment(
+    cues: Sequence[TranscriptBlock],
+    start: str,
+    end: str,
+) -> str:
+    """Вырезает компактный фрагмент для subsplit, сохраняя исходные стабильные номера реплик."""
+    selected = _select_cues_in_range(cues, start, end)
+    return format_compact_planning_transcript(selected)
+
+
+def format_compact_render_transcript(
+    cues: Sequence[TranscriptBlock],
+    cue_range: tuple[int, int] | None = None,
+) -> str:
+    """Упорядоченная речь без SRT-разметки для оформления раздела (без удаления и фильтрации)."""
+    if cue_range is not None:
+        first, last = cue_range
+        selected = [cue for position, cue in enumerate(cues, start=1) if first <= position <= last]
+    else:
+        selected = list(cues)
+    return "\n".join(cue.text for cue in selected)
+
+
+def extract_compact_render_fragment(
+    cues: Sequence[TranscriptBlock],
+    start: str,
+    end: str,
+) -> str:
+    """Fallback-фрагмент компактной речи по таймкодам, когда cue_range недоступен."""
+    selected = _select_cues_in_range(cues, start, end)
+    return "\n".join(cue.text for cue in selected)
+
+
+def build_transcript_representation_info(
+    *,
+    compact_enabled: bool,
+    prompt_versions: dict[str, str],
+    srt_content: str,
+    cue_count: int,
+) -> TranscriptRepresentationInfo:
+    """Собрать версионированные метаданные и отпечаток представления транскрипта."""
+    version = (
+        TRANSCRIPT_REPRESENTATION_COMPACT if compact_enabled else TRANSCRIPT_REPRESENTATION_RAW_SRT
+    )
+    source_srt_sha256 = hashlib.sha256(srt_content.encode("utf-8")).hexdigest()
+    fingerprint_payload = json.dumps(
+        {
+            "version": version,
+            "compact_enabled": compact_enabled,
+            "prompt_versions": dict(sorted(prompt_versions.items())),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    fingerprint = hashlib.sha256(fingerprint_payload.encode("utf-8")).hexdigest()[:16]
+    return TranscriptRepresentationInfo(
+        version=version,
+        fingerprint=fingerprint,
+        compact_enabled=compact_enabled,
+        prompt_versions=dict(sorted(prompt_versions.items())),
+        source_srt_sha256=source_srt_sha256,
+        cue_count=cue_count,
+    )
 
 
 def extract_srt_fragment(srt: str, start: str, end: str) -> str:

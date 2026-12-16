@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 
 import httpx
+import openai
 
 from lecturelog.domain.enums import ErrorCode
-from lecturelog.domain.exceptions import InvalidSlidesDocument, MediaIngestError, MediaIngestReason
+from lecturelog.domain.exceptions import (
+    InvalidSlidesDocument,
+    LlmCallError,
+    LlmOutputError,
+    MediaIngestError,
+    MediaIngestReason,
+)
 
 # Подстроки-сигналы лимита. LlmClient (infrastructure/llm/llm_client.py) при
 # исчерпании ретраев оборачивает исходную ошибку провайдера в RuntimeError с
@@ -28,12 +36,39 @@ _PROVIDER_STATUS_RE = re.compile(r"ERROR CODE: (\d{3})")
 _COOKIES_INVALID_TOKENS = ("SIGN IN TO CONFIRM", "CONFIRM YOU'RE NOT A BOT")
 
 
+def _flatten_exceptions(exc: BaseException) -> list[BaseException]:
+    if isinstance(exc, BaseExceptionGroup):
+        leaves: list[BaseException] = []
+        for sub in exc.exceptions:
+            leaves.extend(_flatten_exceptions(sub))
+        return leaves
+    return [exc]
+
+
+def primary_exception(exc: BaseException) -> BaseException:
+    """Извлечь исходную причину ошибки, рекурсивно разворачивая BaseExceptionGroup.
+
+    Выбирает первое не-CancelledError листовое исключение; если все листовые
+    исключения — CancelledError (или группа не содержит иных), возвращает первое.
+    """
+    if not isinstance(exc, BaseExceptionGroup):
+        return exc
+    leaves = _flatten_exceptions(exc)
+    if not leaves:
+        return exc
+    for leaf in leaves:
+        if not isinstance(leaf, asyncio.CancelledError):
+            return leaf
+    return leaves[0]
+
+
 def classify_error(exc: BaseException) -> ErrorCode:
     """Классифицировать исключение пайплайна в машинный код ошибки.
 
     rate_limit — распознаваемый лимит провайдера (HTTP 429/503 или текстовый
     сигнал RESOURCE_EXHAUSTED/UNAVAILABLE). bad_input — вход битый/не распознан
     (нет файла, неподдерживаемый формат). Остальное — internal."""
+    exc = primary_exception(exc)
     # 1) HTTP-статус от Groq (httpx.HTTPStatusError несёт response.status_code).
     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (429, 503):
         return ErrorCode.RATE_LIMIT
@@ -49,9 +84,28 @@ def classify_error(exc: BaseException) -> ErrorCode:
         }:
             return ErrorCode.BAD_INPUT
         return ErrorCode.INTERNAL
-    # 2) Обрыв JSON в ответе LLM — подкласс ValueError, но вход пользователя
-    # тут ни при чём.
-    if isinstance(exc, json.JSONDecodeError):
+    if isinstance(exc, LlmCallError):
+        if exc.outcome in ("auth_error", "rpd_zero_limit") or exc.quota_kind in (
+            "byok_auth",
+            "rpd_zero_limit",
+        ):
+            return ErrorCode.INTERNAL
+        if exc.outcome in ("rate_limit", "quota_blocked", "upstream_unavailable"):
+            return ErrorCode.RATE_LIMIT
+        if exc.outcome == "deadline_expired" and exc.quota_kind in ("rpd", "rpm", "tpm", "unknown"):
+            return ErrorCode.RATE_LIMIT
+    # 2) Ошибки генерации/схемы/ключа/транспорта LLM не связаны со входом пользователя.
+    if isinstance(
+        exc,
+        (
+            json.JSONDecodeError,
+            LlmOutputError,
+            openai.AuthenticationError,
+            openai.PermissionDeniedError,
+            openai.APITimeoutError,
+            openai.APIConnectionError,
+        ),
+    ):
         return ErrorCode.INTERNAL
     # 3) Типовые сигналы битого/нераспознанного входа.
     if isinstance(exc, (FileNotFoundError, ValueError, InvalidSlidesDocument)):

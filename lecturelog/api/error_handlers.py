@@ -4,6 +4,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from lecturelog.domain.exceptions import (
+    DurableInputPersistError,
     InvalidSource,
     ResultNotReady,
     TaskNotFound,
@@ -22,3 +23,7 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(InvalidSource)
     async def _bad_source(request: Request, exc: InvalidSource):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(DurableInputPersistError)
+    async def _persist_error(request: Request, exc: DurableInputPersistError):
+        return JSONResponse(status_code=503, content={"detail": str(exc)})

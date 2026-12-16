@@ -165,6 +165,30 @@ class SlidePlacement:
 class StructurizeContext:
     source_kind: Literal["audio", "video"]
     local_video_path: Path | None = None
+    # Установленные окна показа страниц колоды (slide_num -> (start_s, end_s)) по ADR-0001.
+    slide_windows: dict[int, tuple[float, float]] | None = None
+
+
+@dataclass(frozen=True)
+class TranscriptRepresentationInfo:
+    """Версия и отпечаток представления транскрипта для отличия и отката прогонов."""
+
+    version: str
+    fingerprint: str
+    compact_enabled: bool
+    prompt_versions: dict[str, str]
+    source_srt_sha256: str
+    cue_count: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "version": self.version,
+            "fingerprint": self.fingerprint,
+            "compact_enabled": self.compact_enabled,
+            "prompt_versions": dict(self.prompt_versions),
+            "source_srt_sha256": self.source_srt_sha256,
+            "cue_count": self.cue_count,
+        }
 
 
 @dataclass(frozen=True)
@@ -172,6 +196,7 @@ class StructurizeResult:
     topics: list[Topic]
     slide_assignments: tuple[SlideAssignment, ...] = ()
     slide_placements: tuple[SlidePlacement, ...] = ()
+    representation: TranscriptRepresentationInfo | None = None
 
     def __iter__(self):
         return iter(self.topics)

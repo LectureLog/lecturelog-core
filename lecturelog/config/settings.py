@@ -8,8 +8,20 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from lecturelog.config.model_policy import (
+    DEFAULT_FLASH_MODELS,
+    DEFAULT_RENDER_LITE_MODELS,
+    DEFAULT_VIDEO_QC_MODELS,
+    apply_lite_toggle,
+    sanitize_stage_models,
+)
+from lecturelog.config.quota_policy import QuotaPacingPolicy, build_pacing_policy_from_env
+
 _BASE = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 _YOUTUBE_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks4a", "socks5", "socks5h"})
+_DEFAULT_FLASH_CSV = ",".join(DEFAULT_FLASH_MODELS)
+_DEFAULT_RENDER_LITE_CSV = ",".join(DEFAULT_RENDER_LITE_MODELS)
+_DEFAULT_VIDEO_QC_CSV = ",".join(DEFAULT_VIDEO_QC_MODELS)
 
 
 def _split_csv(raw: str) -> list[str]:
@@ -63,28 +75,37 @@ class TranscribeConfig(BaseSettings):
 
 
 class LlmConfig(BaseSettings):
-    # Транспорт LLM переведён на OpenRouter (BYOK): один ключ и base_url
-    # вместо пула ключей Gemini. Модели указываются с префиксом провайдера
-    # (например, "google/gemini-3.6-flash").
+    # Транспорт LLM работает только через OpenRouter Google AI Studio BYOK:
+    # один ключ и base_url. Модели указываются с префиксом `google/gemini-*`
+    # без Hydrogen/Pro и без суффиксов маршрутизации OpenRouter.
     model_config = _BASE
     openrouter_key: str = Field(alias="OPENROUTER_API_KEY")
     base_url: str = Field("https://openrouter.ai/api/v1", alias="OPENROUTER_BASE_URL")
 
-    models_split: str = Field(
-        "google/gemini-3.6-flash,google/gemini-3.5-flash,google/gemini-3.5-flash-lite",
-        alias="LLM_MODELS_SPLIT",
+    models_split: str = Field(_DEFAULT_FLASH_CSV, alias="LLM_MODELS_SPLIT")
+    models_subsplit: str = Field(_DEFAULT_FLASH_CSV, alias="LLM_MODELS_SUBSPLIT")
+    # Контрольный профиль оформления остаётся на Flash (эксперименты Lite здесь
+    # не включаются по умолчанию и задаются оператором явно при необходимости).
+    models_render: str = Field(_DEFAULT_FLASH_CSV, alias="LLM_MODELS_RENDER")
+    # Независимый профиль оформления разделов:
+    # - flash (по умолчанию): текущий проверенный Flash без Lite и без эвристики;
+    # - lite: одиночный Lite с ограниченным исправлением дефектов на Flash;
+    # - complexity: локальный выбор по сложности (обычный раздел -> Lite, сложный -> Flash).
+    render_profile: Literal["flash", "lite", "complexity"] = Field(
+        "flash", alias="LLM_RENDER_PROFILE"
     )
-    models_subsplit: str = Field(
-        "google/gemini-3.6-flash,google/gemini-3.5-flash,google/gemini-3.5-flash-lite",
-        alias="LLM_MODELS_SUBSPLIT",
-    )
-    models_render: str = Field(
-        "google/gemini-3.5-flash-lite,google/gemini-3.5-flash,google/gemini-3.6-flash",
-        alias="LLM_MODELS_RENDER",
-    )
+    models_render_lite: str = Field(_DEFAULT_RENDER_LITE_CSV, alias="LLM_MODELS_RENDER_LITE")
     # Потолок ответа (включая reasoning-токены). Обрезанный JSON рвал каталог
     # слайдов молча, поэтому по умолчанию берём предел самих моделей Gemini.
     max_tokens: int = Field(65536, alias="LLM_MAX_TOKENS")
+    # Единый бюджет HTTP-отправок на одну логическую операцию (по всем моделям вместе):
+    # обязательные стадии получают 3 попытки, опциональные (QC, каталог, верификация) — 2.
+    retry_budget_required: int = Field(3, alias="LLM_RETRY_BUDGET_REQUIRED", ge=1)
+    retry_budget_optional: int = Field(2, alias="LLM_RETRY_BUDGET_OPTIONAL", ge=1)
+    # Общий срок одной логической операции (включает ожидания и сами HTTP-запросы)
+    # и таймаут одного HTTP-запроса (ограничивается остатком срока операции).
+    operation_deadline_s: float = Field(300.0, alias="LLM_OPERATION_DEADLINE_S", gt=0)
+    request_timeout_s: float = Field(120.0, alias="LLM_REQUEST_TIMEOUT_S", gt=0)
     concurrency_subsplit: int = Field(2, alias="LLM_CONCURRENCY_SUBSPLIT")
     concurrency_render: int = Field(5, alias="LLM_CONCURRENCY_RENDER")
     # reasoning effort по стадиям: контентные стадии — medium; на low модель
@@ -93,15 +114,157 @@ class LlmConfig(BaseSettings):
     effort_split: str = Field("medium", alias="LLM_EFFORT_SPLIT")
     effort_subsplit: str = Field("medium", alias="LLM_EFFORT_SUBSPLIT")
     effort_render: str = Field("medium", alias="LLM_EFFORT_RENDER")
+    # Отдельный effort для Lite-оформления (пусто — наследует LLM_EFFORT_RENDER).
+    effort_render_lite: str = Field("", alias="LLM_EFFORT_RENDER_LITE")
     # Сопоставление слайдов идёт строго структурированными ответами: с ростом
     # reasoning модель хуже держит схему (пропускает обязательные поля), поэтому
     # у матчера свой effort, независимый от контентных стадий.
     effort_slide_match: str = Field("low", alias="LLM_EFFORT_SLIDE_MATCH")
-    # Своя ротация моделей у матчера: Gemini обрывает каталог слайдов по
-    # RECITATION на страницах с цитатами из официальных документов, а открытые
-    # веса (gemma) тем же фильтром не ограничены. Пусто — берём модели SUBSPLIT,
-    # то есть прежнее поведение.
+    # Компактное представление транскрипта (планирование с короткими ориентирами,
+    # оформление без лишней SRT-разметки). Выключено по умолчанию до живой проверки.
+    compact_transcript: bool = Field(False, alias="LLM_COMPACT_TRANSCRIPT")
+    # Единый план (темы и разделы за один проход с восстановлением времени по репликам).
+    # Выключено по умолчанию до сравнения качества; включается независимо от compact_transcript.
+    unified_plan: bool = Field(False, alias="LLM_UNIFIED_PLAN")
+    unified_plan_max_input_tokens: int = Field(
+        120_000, alias="LLM_UNIFIED_PLAN_MAX_INPUT_TOKENS", ge=1000
+    )
+    # Оформление разделов парами (до 2 соседних подходящих разделов одной темы за запрос).
+    # Выключено по умолчанию до живой проверки полноты; отключение не теряет готовые разделы.
+    paired_render: bool = Field(False, alias="LLM_PAIRED_RENDER")
+    paired_render_max_input_tokens: int = Field(
+        16_000, alias="LLM_PAIRED_RENDER_MAX_INPUT_TOKENS", ge=1000
+    )
+    paired_render_max_section_input_tokens: int = Field(
+        6_000, alias="LLM_PAIRED_RENDER_MAX_SECTION_INPUT_TOKENS", ge=500
+    )
+    paired_render_max_output_tokens: int = Field(
+        32_768, alias="LLM_PAIRED_RENDER_MAX_OUTPUT_TOKENS", ge=1000
+    )
+    paired_render_max_total_tokens: int = Field(
+        48_000, alias="LLM_PAIRED_RENDER_MAX_TOTAL_TOKENS", ge=2000
+    )
+    # Общий fallback-список для стадий привязки слайдов (обратная совместимость
+    # со старыми установками). Пусто — берётся разрешённый Flash-профиль, а не
+    # LLM_MODELS_SUBSPLIT, чтобы смена subsplit не переключала привязку неявно.
     models_slide_match: str = Field("", alias="LLM_MODELS_SLIDE_MATCH")
+    # Независимые списки для обоих проходов привязки legacy и стадий v2.
+    # Пустое значение наследует совместимый разрешённый профиль из
+    # LLM_MODELS_SLIDE_MATCH (или дефолтный Flash-профиль, если он тоже пуст).
+    models_slide_match_legacy_pass1: str = Field("", alias="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS1")
+    models_slide_match_legacy_pass2: str = Field("", alias="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2")
+    models_slide_catalog: str = Field("", alias="LLM_MODELS_SLIDE_CATALOG")
+    models_slide_verify: str = Field("", alias="LLM_MODELS_SLIDE_VERIFY")
+    # Независимые переключатели Lite (google/gemini-3.5-flash-lite) для массовых
+    # вспомогательных операций. Все выключены по умолчанию до живой проверки:
+    # отключение одного варианта не затрагивает остальные и не меняет split/render.
+    lite_subsplit: bool = Field(False, alias="LLM_LITE_SUBSPLIT")
+    lite_slide_match_legacy: bool = Field(False, alias="LLM_LITE_SLIDE_MATCH_LEGACY")
+    lite_slide_match_legacy_pass1: bool = Field(False, alias="LLM_LITE_SLIDE_MATCH_LEGACY_PASS1")
+    lite_slide_match_legacy_pass2: bool = Field(False, alias="LLM_LITE_SLIDE_MATCH_LEGACY_PASS2")
+    lite_slide_catalog: bool = Field(False, alias="LLM_LITE_SLIDE_CATALOG")
+    lite_slide_verify: bool = Field(False, alias="LLM_LITE_SLIDE_VERIFY")
+    # Общий темп запросов (A2): область лимита = (project_group, model_group).
+    # Числовые RPM берутся строго из настроек проекта AI Studio; пусто — явная диагностика
+    # без автоматического повышения нагрузки.
+    quota_project_group: str = Field("default", alias="LLM_QUOTA_PROJECT_GROUP")
+    quota_rpm_utilization: float = Field(0.8, alias="LLM_QUOTA_RPM_UTILIZATION", gt=0, le=1.0)
+    quota_tpm_utilization: float = Field(0.8, alias="LLM_QUOTA_TPM_UTILIZATION", gt=0, le=1.0)
+    quota_global_max_inflight: int = Field(2, alias="LLM_QUOTA_GLOBAL_MAX_INFLIGHT", ge=1)
+    quota_scarce_max_inflight: int = Field(1, alias="LLM_QUOTA_SCARCE_MAX_INFLIGHT", ge=1)
+    quota_limits_json: str = Field("", alias="LLM_QUOTA_LIMITS_JSON")
+    quota_model_aliases_json: str = Field("", alias="LLM_QUOTA_MODEL_ALIASES_JSON")
+    quota_key_projects_json: str = Field("", alias="LLM_QUOTA_KEY_PROJECTS_JSON")
+    quota_scarce_models_raw: str = Field("", alias="LLM_QUOTA_SCARCE_MODELS")
+    quota_permit_ttl_s: float = Field(30.0, alias="LLM_QUOTA_PERMIT_TTL_S", gt=0)
+    quota_permit_heartbeat_s: float = Field(10.0, alias="LLM_QUOTA_PERMIT_HEARTBEAT_S", gt=0)
+
+    @model_validator(mode="after")
+    def validate_and_sanitize_models(self) -> LlmConfig:
+        if not self.openrouter_key.strip():
+            raise ValueError("OPENROUTER_API_KEY обязателен и не может быть пустым")
+        split = sanitize_stage_models(
+            _split_csv(self.models_split),
+            stage="LLM_MODELS_SPLIT",
+            fallback_on_empty=DEFAULT_FLASH_MODELS,
+        )
+        subsplit = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_subsplit),
+                stage="LLM_MODELS_SUBSPLIT",
+                fallback_on_empty=DEFAULT_FLASH_MODELS,
+            ),
+            enabled=self.lite_subsplit,
+            stage="LLM_MODELS_SUBSPLIT",
+        )
+        render = sanitize_stage_models(
+            _split_csv(self.models_render),
+            stage="LLM_MODELS_RENDER",
+            fallback_on_empty=DEFAULT_FLASH_MODELS,
+        )
+        render_lite = sanitize_stage_models(
+            _split_csv(self.models_render_lite),
+            stage="LLM_MODELS_RENDER_LITE",
+            fallback_on_empty=DEFAULT_RENDER_LITE_MODELS,
+        )
+        slide_match = sanitize_stage_models(
+            _split_csv(self.models_slide_match),
+            stage="LLM_MODELS_SLIDE_MATCH",
+            fallback_on_empty=DEFAULT_FLASH_MODELS,
+        )
+        legacy_pass1 = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_slide_match_legacy_pass1),
+                stage="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS1",
+                fallback_on_empty=slide_match,
+            ),
+            enabled=self.lite_slide_match_legacy or self.lite_slide_match_legacy_pass1,
+            stage="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS1",
+        )
+        legacy_pass2 = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_slide_match_legacy_pass2),
+                stage="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2",
+                fallback_on_empty=slide_match,
+            ),
+            enabled=self.lite_slide_match_legacy or self.lite_slide_match_legacy_pass2,
+            stage="LLM_MODELS_SLIDE_MATCH_LEGACY_PASS2",
+        )
+        catalog = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_slide_catalog),
+                stage="LLM_MODELS_SLIDE_CATALOG",
+                fallback_on_empty=slide_match,
+            ),
+            enabled=self.lite_slide_catalog,
+            stage="LLM_MODELS_SLIDE_CATALOG",
+        )
+        verify = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_slide_verify),
+                stage="LLM_MODELS_SLIDE_VERIFY",
+                fallback_on_empty=slide_match,
+            ),
+            enabled=self.lite_slide_verify,
+            stage="LLM_MODELS_SLIDE_VERIFY",
+        )
+        self.models_split = ",".join(split)
+        self.models_subsplit = ",".join(subsplit)
+        self.models_render = ",".join(render)
+        self.models_render_lite = ",".join(render_lite)
+        self.models_slide_match = ",".join(slide_match)
+        self.models_slide_match_legacy_pass1 = ",".join(legacy_pass1)
+        self.models_slide_match_legacy_pass2 = ",".join(legacy_pass2)
+        self.models_slide_catalog = ",".join(catalog)
+        self.models_slide_verify = ",".join(verify)
+        if self.quota_permit_heartbeat_s >= self.quota_permit_ttl_s:
+            raise ValueError(
+                "LLM_QUOTA_PERMIT_HEARTBEAT_S должен быть строго меньше LLM_QUOTA_PERMIT_TTL_S"
+            )
+        # Валидируем политику квот сразу при старте, чтобы опечатки в JSON/RPM
+        # ловились до запуска воркера.
+        _ = self.pacing_policy
+        return self
 
     @property
     def split_models(self) -> list[str]:
@@ -116,29 +279,83 @@ class LlmConfig(BaseSettings):
         return _split_csv(self.models_render)
 
     @property
+    def render_lite_models(self) -> list[str]:
+        return _split_csv(self.models_render_lite)
+
+    @property
+    def effort_render_lite_resolved(self) -> str:
+        return self.effort_render_lite.strip() or self.effort_render
+
+    @property
     def slide_match_models(self) -> list[str]:
-        return _split_csv(self.models_slide_match) or self.subsplit_models
+        return _split_csv(self.models_slide_match)
+
+    @property
+    def slide_match_legacy_pass1_models(self) -> list[str]:
+        return _split_csv(self.models_slide_match_legacy_pass1)
+
+    @property
+    def slide_match_legacy_pass2_models(self) -> list[str]:
+        return _split_csv(self.models_slide_match_legacy_pass2)
+
+    @property
+    def slide_catalog_models(self) -> list[str]:
+        return _split_csv(self.models_slide_catalog)
+
+    @property
+    def slide_verify_models(self) -> list[str]:
+        return _split_csv(self.models_slide_verify)
+
+    @property
+    def pacing_policy(self) -> QuotaPacingPolicy:
+        return build_pacing_policy_from_env(
+            default_project_group=self.quota_project_group,
+            rpm_utilization=self.quota_rpm_utilization,
+            tpm_utilization=self.quota_tpm_utilization,
+            global_max_inflight=self.quota_global_max_inflight,
+            scarce_max_inflight=self.quota_scarce_max_inflight,
+            limits_json=self.quota_limits_json,
+            model_aliases_json=self.quota_model_aliases_json,
+            key_projects_json=self.quota_key_projects_json,
+            scarce_models=_split_csv(self.quota_scarce_models_raw),
+        )
 
 
 class FramesConfig(BaseSettings):
     # Стадия извлечения кадров из видео (дизайн 2026-07-05-video-frames-design.md).
-    # Модели VLM — обычный fallback-список через ModelCooldown; flash-lite первым.
+    # Модели VLM — обычный fallback-список через ModelCooldown; QC по умолчанию на Flash,
+    # Lite включается явным переключателем LLM_LITE_VIDEO_SLIDES=true.
     model_config = _BASE
     enabled: bool = Field(True, alias="FRAMES_ENABLED")
-    models_raw: str = Field(
-        "google/gemini-3.5-flash-lite,google/gemini-3.6-flash,google/gemini-3.5-flash",
-        alias="LLM_MODELS_VIDEO_SLIDES",
-    )
+    models_raw: str = Field(_DEFAULT_VIDEO_QC_CSV, alias="LLM_MODELS_VIDEO_SLIDES")
+    lite_qc: bool = Field(False, alias="LLM_LITE_VIDEO_SLIDES")
     effort: str = Field("medium", alias="LLM_EFFORT_VIDEO_SLIDES")
     # Классификация режимов — 1-2 вызова на лекцию, но её решения (тип, bbox,
     # board_kind) самые нагруженные: тяжёлая модель + high почти бесплатны.
     # На medium модель недетерминированно путала слайды с доской (реальный
     # кейс: ч/б board-рендер слайдовых сегментов). QC — на дешёвом списке выше.
-    classify_models_raw: str = Field(
-        "google/gemini-3.6-flash,google/gemini-3.5-flash,google/gemini-3.5-flash-lite",
-        alias="LLM_MODELS_FRAMES_CLASSIFY",
-    )
+    classify_models_raw: str = Field(_DEFAULT_FLASH_CSV, alias="LLM_MODELS_FRAMES_CLASSIFY")
     classify_effort: str = Field("high", alias="LLM_EFFORT_FRAMES_CLASSIFY")
+
+    @model_validator(mode="after")
+    def validate_and_sanitize_models(self) -> FramesConfig:
+        qc = apply_lite_toggle(
+            sanitize_stage_models(
+                _split_csv(self.models_raw),
+                stage="LLM_MODELS_VIDEO_SLIDES",
+                fallback_on_empty=DEFAULT_VIDEO_QC_MODELS,
+            ),
+            enabled=self.lite_qc,
+            stage="LLM_MODELS_VIDEO_SLIDES",
+        )
+        classify = sanitize_stage_models(
+            _split_csv(self.classify_models_raw),
+            stage="LLM_MODELS_FRAMES_CLASSIFY",
+            fallback_on_empty=DEFAULT_FLASH_MODELS,
+        )
+        self.models_raw = ",".join(qc)
+        self.classify_models_raw = ",".join(classify)
+        return self
 
     @property
     def models(self) -> list[str]:
@@ -196,6 +413,19 @@ class WorkerConfig(BaseSettings):
     transcript_cache_retention_days: float = Field(
         30, alias="TRANSCRIPT_CACHE_RETENTION_DAYS", gt=0, le=365
     )
+    # Исключительное владение задачей (lease + heartbeat + автоподбор после рестарта).
+    lease_seconds: float = Field(60.0, alias="TASK_LEASE_SECONDS", gt=0)
+    heartbeat_interval_seconds: float = Field(20.0, alias="TASK_HEARTBEAT_INTERVAL_SECONDS", gt=0)
+    recovery_poll_interval_seconds: float = Field(
+        5.0, alias="TASK_RECOVERY_POLL_INTERVAL_SECONDS", gt=0
+    )
+    task_deadline_hours: float = Field(48.0, alias="TASK_DEADLINE_HOURS", gt=0)
+    # Автоматическое откладывание и возобновление после исчерпания дневной квоты (RPD).
+    quota_defer_enabled: bool = Field(True, alias="TASK_QUOTA_DEFER_ENABLED")
+    quota_wait_deadline_hours: float = Field(48.0, alias="TASK_QUOTA_WAIT_DEADLINE_HOURS", gt=0)
+    quota_wakeup_stagger_seconds: float = Field(
+        5.0, alias="TASK_QUOTA_WAKEUP_STAGGER_SECONDS", ge=0
+    )
 
     @model_validator(mode="after")
     def validate_cache_retention(self) -> WorkerConfig:
@@ -203,6 +433,10 @@ class WorkerConfig(BaseSettings):
             raise ValueError(
                 "TRANSCRIPT_CACHE_RETENTION_DAYS (в часах) не может быть меньше "
                 "WORK_DIR_FAILED_RETENTION_HOURS"
+            )
+        if self.heartbeat_interval_seconds >= self.lease_seconds:
+            raise ValueError(
+                "TASK_HEARTBEAT_INTERVAL_SECONDS должен быть строго меньше TASK_LEASE_SECONDS"
             )
         return self
 

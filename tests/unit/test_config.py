@@ -89,10 +89,18 @@ def test_deepgram_base_url_rejects_unsafe_endpoints(monkeypatch, url):
 
 
 def test_llm_models_split_into_lists(monkeypatch):
-    for k, v in _env(LLM_MODELS_RENDER="a, b ,c").items():
+    for k, v in _env(
+        LLM_MODELS_RENDER=(
+            "google/gemini-3.8-flash, google/gemini-3.6-flash ,google/gemini-3.5-flash"
+        )
+    ).items():
         monkeypatch.setenv(k, v)
     cfg = AppConfig()
-    assert cfg.llm.render_models == ["a", "b", "c"]
+    assert cfg.llm.render_models == [
+        "google/gemini-3.8-flash",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+    ]
 
 
 def test_worker_default_concurrency(monkeypatch):
@@ -235,16 +243,19 @@ def test_s3_config_reads_env(monkeypatch):
 
 
 def test_frames_config_defaults(monkeypatch):
-    # По умолчанию стадия кадров включена, модели VLM — fallback-список с flash-lite первым.
+    # По умолчанию стадия кадров включена, оба маршрута (QC и классификация) на проверенном Flash;
+    # Lite для QC включается отдельно флагом LLM_LITE_VIDEO_SLIDES=true.
     monkeypatch.delenv("FRAMES_ENABLED", raising=False)
     monkeypatch.delenv("LLM_MODELS_VIDEO_SLIDES", raising=False)
+    monkeypatch.delenv("LLM_LITE_VIDEO_SLIDES", raising=False)
     monkeypatch.delenv("LLM_MODELS_FRAMES_CLASSIFY", raising=False)
     monkeypatch.delenv("LLM_EFFORT_FRAMES_CLASSIFY", raising=False)
     for k, v in _env().items():
         monkeypatch.setenv(k, v)
     cfg = AppConfig()
     assert cfg.frames.enabled is True
-    assert cfg.frames.models[0] == "google/gemini-3.5-flash-lite"
+    assert cfg.frames.lite_qc is False
+    assert cfg.frames.models[0] == "google/gemini-3.6-flash"
     # Классификация режимов — на тяжёлой модели с бóльшим effort (1-2 вызова);
     # high: её решения самые нагруженные, а на medium модель недетерминированно
     # путала слайды с доской (ч/б board-рендер на слайдовых лекциях)
@@ -273,20 +284,34 @@ def test_effort_defaults_medium_for_content_stages(monkeypatch):
 
 
 def test_frames_models_split_into_list(monkeypatch):
-    for k, v in _env(LLM_MODELS_VIDEO_SLIDES="a, b ,c").items():
+    for k, v in _env(
+        LLM_MODELS_VIDEO_SLIDES=(
+            "google/gemini-3.5-flash-lite, google/gemini-3.6-flash ,google/gemini-3.5-flash"
+        )
+    ).items():
         monkeypatch.setenv(k, v)
     cfg = AppConfig()
-    assert cfg.frames.models == ["a", "b", "c"]
+    assert cfg.frames.models == [
+        "google/gemini-3.5-flash-lite",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+    ]
 
 
 def test_frames_classify_models_split_into_list(monkeypatch):
     for k, v in _env(
-        LLM_MODELS_FRAMES_CLASSIFY="classify-a, classify-b ,classify-c",
+        LLM_MODELS_FRAMES_CLASSIFY=(
+            "google/gemini-3.8-flash, google/gemini-3.6-flash ,google/gemini-3.5-flash"
+        ),
         LLM_EFFORT_FRAMES_CLASSIFY="high",
     ).items():
         monkeypatch.setenv(k, v)
     cfg = AppConfig()
-    assert cfg.frames.classify_models == ["classify-a", "classify-b", "classify-c"]
+    assert cfg.frames.classify_models == [
+        "google/gemini-3.8-flash",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
+    ]
     assert cfg.frames.classify_effort == "high"
 
 
