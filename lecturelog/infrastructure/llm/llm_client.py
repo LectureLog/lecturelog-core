@@ -654,10 +654,22 @@ class LlmClient:
         rpd_blocked_models: dict[str, tuple[str | None, float]] = {}
         zero_limit_models: set[str] = set()
         tried: list[str] = []
+        attempts_per_model: dict[str, int] = {}
+        last_attempt_seq: dict[str, int] = {}
         deadline_expired = False
-        preferred_model: str | None = None
         local_excluded: set[str] = set()
         overload_retries = 0
+
+        def _ordered_candidates() -> list[str]:
+            if not attempts_per_model or len(safe_models) <= 1:
+                return safe_models
+            # Сначала ещё не опробованные в этой операции модели (в исходном порядке
+            # приоритета), затем опробованные по числу попыток и давности. Не добавляем
+            # в exclude, чтобы не ждать заблокированный резерв при доступной альтернативе.
+            return sorted(
+                safe_models,
+                key=lambda m: (attempts_per_model.get(m, 0), last_attempt_seq.get(m, 0)),
+            )
 
         async def _handle_overload(
             failed_model: str,
@@ -669,7 +681,7 @@ class LlmClient:
             Возвращает (should_continue, expired_deadline, wait_before_retry_s).
             Ожидание выполняется снаружи, уже после освобождения permit в pacer.
             """
-            nonlocal preferred_model, overload_retries
+            nonlocal overload_retries
             overload_retries += 1
             local_opened = await self._cooldown.record_overload(failed_model)
             store_opened = False
@@ -683,24 +695,17 @@ class LlmClient:
                     ttl = max(0.0, store_until.timestamp() - self._cooldown.now())
                     await self._cooldown.mark_rate_limited(failed_model, ttl, kind="upstream_5xx")
             circuit_opened = local_opened or store_opened
-            if circuit_opened:
-                preferred_model = None
-                op.set_next_route_change_reason("upstream_5xx")
-                if self._pacer is not None and not store_opened:
-                    cd_block = await self._cooldown.next_available([failed_model])
-                    if cd_block is not None:
-                        await self._pacer.record_block(
-                            model=failed_model,
-                            blocked_until=cd_block.blocked_until,
-                            kind="upstream_5xx",
-                            key_id=self._quota_key_id,
-                            project_group=self._quota_project_group,
-                        )
-            else:
-                # Одиночный 503: повторяем на той же модели с backoff+jitter,
-                # не переключая остальные разделы на резерв.
-                preferred_model = failed_model
-                op.set_next_route_change_reason("overload_retry_same_model")
+            op.set_next_route_change_reason("upstream_5xx")
+            if circuit_opened and self._pacer is not None and not store_opened:
+                cd_block = await self._cooldown.next_available([failed_model])
+                if cd_block is not None:
+                    await self._pacer.record_block(
+                        model=failed_model,
+                        blocked_until=cd_block.blocked_until,
+                        kind="upstream_5xx",
+                        key_id=self._quota_key_id,
+                        project_group=self._quota_project_group,
+                    )
 
             if op.remaining_attempts is not None and op.remaining_attempts <= 0:
                 return False, False, None
@@ -738,9 +743,8 @@ class LlmClient:
 
             Возвращает (should_retry, should_break).
             """
-            nonlocal preferred_model, last_error, last_reason, last_outcome, last_indeterminate
+            nonlocal last_error, last_reason, last_outcome, last_indeterminate
             nonlocal last_quota_kind, last_quota_scope, last_retry_after_s, last_next_available_at
-            preferred_model = None
             if from_http200:
                 op.reject("rate_limited", fallback_sink=self._telemetry)
             op.set_next_route_change_reason("rate_limit_429")
@@ -863,9 +867,8 @@ class LlmClient:
             from_http200: bool = False,
         ) -> None:
             """Единая обработка отказа Google BYOK 401 (HTTP 401 или HTTP 200 payload)."""
-            nonlocal preferred_model, last_error, last_reason, last_outcome, last_quota_kind
+            nonlocal last_error, last_reason, last_outcome, last_quota_kind
             nonlocal last_indeterminate, last_retry_after_s, last_next_available_at
-            preferred_model = None
             if from_http200:
                 op.reject("auth_error", fallback_sink=self._telemetry)
             op.set_next_route_change_reason("byok_auth_error")
@@ -942,12 +945,12 @@ class LlmClient:
             should_retry = False
             should_break = False
 
+            acquire_models = _ordered_candidates()
             if self._pacer is not None:
                 try:
                     pacer_res = await self._pacer.acquire(
-                        safe_models,
+                        acquire_models,
                         exclude=local_excluded or None,
-                        preferred=preferred_model,
                         wait_timeout_s=remaining_s,
                         task_id=op.task_id,
                         stage=op.stage,
@@ -1063,13 +1066,14 @@ class LlmClient:
                 model = acquired_permit.model
                 is_probe = acquired_permit.is_probe
             elif type(self._cooldown).acquire is not ModelCooldown.acquire:
-                candidates = [m for m in safe_models if m not in local_excluded] or safe_models
+                candidates = [
+                    m for m in acquire_models if m not in local_excluded
+                ] or acquire_models
                 model, is_probe = await self._cooldown.acquire(candidates), False
             elif hasattr(self._cooldown, "try_acquire_with_probe"):
                 picked, block, wait_events = await self._cooldown.try_acquire_with_probe(
-                    safe_models,
+                    acquire_models,
                     exclude=local_excluded or None,
-                    preferred=preferred_model,
                 )
                 if block is not None:
                     if block.kind == "unknown":
@@ -1151,9 +1155,8 @@ class LlmClient:
             else:
                 try:
                     model, is_probe = await self._cooldown.acquire_with_probe(
-                        safe_models,
+                        acquire_models,
                         exclude=local_excluded or None,
-                        preferred=preferred_model,
                         wait_timeout_s=remaining_s,
                     )
                 except TimeoutError:
@@ -1203,6 +1206,8 @@ class LlmClient:
                     kwargs["temperature"] = temperature
 
                 attempt_no = op.consume_attempt()
+                attempts_per_model[model] = attempts_per_model.get(model, 0) + 1
+                last_attempt_seq[model] = attempt_no
                 op.begin_attempt(attempt_no, model)
                 attempt_started = self._clock()
                 sent_to_transport = True
@@ -1251,7 +1256,6 @@ class LlmClient:
                         should_retry = True
                 except openai.AuthenticationError as error:
                     permit_outcome = "auth_error"
-                    preferred_model = None
                     if not op.transport_recorded_current:
                         op.record_http_attempt(
                             model=model,
@@ -1300,7 +1304,6 @@ class LlmClient:
                     last_retry_after_s = None
                     last_indeterminate = is_gateway_timeout
                     if is_gateway_timeout:
-                        preferred_model = None
                         op.set_next_route_change_reason("gateway_timeout_504")
                         if op.remaining_attempts is not None and op.remaining_attempts <= 0:
                             break
@@ -1327,7 +1330,6 @@ class LlmClient:
                         else:
                             should_break = True
                 except (openai.APITimeoutError, openai.APIConnectionError, TimeoutError) as error:
-                    preferred_model = None
                     is_timeout = isinstance(error, (openai.APITimeoutError, TimeoutError))
                     outcome_name = "timeout" if is_timeout else "network_error"
                     permit_outcome = outcome_name
@@ -1378,7 +1380,6 @@ class LlmClient:
                     should_retry = True
                 except json.JSONDecodeError as error:
                     permit_outcome = "invalid_json"
-                    preferred_model = None
                     if not op.transport_recorded_current:
                         op.record_http_attempt(
                             model=model,
@@ -1487,7 +1488,6 @@ class LlmClient:
                                 should_break = True
                         else:
                             permit_outcome = "empty_choices"
-                            preferred_model = None
                             op.reject("empty_choices", fallback_sink=self._telemetry)
                             op.set_next_route_change_reason("empty_choices")
                             last_error = RuntimeError(
@@ -1609,7 +1609,6 @@ class LlmClient:
                                 last_next_available_at = None
                                 last_retry_after_s = None
                                 last_indeterminate = False
-                                preferred_model = None
                                 if is_recitation:
                                     # RECITATION — проблема конкретного входа, а не маршрута:
                                     # исключаем модель только в текущей операции, не закрывая её.
@@ -1627,7 +1626,6 @@ class LlmClient:
                                 should_retry = True
                         elif finish_lower == "length" or native_upper in ("MAX_TOKENS", "LENGTH"):
                             permit_outcome = "length_limit"
-                            preferred_model = None
                             op.reject("length_limit", fallback_sink=self._telemetry)
                             op.set_next_route_change_reason("length_limit")
                             last_error = RuntimeError(
@@ -1649,7 +1647,6 @@ class LlmClient:
                             text = getattr(message, "content", None)
                             if not isinstance(text, str) or not text.strip():
                                 permit_outcome = "empty_content"
-                                preferred_model = None
                                 op.reject("empty_content", fallback_sink=self._telemetry)
                                 op.set_next_route_change_reason("empty_content")
                                 last_error = RuntimeError(f"Пустой ответ от модели {model}")

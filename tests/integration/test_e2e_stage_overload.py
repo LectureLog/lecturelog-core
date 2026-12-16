@@ -329,8 +329,9 @@ def _patch_backoff_sleep(monkeypatch) -> list[float]:
 
 @pytest.mark.asyncio
 async def test_e2e_text_single_503_retries_same_model_without_group_failover(tmp_path, monkeypatch):
-    """Одиночный 503 при одновременном рендере повторяется на той же модели с backoff+jitter;
-    остальные разделы не уходят всей группой на резерв."""
+    """Одиночный 503 при одновременном рендере переключает на резерв только повтор этой
+    операции с backoff+jitter; остальные разделы остаются на основной модели без группового
+    failover."""
     sleeps = _patch_backoff_sleep(monkeypatch)
 
     models_used: list[str] = []
@@ -367,7 +368,7 @@ async def test_e2e_text_single_503_retries_same_model_without_group_failover(tmp
             return _http_503_response()
         return _chat_response(f"Конспект раздела #{render_hits}.", model=model)
 
-    app, worker, repo, _storage, telemetry, sdk_client, _cd = _build_app(
+    app, worker, repo, _storage, telemetry, sdk_client, cd = _build_app(
         tmp_path,
         handler,
         concurrency_render=3,
@@ -393,9 +394,12 @@ async def test_e2e_text_single_503_retries_same_model_without_group_failover(tmp
         await worker.stop()
         await sdk_client.close()
 
-    # Все 6 HTTP-запросов (split + subsplit + 3 render + 1 повтор 503) шли на основную модель.
+    # 5 из 6 запросов (split + subsplit + 3 первичных render) шли на основную модель,
+    # и только повтор упавшего раздела ушёл на резерв без глобальной блокировки primary.
     assert len(models_used) == 6
-    assert set(models_used) == {"google/gemini-3.5-flash"}
+    assert models_used.count("google/gemini-3.5-flash") == 5
+    assert models_used.count("google/gemini-3.6-flash") == 1
+    assert await cd.seconds_until_free(["google/gemini-3.5-flash"]) == 0.0
     assert sleeps and all(delay > 0 for delay in sleeps)
     summary = telemetry.summary_for(task_id)
     assert summary.by_stage["render"].router_http_attempts == 4
@@ -589,11 +593,12 @@ async def test_e2e_text_http200_overload_opens_circuit_and_allows_single_probe(
         body = json.loads(request.content.decode("utf-8"))
         model = body["model"]
         calls.append(model)
-        # Первые 2 вызова на primary возвращают HTTP 200 overload payload -> circuit открыт.
-        if model == "google/gemini-3.5-flash" and len(calls) <= 2:
+        # 1-я перегрузка на primary -> текущая операция (split) уходит на резерв,
+        # но primary ещё не закрыт глобально (threshold=2).
+        if len(calls) == 1:
             return _http_200_overload_response()
-        # split_topics (на резерве после 2 overload)
-        if len(calls) == 3:
+        # split_topics (на резерве после 1-го overload)
+        if len(calls) == 2:
             return _chat_response(
                 json.dumps(
                     [{"title": "Тема", "start": "00:00:00,000", "end": "00:00:10,000"}],
@@ -601,7 +606,10 @@ async def test_e2e_text_http200_overload_opens_circuit_and_allows_single_probe(
                 ),
                 model=model,
             )
-        # subsplit (пока circuit открыт -> сразу на резерв; затем сдвигаем часы на +35с)
+        # subsplit начинает с primary и получает 2-й overload -> circuit открыт!
+        if len(calls) == 3:
+            return _http_200_overload_response()
+        # subsplit retry уходит на резерв; затем сдвигаем часы на +35с (cooldown истёк).
         if len(calls) == 4:
             now[0] += 35.0
             return _chat_response(
@@ -635,10 +643,10 @@ async def test_e2e_text_http200_overload_opens_circuit_and_allows_single_probe(
         await sdk_client.close()
 
     assert calls == [
-        "google/gemini-3.5-flash",  # overload #1 (HTTP 200 payload)
-        "google/gemini-3.5-flash",  # overload #2 -> circuit open
-        "google/gemini-3.6-flash",  # split_topics на резерве
-        "google/gemini-3.6-flash",  # subsplit на резерве (circuit open)
+        "google/gemini-3.5-flash",  # split: overload #1 (HTTP 200 payload, не закрывает глобально)
+        "google/gemini-3.6-flash",  # split: переключение внутри операции на резерв
+        "google/gemini-3.5-flash",  # subsplit: overload #2 -> circuit open
+        "google/gemini-3.6-flash",  # subsplit: резерв (circuit open)
         "google/gemini-3.5-flash",  # render: проба восстановления на primary после cooldown
     ]
     assert await cd.seconds_until_free(["google/gemini-3.5-flash"]) == 0.0

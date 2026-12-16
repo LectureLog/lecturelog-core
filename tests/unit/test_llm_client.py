@@ -550,7 +550,8 @@ async def test_provider_overloaded_truncation_is_retried():
 
 @pytest.mark.asyncio
 async def test_response_without_choices_overload_retries_same_model_like_http_503(monkeypatch):
-    """HTTP 200 с error payload 503/provider_overloaded обрабатывается как сетевой 503."""
+    """HTTP 200 с error payload 503/provider_overloaded ведёт себя как HTTP 503:
+    внутри текущей операции переключает на другого кандидата с backoff, не закрывая primary."""
     slept: list[float] = []
 
     async def fake_sleep(delay):
@@ -577,9 +578,13 @@ async def test_response_without_choices_overload_retries_same_model_like_http_50
     assert out == "полный ответ"
     assert [item["model"] for item in fake.chat.completions.kwargs_history] == [
         "google/gemini-3.6-flash",
-        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
     ]
     assert cooldown.marked == []
+    assert (
+        await cooldown.acquire(["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+        == "google/gemini-3.6-flash"
+    )
     assert slept == [_NETWORK_BACKOFF_S_EXPECTED]
 
 
@@ -654,7 +659,8 @@ async def test_usage_not_emitted_for_truncated_response():
 
 @pytest.mark.asyncio
 async def test_single_503_retries_same_model_without_switching_other_sections(monkeypatch):
-    """Одиночный 503 повторяет ту же модель с backoff+jitter, остальные остаются на основной."""
+    """Одиночный 503 переключает текущую операцию на другого кандидата с backoff+jitter,
+    но не закрывает основную модель глобально для остальных разделов."""
     slept: list[float] = []
 
     async def fake_sleep(delay):
@@ -662,16 +668,16 @@ async def test_single_503_retries_same_model_without_switching_other_sections(mo
 
     monkeypatch.setattr(mod.asyncio, "sleep", fake_sleep)
     cooldown = ModelCooldown(overload_threshold=3, overload_cooldown_s=60.0)
-    fake = FakeAsyncOpenAI([_upstream_unavailable_error(), _resp("та же модель ответила")])
+    fake = FakeAsyncOpenAI([_upstream_unavailable_error(), _resp("резерв ответил")])
     client = LlmClient(fake, cooldown, jitter=lambda: 0.5)
 
     out = await client.call("q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
 
-    assert out == "та же модель ответила"
+    assert out == "резерв ответил"
     history = fake.chat.completions.kwargs_history
     assert [item["model"] for item in history] == [
         "google/gemini-3.6-flash",
-        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
     ]
     assert slept == [_NETWORK_BACKOFF_S_EXPECTED]
     # Остальные разделы остаются на основной модели, а не уходят на резерв.
@@ -691,17 +697,25 @@ async def test_series_of_503_opens_circuit_and_allows_single_recovery_probe(monk
         [
             _upstream_unavailable_error(),
             _upstream_unavailable_error(),
+            _upstream_unavailable_error(),
             _resp("резерв ответил"),
         ]
     )
     client = LlmClient(fake, cooldown, clock=clock, sleep=clock.sleep, jitter=lambda: 0.5)
 
+    # В первой операции 3.6 -> 3.5 -> 3.6: вторая ошибка на 3.6 открывает circuit на 60с.
+    with pytest.raises(RuntimeError):
+        await client.call(
+            "q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"], retries=3
+        )
+    # Следующая операция сразу идёт на резерв, минуя открытый circuit primary.
     out = await client.call(
         "q", models=["google/gemini-3.6-flash", "google/gemini-3.5-flash"], retries=3
     )
     assert out == "резерв ответил"
     assert [item["model"] for item in fake.chat.completions.kwargs_history] == [
         "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
         "google/gemini-3.6-flash",
         "google/gemini-3.5-flash",
     ]
@@ -861,7 +875,8 @@ async def test_provider_unavailable_backs_off_with_escalation_and_jitter(monkeyp
 
 @pytest.mark.asyncio
 async def test_http_200_choice_overload_handled_identically_to_http_503():
-    """Перегрузка в теле HTTP 200 (choice.error 503) повторяет ту же модель с backoff+jitter."""
+    """Перегрузка в теле HTTP 200 (choice.error 503) переключает на другого кандидата
+    с backoff+jitter, не закрывая primary глобально."""
     slept: list[float] = []
 
     async def fake_sleep(delay):
@@ -887,8 +902,12 @@ async def test_http_200_choice_overload_handled_identically_to_http_503():
     assert out == "ok"
     assert [item["model"] for item in fake.chat.completions.kwargs_history] == [
         "google/gemini-3.6-flash",
-        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash",
     ]
+    assert (
+        await cooldown.acquire(["google/gemini-3.6-flash", "google/gemini-3.5-flash"])
+        == "google/gemini-3.6-flash"
+    )
     assert slept == [_NETWORK_BACKOFF_S_EXPECTED]
 
 
